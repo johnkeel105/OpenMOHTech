@@ -6,7 +6,7 @@
 
 ![Discord](https://img.shields.io/discord/596049712579215361?logo=discord&logoColor=white&color=5865F2)
 
-![OpenMOHTech logo](misc/openmohtech-logo.png)
+![OpenMOHTech logo](misc/openmohtech-banner.png)
 
 ## What is OpenMoHAA?
 
