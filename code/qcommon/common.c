@@ -21,7 +21,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 // common.c -- misc functions used in client and server
 
+#include "vita_prof.h"
 #include "q_shared.h"
+#include "localization.h"
 #include "qcommon.h"
 #include "q_version.h"
 #include <setjmp.h>
@@ -155,6 +157,16 @@ qboolean    com_firstConfig = qfalse;
 
 char	com_errorMessage[MAXPRINTMSG];
 
+#ifdef __vita__
+// Server game thread (sv_main.c): a Com_Error raised on it can't longjmp to the main
+// thread's abortframe. It jumps back into the server thread instead, which hands the
+// error to the main thread to raise once it has joined (SV_VitaGameFrames).
+int		com_vitaSvThreadId = -1;
+jmp_buf	com_vitaSvAbort;
+int		com_vitaSvErrorCode;
+char	com_vitaSvErrorMsg[MAXPRINTMSG];
+#endif
+
 static const char *target_game_names[] =
 {
 	"moh",
@@ -227,11 +239,69 @@ to the apropriate place.
 A raw string should NEVER be passed as fmt, because of "%f" type crashers.
 =============
 */
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#include <pthread.h>
+
+/* The Vita I/O worker thread (snd_openal_new.cpp) calls engine code that may print
+ * (S_CodecLoad warnings, FS debug). The console/UI path below is single-threaded, and
+ * newlib's stdout/stderr are per-thread (_REENT), so the worker must not touch stdio:
+ * its prints are queued here and emitted by the main thread in Com_Frame. */
+#define COM_VITA_IO_MSGS 8
+static SceUID          com_vitaIoThreadId;
+static pthread_mutex_t com_vitaIoMsgLock = PTHREAD_MUTEX_INITIALIZER;
+static char            com_vitaIoMsgs[COM_VITA_IO_MSGS][256];
+static int             com_vitaIoMsgCount;
+
+static void Com_VitaDrainIoPrints(void)
+{
+	char msgs[COM_VITA_IO_MSGS][256];
+	int  i, count;
+
+	if (!com_vitaIoMsgCount) {
+		return;
+	}
+	pthread_mutex_lock(&com_vitaIoMsgLock);
+	count = com_vitaIoMsgCount;
+	memcpy(msgs, com_vitaIoMsgs, sizeof(msgs[0]) * count);
+	com_vitaIoMsgCount = 0;
+	pthread_mutex_unlock(&com_vitaIoMsgLock);
+
+	for (i = 0; i < count; i++) {
+		Com_Printf("%s", msgs[i]);
+	}
+}
+
+void Com_VitaSetIoThread(void)
+{
+	com_vitaIoThreadId = sceKernelGetThreadId();
+}
+
+qboolean Com_VitaOnIoThread(void)
+{
+	return com_vitaIoThreadId && sceKernelGetThreadId() == com_vitaIoThreadId;
+}
+#endif
+
 void QDECL Com_Printf( const char *fmt, ... ) {
 	va_list		argptr;
 	char		msg[MAXPRINTMSG];
 	static qboolean opening_qconsole = qfalse;
 	static qboolean recursive_count = qfalse;
+
+#ifdef __vita__
+	if (Com_VitaOnIoThread()) {
+		va_start(argptr, fmt);
+		Q_vsnprintf(msg, sizeof(msg), fmt, argptr);
+		va_end(argptr);
+		pthread_mutex_lock(&com_vitaIoMsgLock);
+		if (com_vitaIoMsgCount < COM_VITA_IO_MSGS) {
+			Q_strncpyz(com_vitaIoMsgs[com_vitaIoMsgCount++], msg, sizeof(com_vitaIoMsgs[0]));
+		}
+		pthread_mutex_unlock(&com_vitaIoMsgLock);
+		return;
+	}
+#endif
 
 	if (recursive_count) {
 		return;
@@ -453,6 +523,18 @@ void QDECL Com_Error( int code, const char *fmt, ... ) {
 	static int	lastErrorTime;
 	static int	errorCount;
 	int			currentTime;
+
+#ifdef __vita__
+	if ( com_vitaSvThreadId >= 0 && sceKernelGetThreadId() == com_vitaSvThreadId ) {
+		va_start( argptr, fmt );
+		Q_vsnprintf( com_vitaSvErrorMsg, sizeof( com_vitaSvErrorMsg ), fmt, argptr );
+		va_end( argptr );
+		com_vitaSvErrorCode = code;
+		longjmp( com_vitaSvAbort, 1 );
+	}
+	// an error on the main thread shuts the server down: the game frames end first
+	SV_VitaJoinGame();
+#endif
 
 #ifdef COM_ERROR_DROP_ASSERT
 	if (code == ERR_DROP)
@@ -1255,6 +1337,14 @@ void Com_RunAndTimeServerPacket( netadr_t *evFrom, msg_t *buf ) {
 		t1 = Sys_Milliseconds ();
 	}
 
+#ifdef __vita__
+	// A server packet runs game code (ClientConnect, ClientBegin, ClientThink). The second
+	// event loop of Com_Frame comes after SV_Frame handed the game frames to the server
+	// thread (sv_vita_thread 2): while connecting, the client answers inside that loop and
+	// both threads ran game scripts at once (heap corruption, a crash entering m1l1 on
+	// hardware). Wait for those frames first.
+	SV_VitaJoinGame();
+#endif
 	SV_PacketEvent( *evFrom, buf );
 
 	if ( com_speeds->integer ) {
@@ -1313,6 +1403,11 @@ int Com_EventLoop( void ) {
 			case SE_MOUSE:
 				CL_MouseEvent( ev.evValue, ev.evValue2, ev.evTime );
 			break;
+#ifdef __vita__
+			case SE_VITA_TOUCH_MOUSE:
+				CL_VitaTouchEvent( ev.evValue, ev.evValue2, ev.evTime );
+			break;
+#endif
 			case SE_JOYSTICK_AXIS:
 				CL_JoystickEvent( ev.evValue, ev.evValue2, ev.evTime );
 			break;
@@ -1461,6 +1556,10 @@ void Com_ExecuteCfg(void)
 		// skip the q3config.cfg and autoexec.cfg if "safe" is on the command line
 		Cbuf_ExecuteText(EXEC_NOW, "exec " Q3CONFIG_CFG "\n");
 		Cbuf_Execute(0);
+#ifdef __vita__
+		Cbuf_ExecuteText(EXEC_NOW, "exec vita_autoexec.cfg\n");
+		Cbuf_Execute(0);
+#endif
 		Cbuf_ExecuteText(EXEC_NOW, "exec autoexec.cfg\n");
 		Cbuf_Execute(0);
 	}
@@ -1738,6 +1837,10 @@ void Com_Init( char *commandLine ) {
 	// do this before anything else decides to push events
 	Com_InitPushEvent();
 
+#ifdef __vita__
+	CM_VitaInitLock();
+#endif
+
 	// prepare enough of the subsystems to handle
 	// cvar and command buffer management
 	Com_ParseCommandLine( commandLine );
@@ -1834,6 +1937,31 @@ void Com_Init( char *commandLine ) {
 			//FS_WriteFile(va("configs/%s", configname), "", 0);
 		}
 
+#ifdef __vita__
+		/* one configuration for every campaign (files.cpp, FS_VitaConfigDir): main's, even
+		 * when the expansion has one of its own (kept while Settings per campaign was on),
+		 * which "exec" would find first */
+		if ( !FS_VitaConfigPerCampaign() ) {
+			char *text = NULL;
+			FILE *f    = fopen( va( "ux0:data/openmohaa/main/configs/%s", configname ), "rb" );
+			if ( f ) {
+				long size;
+				fseek( f, 0, SEEK_END );
+				size = ftell( f );
+				fseek( f, 0, SEEK_SET );
+				text = (char *)Z_Malloc( size + 2 );
+				size = (long)fread( text, 1, size, f );
+				text[size]     = '\n';
+				text[size + 1] = 0;
+				fclose( f );
+				Com_Printf( "execing main/configs/%s\n", configname );
+				Cbuf_AddText( text );
+				Z_Free( text );
+			} else {
+				Cbuf_AddText( va( "exec configs/%s\n", configname ) );
+			}
+		} else
+#endif
 		Cbuf_AddText( va( "exec configs/%s\n", configname ) );
 	} else if ( Com_ConfigExists( "unnamedsoldier.cfg" ) ) {
 		Com_Printf( "The config file '%s' doesn't exist, using unnamedsoldier.cfg as a template\n", configname );
@@ -1856,7 +1984,26 @@ void Com_Init( char *commandLine ) {
 	}
 
 	Cbuf_AddText( "exec localized.cfg\n" );
+#ifdef __vita__
+	// The port's own start-up settings (pad, video mode, intro skip): always run,
+	// whatever autoexec.cfg the player's data folder has.
+	Cbuf_AddText( "exec vita_autoexec.cfg\n" );
+#endif
 	Cbuf_AddText( "exec autoexec.cfg\n" );
+#ifdef __vita__
+	// The expansions' autoexec.cfg (Spearhead's and Breakthrough's own) makes the EA movie,
+	// the title and the legal screens unskippable, over vita_autoexec.cfg's choice: any
+	// button skips them, in every campaign.
+	Cbuf_AddText( "set ui_skip_eamovie 1\nset ui_skip_titlescreen 1\nset ui_skip_legalscreen 1\n" );
+	// Test runs skip the intro on their own (cl_main.cpp): nobody presses a button.
+	if ( FS_ReadFile( "vita_test.cfg", NULL ) > 0 ) {
+		Cvar_Get( "vita_test_skipintro", "1", CVAR_TEMP );
+	}
+	// ...and vita_test_early.cfg sets what is read before the video starts (resolution)
+	if ( FS_ReadFile( "vita_test_early.cfg", NULL ) > 0 ) {
+		Cbuf_AddText( "exec vita_test_early.cfg\n" );
+	}
+#endif
 	Cbuf_Execute( 0 );
 	Com_StartupVariable( NULL );
 	Cvar_Set( "config", configname );
@@ -1864,6 +2011,37 @@ void Com_Init( char *commandLine ) {
 	// if any archived cvars are modified after this, we will trigger a writing
 	// of the config file
 	cvar_modifiedFlags &= ~CVAR_ARCHIVE;
+
+#ifdef __vita__
+	// Text Language: a player who never chose one starts in the Vita's system language
+	// (English is saved as "en", so an empty value means no choice yet). Set before the
+	// renderer loads the menu pictures, which have translated copies.
+	{
+		cvar_t *lang = Cvar_Get( "vita_language", "", CVAR_ARCHIVE );
+
+		if ( !lang->string[0] ) {
+			Cvar_Set( "vita_language", Sys_DefaultTextLanguage() );
+			cvar_modifiedFlags |= CVAR_ARCHIVE;
+		}
+	}
+#endif
+
+#ifdef __vita__
+	// Initial visual settings (misc/vita/main/vita_defaults.cfg), applied once per
+	// VITA_DEFAULTS_VERSION. Everything the menus change is archived in omconfig.cfg
+	// and autoexec.cfg no longer overrides it, so it has to be seeded exactly once.
+	{
+#define VITA_DEFAULTS_VERSION 2
+		cvar_t *ver = Cvar_Get( "vita_defaults_ver", "0", CVAR_ARCHIVE );
+
+		if ( ver->integer < VITA_DEFAULTS_VERSION ) {
+			Cbuf_AddText( "exec vita_defaults.cfg\n" );
+			Cbuf_Execute( 0 );
+			Cvar_Set( "vita_defaults_ver", va( "%d", VITA_DEFAULTS_VERSION ) );
+			cvar_modifiedFlags |= CVAR_ARCHIVE; // save them to omconfig.cfg
+		}
+	}
+#endif
 
 	if( developer && developer->integer ) {
 		Cmd_AddCommand( "error", Com_Error_f );
@@ -2023,6 +2201,20 @@ void Com_Init( char *commandLine ) {
 
 	iEnd = Sys_Milliseconds();
 	Com_Printf( "--- Common Initialization Complete --- %i ms\n", iEnd - iStart );
+
+#ifdef __vita__
+	/* (No auto-boot. SV_Map_f rewrites "map briefing/briefingN" to
+	 * "map mNl1" so clicking Mission N from the campaign menu jumps
+	 * straight into the level — single dlopen, fresh module state. */
+
+	/* Test runs: vita_test.cfg (put next to the paks by the test scripts, removed by them
+	 * afterwards) runs once everything is up. autoexec.cfg runs before SV_Init, too early
+	 * for "map" ("Unknown command"). */
+	if ( FS_ReadFile( "vita_test.cfg", NULL ) > 0 ) {
+		Com_Printf( "[VITA] running vita_test.cfg\n" );
+		Cbuf_AddText( "exec vita_test.cfg\n" );
+	}
+#endif
 }
 
 /*
@@ -2232,11 +2424,346 @@ int Com_TimeVal(int minMsec)
 	return timeVal;
 }
 
+#ifdef __SWITCH__
+#include <stdio.h>
+/*
+=================
+Com_PollSwitchCmdFile
+
+libnx has no named pipes, so com_pipefile (Sys_Mkfifo) is a no-op on Switch, and
+Ryujinx never feeds input to a homebrew NRO — which makes the emulator unusable
+for driving gameplay. Workaround: poll a plain text file each frame. The host
+(Mac) writes console commands into ohcmd.txt on the SD card; we execute them and
+truncate the file. This lets us steer the running game from outside (advance the
+briefing, move, noclip, etc.) for testing in Ryujinx.
+=================
+*/
+void Com_PollSwitchCmdFile( void )
+{
+	static int counter = 0;
+	FILE      *f;
+	char       buf[1024];
+	size_t     n;
+
+	if ( ( ++counter & 7 ) != 0 ) {
+		return; // ~8x/sec is plenty
+	}
+
+	f = fopen( "sdmc:/switch/openmohaa/main/ohcmd.txt", "rb" );
+	if ( !f ) {
+		return;
+	}
+	n = fread( buf, 1, sizeof( buf ) - 1, f );
+	fclose( f );
+	if ( n == 0 ) {
+		return;
+	}
+	buf[n] = '\0';
+	Com_Printf( "[cmdfile] running: %s\n", buf );
+	Cbuf_AddText( buf );
+	Cbuf_AddText( "\n" );
+
+	f = fopen( "sdmc:/switch/openmohaa/main/ohcmd.txt", "wb" ); // truncate so it runs once
+	if ( f ) {
+		fclose( f );
+	}
+}
+#endif
+
 /*
 =================
 Com_Frame
 =================
 */
+#ifdef __vita__
+unsigned int vp_acc[VP_COUNT];
+int vp_on;
+int          vp_renderThreadId = -1;
+unsigned int vp_rt[VPR_COUNT];
+unsigned int lp_acc[LP_COUNT];
+
+// Files read during the load, to find the ones read more than once.
+#define LOAD_FILES 4096
+static struct { unsigned int hash; char name[64]; int count; long len; } s_loadFiles[LOAD_FILES];
+static int s_numLoadFiles;
+
+void Com_VitaLoadNoteFile( const char *qpath, long len ) {
+	unsigned int h = 2166136261u;
+	const char  *p;
+	int          i;
+
+	for ( p = qpath; *p; p++ ) {
+		h = ( h ^ (unsigned char)tolower( *p ) ) * 16777619u;
+	}
+	for ( i = 0; i < s_numLoadFiles; i++ ) {
+		if ( s_loadFiles[i].hash == h && !Q_stricmp( s_loadFiles[i].name, qpath ) ) {
+			s_loadFiles[i].count++;
+			return;
+		}
+	}
+	if ( s_numLoadFiles < LOAD_FILES ) {
+		s_loadFiles[s_numLoadFiles].hash  = h;
+		Q_strncpyz( s_loadFiles[s_numLoadFiles].name, qpath, sizeof( s_loadFiles[0].name ) );
+		s_loadFiles[s_numLoadFiles].count = 1;
+		s_loadFiles[s_numLoadFiles].len   = len;
+		s_numLoadFiles++;
+	}
+}
+
+static struct { const char *name; unsigned int t; } s_loadMarks[24];
+static int s_numLoadMarks;
+
+void Com_VitaLoadMark( const char *name ) {
+	if ( s_numLoadMarks < (int)ARRAY_LEN( s_loadMarks ) ) {
+		s_loadMarks[s_numLoadMarks].name = name;
+		s_loadMarks[s_numLoadMarks].t    = VP_Now();
+		s_numLoadMarks++;
+	}
+}
+
+void Com_VitaLoadReport( void ) {
+	char line[1024];
+	int  i, n;
+
+	if ( !s_numLoadMarks ) {
+		return;
+	}
+	n = Com_sprintf( line, sizeof( line ), "LOAD-PROF phases (s):" );
+	for ( i = 1; i < s_numLoadMarks; i++ ) {
+		n += Com_sprintf( line + n, sizeof( line ) - n, " %s=%.2f", s_loadMarks[i].name,
+			( s_loadMarks[i].t - s_loadMarks[i - 1].t ) / 1000000.0f );
+	}
+	n += Com_sprintf( line + n, sizeof( line ) - n, " | total=%.2f",
+		( s_loadMarks[s_numLoadMarks - 1].t - s_loadMarks[0].t ) / 1000000.0f );
+	Com_Printf( "%s\n", line );
+	Com_Printf( "LOAD-PROF totals (s): files=%.2f (%u files, %u KB) images=%.2f (%u) upload=%.2f sounds=%.2f (%u) tiki=%.2f (%u) world=%.2f cm=%.2f | pk3 read=%.2f (%u chunks) inflate=%.2f\n",
+		lp_acc[LP_FS] / 1e6f, lp_acc[LP_FS_N], lp_acc[LP_FS_KB], lp_acc[LP_IMGLOAD] / 1e6f, lp_acc[LP_IMG_N],
+		lp_acc[LP_IMGUP] / 1e6f, lp_acc[LP_SND] / 1e6f, lp_acc[LP_SND_N], lp_acc[LP_TIKI] / 1e6f, lp_acc[LP_TIKI_N],
+		lp_acc[LP_WORLD] / 1e6f, lp_acc[LP_CM] / 1e6f, lp_acc[LP_ZREAD] / 1e6f, lp_acc[LP_ZREAD_N],
+		lp_acc[LP_INFLATE] / 1e6f );
+	Com_Printf( "LOAD-PROF tiki (s): parse=%.2f fill=%.2f model=%.2f | anims %u (%u KB): read=%.2f convert=%.2f\n",
+		lp_acc[LP_TK_PARSE] / 1e6f, lp_acc[LP_TK_FILL] / 1e6f, lp_acc[LP_TK_MODEL] / 1e6f,
+		lp_acc[LP_ANIM_N], lp_acc[LP_ANIM_KB], lp_acc[LP_ANIM_READ] / 1e6f, lp_acc[LP_ANIM_CONV] / 1e6f );
+	Com_Printf( "LOAD-PROF jpeg: %u decoded in %.2f s\n", lp_acc[LP_JPEG_N], lp_acc[LP_JPEG] / 1e6f );
+	{
+		// duplicates: extra reads and their bytes, and the worst offenders by bytes
+		long dupKB = 0, uniqKB = 0;
+		int  dupReads = 0, j, k;
+		int  top[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+
+		for ( i = 0; i < s_numLoadFiles; i++ ) {
+			uniqKB += s_loadFiles[i].len / 1024;
+			if ( s_loadFiles[i].count > 1 ) {
+				dupReads += s_loadFiles[i].count - 1;
+				dupKB += ( s_loadFiles[i].count - 1 ) * ( s_loadFiles[i].len / 1024 );
+				for ( j = 0; j < 8; j++ ) {
+					long w  = ( s_loadFiles[i].count - 1 ) * s_loadFiles[i].len;
+					long wj = top[j] < 0 ? -1 : ( s_loadFiles[top[j]].count - 1 ) * s_loadFiles[top[j]].len;
+					if ( w > wj ) {
+						for ( k = 7; k > j; k-- ) {
+							top[k] = top[k - 1];
+						}
+						top[j] = i;
+						break;
+					}
+				}
+			}
+		}
+		Com_Printf( "LOAD-PROF files: %d unique (%ld KB), %d repeat reads (%ld KB)\n", s_numLoadFiles, uniqKB, dupReads, dupKB );
+		{
+			// unique KB and count per extension
+			char ext[12][8];
+			long extKB[12];
+			int  extN[12], numExt = 0, e;
+			char line[512];
+			int  n;
+
+			for ( i = 0; i < s_numLoadFiles; i++ ) {
+				const char *dot = strrchr( s_loadFiles[i].name, '.' );
+				const char *x   = dot ? dot + 1 : "?";
+				for ( e = 0; e < numExt; e++ ) {
+					if ( !Q_stricmp( ext[e], x ) ) {
+						break;
+					}
+				}
+				if ( e == numExt ) {
+					if ( numExt == 12 ) {
+						e = 11;
+						Q_strncpyz( ext[11], "other", sizeof( ext[11] ) );
+					} else {
+						Q_strncpyz( ext[e], x, sizeof( ext[e] ) );
+						extKB[e] = 0;
+						extN[e]  = 0;
+						numExt++;
+					}
+				}
+				extKB[e] += s_loadFiles[i].len / 1024;
+				extN[e]++;
+			}
+			n = Com_sprintf( line, sizeof( line ), "LOAD-PROF by type (KB/files):" );
+			for ( e = 0; e < numExt; e++ ) {
+				n += Com_sprintf( line + n, sizeof( line ) - n, " %s=%ld/%d", ext[e], extKB[e], extN[e] );
+			}
+			Com_Printf( "%s\n", line );
+		}
+		for ( j = 0; j < 8 && top[j] >= 0; j++ ) {
+			Com_Printf( "LOAD-PROF dup: %s x%d (%ld KB each)\n", s_loadFiles[top[j]].name, s_loadFiles[top[j]].count,
+				s_loadFiles[top[j]].len / 1024 );
+		}
+		s_numLoadFiles = 0;
+	}
+	memset( lp_acc, 0, sizeof( lp_acc ) );
+	s_numLoadMarks = 0;
+}
+
+// RT-PROF: the render thread's time per command group and, sorted, per surface type.
+extern float vita_perfShown[4];
+static void Com_VitaProfRenderThread( int frames ) {
+	static const char *types[VPR_NSURF + 1] = {
+		"bad", "skip", "face", "grid", "poly", "mark", "flare", "entity", "dlist", "skel", "static",
+		"swipe", "sprite", "terrain", "tris", "md3", "md4", "other"
+	};
+	char line[768];
+	int i, j, n, best;
+	unsigned int v[2 * VPR_NSURF + 1];
+	const char *what[2 * VPR_NSURF + 1];
+	int cnt = 0;
+
+	vita_perfShown[3] = vp_rt[VPR_SWAP] / 1000.0f / frames;
+	n = Com_sprintf( line, sizeof( line ), "RT-PROF (ms/frame): 3d=%.1f sprites=%.1f 2d=%.1f swap=%.1f dl=%.1f other=%.1f | %d batches %d verts |",
+		vp_rt[VPR_SURFS] / 1000.0f / frames, vp_rt[VPR_SPRITES] / 1000.0f / frames, vp_rt[VPR_2D] / 1000.0f / frames,
+		vp_rt[VPR_SWAP] / 1000.0f / frames, vp_rt[VPR_DLIGHTS] / 1000.0f / frames, vp_rt[VPR_OTHER] / 1000.0f / frames,
+		vp_rt[VPR_BATCHES] / frames, vp_rt[VPR_VERTS] / frames );
+	for ( i = 0; i < VPR_NSURF; i++ ) {
+		v[cnt] = vp_rt[VPR_TESS + i]; what[cnt++] = types[i];
+	}
+	for ( i = 0; i <= VPR_NSURF; i++ ) {
+		v[cnt] = vp_rt[VPR_DRAW + i]; what[cnt++] = types[i];
+	}
+	// top 8 entries: tess entries are the first VPR_NSURF
+	for ( j = 0; j < 8; j++ ) {
+		best = -1;
+		for ( i = 0; i < cnt; i++ ) {
+			if ( v[i] && ( best < 0 || v[i] > v[best] ) ) {
+				best = i;
+			}
+		}
+		if ( best < 0 || v[best] / 1000.0f / frames < 0.1f ) {
+			break;
+		}
+		n += Com_sprintf( line + n, sizeof( line ) - n, " %s:%s=%.1f", best < VPR_NSURF ? "tess" : "draw", what[best],
+			v[best] / 1000.0f / frames );
+		v[best] = 0;
+	}
+	Com_Printf( "%s\n", line );
+	{
+		unsigned int tessAll = 0, drawAll = 0;
+		for ( i = 0; i < VPR_NSURF; i++ ) {
+			tessAll += vp_rt[VPR_TESS + i];
+		}
+		for ( i = 0; i <= VPR_NSURF; i++ ) {
+			drawAll += vp_rt[VPR_DRAW + i];
+		}
+		Com_Printf( "RT-PROF2: surflist=%.1f (entity/shader setup=%.1f) | skin surfaces gpu=%d cpu=%d, cpu why: morph=%d off=%d stage=%d inelig=%d stale=%d chan=%d ring=%d | unbinds=%d | static surfs=%d draws=%d\n",
+			vp_rt[VPR_LIST] / 1000.0f / frames,
+			( (int)vp_rt[VPR_LIST] - (int)tessAll - (int)drawAll ) / 1000.0f / frames,
+			vp_rt[VPR_SKIN_GPU] / frames, vp_rt[VPR_SKIN_CPU] / frames, vp_rt[VPR_SKINFAIL + 0] / frames,
+			vp_rt[VPR_SKINFAIL + 1] / frames, vp_rt[VPR_SKINFAIL + 2] / frames, vp_rt[VPR_SKINFAIL + 3] / frames,
+			vp_rt[VPR_SKINFAIL + 4] / frames, vp_rt[VPR_SKINFAIL + 5] / frames, vp_rt[VPR_SKINFAIL + 6] / frames,
+			vp_rt[VPR_SKIN_UNBIND] / frames,
+			vp_rt[VPR_STATIC_SURFS] / frames, vp_rt[VPR_STATIC_BATCHES] / frames );
+	}
+	{
+		// RT-PROF3: the costliest CPU-skinned surfaces. reason: morph = face animating,
+		// stageN = shader refused (tr_vita_skin.c VitaSkin_EligibleStage code N),
+		// buildN = surface refused (VitaSkin_BuildSurf -N: 7 = more than 32 bones), chan = bone channel missing
+		static const char *why[] = { "morph", "off", "stage", "build", "stale", "chan" };
+		unsigned int cpuAll = 0;
+		n = Com_sprintf( line, sizeof( line ), "RT-PROF3 (ms/frame): skin gpu=%.1f", vp_rt[VPR_SKIN_GPU_US] / 1000.0f / frames );
+		for ( i = 0; i < vp_cpuskinCount; i++ ) {
+			cpuAll += vp_cpuskin[i].us;
+		}
+		n += Com_sprintf( line + n, sizeof( line ) - n, " cpu=%.1f |", cpuAll / 1000.0f / frames );
+		for ( j = 0; j < 6; j++ ) {
+			best = -1;
+			for ( i = 0; i < vp_cpuskinCount; i++ ) {
+				if ( vp_cpuskin[i].us && ( best < 0 || vp_cpuskin[i].us > vp_cpuskin[best].us ) ) {
+					best = i;
+				}
+			}
+			if ( best < 0 ) {
+				break;
+			}
+			{
+				const int r = vp_cpuskin[best].reason / 100, sub = vp_cpuskin[best].reason % 100;
+				n += Com_sprintf( line + n, sizeof( line ) - n, " %s[%s%s]=%.2f x%.1f",
+					vp_cpuskin[best].name ? vp_cpuskin[best].name : "?", r >= 0 && r < 6 ? why[r] : "?",
+					sub ? va( "%d", sub ) : "", vp_cpuskin[best].us / 1000.0f / frames, vp_cpuskin[best].count / (float)frames );
+			}
+			vp_cpuskin[best].us = 0;
+		}
+		Com_Printf( "%s\n", line );
+		vp_cpuskinCount = 0;
+	}
+	for ( i = 0; i < VPR_COUNT; i++ ) {
+		vp_rt[i] = 0;
+	}
+}
+
+// FRAME-PROF: per-frame averages (ms) of vp_acc every 60 frames.
+// The last averages, for the FPS counter (View3D::DrawFPS): frame, main thread work
+// (frame minus idle and waits), render thread busy, render thread swap.
+float vita_perfShown[4];
+
+static void Com_VitaProfFrame( void ) {
+	static const char *names[VP_COUNT] = {
+		"frame", "idle", "sv", "ev", "cl", "cg", "scene", "world", "terrain", "static", "ents", "sort", "sky", "rthread",
+		"| cm main wait", "hold", "| cm rt wait", "hold"
+	};
+	static unsigned int last;
+	static int frames;
+	unsigned int now = VP_Now();
+	char line[512];
+	int i, n;
+
+	// The frame breakdown and the collision lock's timing only with the perf log on.
+	{
+		static cvar_t *perflog;
+		if ( !perflog ) {
+			perflog = Cvar_Get( "r_vita_perflog", "0", 0 );
+		}
+		vp_on = perflog->integer;
+		if ( !vp_on ) {
+			last = 0;
+			frames = 0;
+			for ( i = 0; i < VP_COUNT; i++ ) {
+				vp_acc[i] = 0;
+			}
+			return;
+		}
+	}
+
+	if ( last ) {
+		vp_acc[VP_FRAME] += now - last;
+	}
+	last = now;
+	if ( ++frames < 60 ) {
+		return;
+	}
+	vita_perfShown[0] = vp_acc[VP_FRAME] / 1000.0f / frames;
+	vita_perfShown[1] = ( vp_acc[VP_SV] + vp_acc[VP_CL] ) / 1000.0f / frames;
+	vita_perfShown[2] = vp_acc[VP_RTHREAD] / 1000.0f / frames;
+	n = Com_sprintf( line, sizeof( line ), "FRAME-PROF (ms/frame):" );
+	for ( i = 0; i < VP_COUNT; i++ ) {
+		n += Com_sprintf( line + n, sizeof( line ) - n, " %s=%.1f", names[i], vp_acc[i] / 1000.0f / frames );
+		vp_acc[i] = 0;
+	}
+	Com_Printf( "%s\n", line );
+	Com_VitaProfRenderThread( frames );
+	frames = 0;
+}
+#endif
+
 void Com_Frame( void ) {
 
 	int		msec, minMsec;
@@ -2254,7 +2781,15 @@ void Com_Frame( void ) {
 		return;			// an ERR_DROP was thrown
 	}
 
+#ifdef __vita__
+	// the game frames started on the server thread last frame (sv_vita_thread 2) end
+	// before anything here reads or changes the game
+	SV_VitaJoinGame();
+#endif
 	SV_SetFrameNumber(com_frameNumber);
+#ifdef __vita__
+	Com_VitaDrainIoPrints();
+#endif
 
 #ifndef DEDICATED
 	if (!com_dedicated || !com_dedicated->integer)
@@ -2324,6 +2859,10 @@ void Com_Frame( void ) {
     else
         minMsec = 1;
 
+#ifdef __vita__
+	Com_VitaProfFrame();
+#endif
+    VP_FBEGIN( vpIdle );
     do
     {
         if (com_sv_running->integer)
@@ -2343,6 +2882,7 @@ void Com_Frame( void ) {
         else
             NET_Sleep(timeVal - 1);
     } while (Com_TimeVal(minMsec));
+    VP_END( VP_IDLE, vpIdle );
 
     IN_Frame();
 
@@ -2370,6 +2910,11 @@ void Com_Frame( void ) {
         com_altivec->modified = qfalse;
     }
 
+#ifdef __vita__
+    // Reuse one target for both inputs while the server game worker is joined.
+    CL_VitaPrepareAimAssist( msec );
+#endif
+
     // mess with msec if needed
     msec = Com_ModifyMsec(msec);
 
@@ -2380,7 +2925,11 @@ void Com_Frame( void ) {
         timeBeforeServer = Sys_Milliseconds();
     }
 
-	SV_Frame( msec );
+	{
+		VP_FBEGIN( vpSv );
+		SV_Frame( msec );
+		VP_END( VP_SV, vpSv );
+	}
 
 	// if "dedicated" has been modified, start up
 	// or shut down the client system.
@@ -2412,9 +2961,13 @@ void Com_Frame( void ) {
 	if ( com_speeds->integer ) {
 		timeBeforeEvents = Sys_Milliseconds ();
 	}
-	Com_EventLoop();
-	if (CL_FinishedIntro()) {
-		Cbuf_Execute(msec);
+	{
+		VP_FBEGIN( vpEv );
+		Com_EventLoop();
+		if (CL_FinishedIntro()) {
+			Cbuf_Execute(msec);
+		}
+		VP_END( VP_EV, vpEv );
 	}
 
 
@@ -2425,7 +2978,11 @@ void Com_Frame( void ) {
 		timeBeforeClient = Sys_Milliseconds ();
 	}
 
-	CL_Frame( msec );
+	{
+		VP_FBEGIN( vpCl );
+		CL_Frame( msec );
+		VP_END( VP_CL, vpCl );
+	}
 
 	if ( com_speeds->integer ) {
 		timeAfter = Sys_Milliseconds ();
@@ -2508,6 +3065,9 @@ void Com_Frame( void ) {
 	}
 
 	Com_ReadFromPipe();
+#ifdef __SWITCH__
+	Com_PollSwitchCmdFile();
+#endif
 
     Sys_ProcessBackgroundTasks();
 

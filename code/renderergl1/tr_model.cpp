@@ -169,6 +169,56 @@ void RE_UnregisterServerModel(qhandle_t hModel)
 }
 
 /*
+** Model name hash: R_RegisterModelInternal looked every name up by a Q_stricmp over all
+** the loaded models (7% of a level load on the Vita). Every place that names a model
+** calls R_ModelHash_Add; a hit is confirmed against the slot's current name. A slot is
+** in at most one chain: adding it again (a freed slot reused, a reload naming the same
+** slot) unlinks it first, or its next link would cut the old chain or loop back on it.
+*/
+#define MODEL_HASH_SIZE 1024
+static int modelHashHead[MODEL_HASH_SIZE];   // slot + 1, 0 = end
+static int modelHashNext[MAX_MOD_KNOWN];
+static int modelHashBucket[MAX_MOD_KNOWN];   // bucket + 1, 0 = not linked
+
+static unsigned int R_ModelHash(const char *name)
+{
+    unsigned int h = 0;
+    for (; *name; name++) {
+        h = h * 31 + (unsigned char)tolower((unsigned char)*name);
+    }
+    return h & (MODEL_HASH_SIZE - 1);
+}
+
+void R_ModelHash_Add(model_t *mod)
+{
+    const unsigned int h = R_ModelHash(mod->name);
+    const int          slot = mod->index;
+
+    if (modelHashBucket[slot]) {
+        int *link = &modelHashHead[modelHashBucket[slot] - 1];
+        while (*link && *link != slot + 1) {
+            link = &modelHashNext[*link - 1];
+        }
+        if (*link) {
+            *link = modelHashNext[slot];
+        }
+    }
+    modelHashNext[slot]   = modelHashHead[h];
+    modelHashHead[h]      = slot + 1;
+    modelHashBucket[slot] = h + 1;
+}
+
+static int R_ModelHash_Find(const char *name)
+{
+    for (int i = modelHashHead[R_ModelHash(name)]; i; i = modelHashNext[i - 1]) {
+        if (i - 1 >= 1 && i - 1 < tr.numModels && !Q_stricmp(tr.models[i - 1].name, name)) {
+            return i - 1;
+        }
+    }
+    return 0;
+}
+
+/*
 ** R_RegisterModelInternal
 */
 static qhandle_t R_RegisterModelInternal(const char *name, qboolean bBeginTiki, qboolean use)
@@ -190,14 +240,13 @@ static qhandle_t R_RegisterModelInternal(const char *name, qboolean bBeginTiki, 
     //
     // search the currently loaded models
     //
-    for (hModel = 1; hModel < tr.numModels; hModel++) {
+    hModel = R_ModelHash_Find(name);
+    if (hModel) {
         mod = &tr.models[hModel];
-        if (!Q_stricmp(mod->name, name)) {
-            if (mod->type == MOD_BAD) {
-                return 0;
-            }
-            return hModel;
+        if (mod->type == MOD_BAD) {
+            return 0;
         }
+        return hModel;
     }
 
     // allocate a new model_t
@@ -209,6 +258,7 @@ static qhandle_t R_RegisterModelInternal(const char *name, qboolean bBeginTiki, 
 
     // only set the name after the model has been successfully loaded
     Q_strncpyz(mod->name, name, sizeof(mod->name));
+    R_ModelHash_Add(mod);
 
     // make sure the render thread is stopped
     R_IssuePendingRenderCommands();
@@ -318,6 +368,8 @@ void R_ModelInit(void)
 
     // leave a space for NULL model
     tr.numModels = 0;
+    Com_Memset(modelHashHead, 0, sizeof(modelHashHead));
+    Com_Memset(modelHashBucket, 0, sizeof(modelHashBucket));
 
     mod = R_AllocModel();
     Q_strncpyz(mod->name, "** BAD MODEL **", sizeof(mod->name));
@@ -712,6 +764,101 @@ void RB_DrawSkeletor(trRefEntity_t *ent)
 
 surfaceType_t skelSurface = SF_TIKI_SKEL;
 
+#ifdef __vita__
+/*
+=============
+Animation LOD (r_vita_animlod)
+
+Computing a character's skeleton (R_GetFrame: every channel of every blended animation)
+is a large part of the front end with a few dozen soldiers in view. One small on screen
+does not need it every frame: below VITA_ANIMLOD_FAR of projected size the bones are
+recomputed every second frame, below VITA_ANIMLOD_VERYFAR every third, and copied from
+a small per-entity cache in between. The viewmodel, portals and near characters always
+compute theirs.
+=============
+*/
+#define VITA_ANIMLOD_SLOTS     64
+#define VITA_ANIMLOD_MAXCHAN   160
+#define VITA_ANIMLOD_FAR       0.12f
+#define VITA_ANIMLOD_VERYFAR   0.03f
+
+typedef struct {
+    int              entityNumber;  /* -1 = free */
+    const dtiki_t   *tiki;
+    int              frame;         /* tr.frameCount when computed */
+    int              numTags;
+    skelBoneCache_t *bones;
+} vitaAnimLodSlot_t;
+
+static vitaAnimLodSlot_t s_animLod[VITA_ANIMLOD_SLOTS];
+static skelBoneCache_t  *s_animLodBones;
+static int               s_animLodNext;
+static cvar_t           *r_vita_animlod;
+
+static int R_VitaAnimLod_Interval(const trRefEntity_t *ent)
+{
+    float lod;
+
+    if (!r_vita_animlod) {
+        r_vita_animlod = ri.Cvar_Get("r_vita_animlod", "1", CVAR_ARCHIVE);
+    }
+    if (!r_vita_animlod->integer || tr.viewParms.isPortal || ent->e.entityNumber == ENTITYNUM_NONE
+        || (ent->e.renderfx & (RF_FIRST_PERSON | RF_DEPTHHACK))) {
+        return 1;
+    }
+    lod = ent->lodpercentage[0];
+    if (lod < VITA_ANIMLOD_VERYFAR) return 3;
+    if (lod < VITA_ANIMLOD_FAR) return 2;
+    return 1;
+}
+
+static vitaAnimLodSlot_t *R_VitaAnimLod_Find(int entityNumber)
+{
+    for (int i = 0; i < VITA_ANIMLOD_SLOTS; i++) {
+        if (s_animLod[i].bones && s_animLod[i].entityNumber == entityNumber) return &s_animLod[i];
+    }
+    return NULL;
+}
+
+static qboolean R_VitaAnimLod_Reuse(trRefEntity_t *ent, dtiki_t *tiki, int numTags, skelBoneCache_t *out)
+{
+    const int          interval = R_VitaAnimLod_Interval(ent);
+    vitaAnimLodSlot_t *slot;
+
+    if (interval <= 1 || !(slot = R_VitaAnimLod_Find(ent->e.entityNumber))) return qfalse;
+    if (slot->tiki != tiki || slot->numTags != numTags) return qfalse;
+    /* frame differences also cover the frame counter wrapping or a level change */
+    if ((unsigned int)(tr.frameCount - slot->frame) >= (unsigned int)interval) return qfalse;
+    Com_Memcpy(out, slot->bones, numTags * sizeof(skelBoneCache_t));
+    return qtrue;
+}
+
+static void R_VitaAnimLod_Store(trRefEntity_t *ent, dtiki_t *tiki, int numTags, const skelBoneCache_t *bones)
+{
+    vitaAnimLodSlot_t *slot;
+
+    if (R_VitaAnimLod_Interval(ent) <= 1 || numTags > VITA_ANIMLOD_MAXCHAN) return;
+    if (!s_animLodBones) {
+        s_animLodBones = (skelBoneCache_t *)ri.Malloc(VITA_ANIMLOD_SLOTS * VITA_ANIMLOD_MAXCHAN * sizeof(skelBoneCache_t));
+        if (!s_animLodBones) return;
+        for (int i = 0; i < VITA_ANIMLOD_SLOTS; i++) {
+            s_animLod[i].entityNumber = -1;
+            s_animLod[i].bones        = s_animLodBones + i * VITA_ANIMLOD_MAXCHAN;
+        }
+    }
+    slot = R_VitaAnimLod_Find(ent->e.entityNumber);
+    if (!slot) {
+        slot          = &s_animLod[s_animLodNext];
+        s_animLodNext = (s_animLodNext + 1) % VITA_ANIMLOD_SLOTS;
+    }
+    slot->entityNumber = ent->e.entityNumber;
+    slot->tiki         = tiki;
+    slot->frame        = tr.frameCount;
+    slot->numTags      = numTags;
+    Com_Memcpy(slot->bones, bones, numTags * sizeof(skelBoneCache_t));
+}
+#endif
+
 /*
 ==============
 R_AddSkelSurfaces
@@ -758,11 +905,11 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
     // don't add third_person objects if in a portal
     personalModel = (ent->e.renderfx & RF_THIRD_PERSON) && !tr.viewParms.isPortal;
 
-    outbones = &TIKI_Skel_Bones[TIKI_Skel_Bones_Index];
+    outbones = &backEndData->skelBones[backEndData->numSkelBones];
 
     num_tags = ri.TIKI_GetNumChannels(tiki);
 
-    if (num_tags + TIKI_Skel_Bones_Index > MAX_SKELBONES) {
+    if (num_tags + backEndData->numSkelBones > MAX_SKELBONES) {
         ri.Printf(PRINT_DEVELOPER, "R_AddSkelSurfaces: too many skeleton models visible on '%s'\n", tiki->a->name);
         return;
     }
@@ -816,6 +963,15 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
         }
     }
 
+#ifdef __vita__
+    /* Animation LOD: a character small on screen reuses the skeleton it got one or two
+     * frames ago instead of computing all its bones again. */
+    if (R_VitaAnimLod_Reuse(ent, tiki, num_tags, outbones)) {
+        ent->e.bonestart = backEndData->numSkelBones;
+        backEndData->numSkelBones += num_tags;
+        goto vita_bones_done;
+    }
+#endif
     newFrame = (skelAnimFrame_t *)ri.Hunk_AllocateTempMemory(
         sizeof(skelAnimFrame_t) + ri.TIKI_GetNumChannels(tiki) * sizeof(SkelMat4)
     );
@@ -846,8 +1002,14 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
 
     ri.Hunk_FreeTempMemory(newFrame);
 
-    ent->e.bonestart = TIKI_Skel_Bones_Index;
-    TIKI_Skel_Bones_Index += num_tags;
+#ifdef __vita__
+    R_VitaAnimLod_Store(ent, tiki, num_tags, &backEndData->skelBones[backEndData->numSkelBones]);
+#endif
+    ent->e.bonestart = backEndData->numSkelBones;
+    backEndData->numSkelBones += num_tags;
+#ifdef __vita__
+vita_bones_done:
+#endif
 
     ent->e.hasMorph = qfalse;
 
@@ -860,13 +1022,13 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
     // add morphs
     //
     added = ri.SKEL_GetMorphWeightFrame(
-        skeletor, ent->e.frameInfo[0].index, ent->e.frameInfo[0].time, &skeletorMorphCache[skeletorMorphCacheIndex]
+        skeletor, ent->e.frameInfo[0].index, ent->e.frameInfo[0].time, &backEndData->morphCache[backEndData->numMorphs]
     );
-    ent->e.morphstart = skeletorMorphCacheIndex;
+    ent->e.morphstart = backEndData->numMorphs;
 
     if (added) {
         // found morphs
-        skeletorMorphCacheIndex += added;
+        backEndData->numMorphs += added;
         ent->e.hasMorph = qtrue;
     }
 
@@ -940,6 +1102,20 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
     // FIXME: setup LOD
 }
 
+/* NEON-accelerated skinning math. Profiled on macOS (sample); RB_SkelMesh
+ * was ~23% of CPU in m1l1 m1l1 gameplay. These three helpers are called once
+ * per (weight,vertex) pair, so even a small win per call adds up over
+ * thousands of vertices/frame. The scalar path is preserved for non-NEON
+ * architectures (x86_64 macOS, etc.).
+ *
+ * Memory layout matters: bone->offset[4] and bone->matrix[3][4] are
+ * already 4-wide so we can `vld1q_f32` them directly. weight->offset and
+ * vert->normal are vec3_t (3-wide), so we use scalar lane loads via the
+ * `_n` multiply-add intrinsic instead of loading them as a vector. */
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#  include <arm_neon.h>
+#endif
+
 /*
 =============
 SkelVertGetNormal
@@ -947,6 +1123,14 @@ SkelVertGetNormal
 */
 inline static void SkelVertGetNormal(skeletorVertex_t *vert, skelBoneCache_t *bone, vec3_t out)
 {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    float32x4_t result = vmulq_n_f32(vld1q_f32(bone->matrix[0]), vert->normal[0]);
+    result = vmlaq_n_f32(result, vld1q_f32(bone->matrix[1]), vert->normal[1]);
+    result = vmlaq_n_f32(result, vld1q_f32(bone->matrix[2]), vert->normal[2]);
+    out[0] = vgetq_lane_f32(result, 0);
+    out[1] = vgetq_lane_f32(result, 1);
+    out[2] = vgetq_lane_f32(result, 2);
+#else
     out[0] = vert->normal[0] * bone->matrix[0][0] + vert->normal[1] * bone->matrix[1][0]
            + vert->normal[2] * bone->matrix[2][0];
 
@@ -955,6 +1139,7 @@ inline static void SkelVertGetNormal(skeletorVertex_t *vert, skelBoneCache_t *bo
 
     out[2] = vert->normal[0] * bone->matrix[0][2] + vert->normal[1] * bone->matrix[1][2]
            + vert->normal[2] * bone->matrix[2][2];
+#endif
 }
 
 /*
@@ -974,6 +1159,16 @@ SkelWeightGetXyz
 */
 inline static void SkelWeightGetXyz(skelWeight_t *weight, skelBoneCache_t *bone, vec3_t out)
 {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    float32x4_t result = vld1q_f32(bone->offset);
+    result = vmlaq_n_f32(result, vld1q_f32(bone->matrix[0]), weight->offset[0]);
+    result = vmlaq_n_f32(result, vld1q_f32(bone->matrix[1]), weight->offset[1]);
+    result = vmlaq_n_f32(result, vld1q_f32(bone->matrix[2]), weight->offset[2]);
+    result = vmulq_n_f32(result, weight->boneWeight);
+    out[0] += vgetq_lane_f32(result, 0);
+    out[1] += vgetq_lane_f32(result, 1);
+    out[2] += vgetq_lane_f32(result, 2);
+#else
     out[0] += ((weight->offset[0] * bone->matrix[0][0] + weight->offset[1] * bone->matrix[1][0]
                 + weight->offset[2] * bone->matrix[2][0])
                + bone->offset[0])
@@ -988,6 +1183,7 @@ inline static void SkelWeightGetXyz(skelWeight_t *weight, skelBoneCache_t *bone,
                 + weight->offset[2] * bone->matrix[2][2])
                + bone->offset[2])
             * weight->boneWeight;
+#endif
 }
 
 /*
@@ -997,6 +1193,20 @@ SkelWeightMorphGetXyz
 */
 inline static void SkelWeightMorphGetXyz(skelWeight_t *weight, skelBoneCache_t *bone, vec3_t totalmorph, vec3_t out)
 {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    /* point = totalmorph + weight->offset (3-wide; keep scalar). */
+    float px = totalmorph[0] + weight->offset[0];
+    float py = totalmorph[1] + weight->offset[1];
+    float pz = totalmorph[2] + weight->offset[2];
+    float32x4_t result = vld1q_f32(bone->offset);
+    result = vmlaq_n_f32(result, vld1q_f32(bone->matrix[0]), px);
+    result = vmlaq_n_f32(result, vld1q_f32(bone->matrix[1]), py);
+    result = vmlaq_n_f32(result, vld1q_f32(bone->matrix[2]), pz);
+    result = vmulq_n_f32(result, weight->boneWeight);
+    out[0] += vgetq_lane_f32(result, 0);
+    out[1] += vgetq_lane_f32(result, 1);
+    out[2] += vgetq_lane_f32(result, 2);
+#else
     vec3_t point;
 
     VectorAdd(totalmorph, weight->offset, point);
@@ -1012,6 +1222,7 @@ inline static void SkelWeightMorphGetXyz(skelWeight_t *weight, skelBoneCache_t *
     out[2] += ((point[0] * bone->matrix[0][2] + point[1] * bone->matrix[1][2] + point[2] * bone->matrix[2][2])
                + bone->offset[2])
             * weight->boneWeight;
+#endif
 }
 
 /*
@@ -1019,8 +1230,64 @@ inline static void SkelWeightMorphGetXyz(skelWeight_t *weight, skelBoneCache_t *
 RB_SkelMesh
 =============
 */
+#ifdef __vita__
+static qboolean s_skelMeshGpu; // RB_SkelMesh_Body drew the surface with GPU skinning
+static void     RB_SkelMesh_Body(skelSurfaceGame_t *sf);
+
+vpCpuSkin_t vp_cpuskin[VP_CPUSKIN_MAX];
+int         vp_cpuskinCount;
+
+/* Times each skeletal surface: GPU-skinned ones in one sum, CPU-skinned ones per
+ * surface and fallback reason (RT-PROF3), to see which fallbacks are worth fixing. */
 void RB_SkelMesh(skelSurfaceGame_t *sf)
 {
+    extern int         vita_skin_fail, vita_skin_failsub;
+    extern cvar_t     *r_vita_perflog;
+    unsigned int       t0, dt;
+    int                reason, i;
+
+    if (!r_vita_perflog || !r_vita_perflog->integer) {
+        RB_SkelMesh_Body(sf); /* the timing costs a clock read per surface: only for the perf log */
+        return;
+    }
+    t0                = VP_Now();
+    s_skelMeshGpu     = qfalse;
+    vita_skin_fail    = 1;
+    vita_skin_failsub = 0;
+    RB_SkelMesh_Body(sf);
+    dt = VP_Now() - t0;
+    if (s_skelMeshGpu) {
+        vp_rt[VPR_SKIN_GPU_US] += dt;
+        return;
+    }
+    reason = vita_skin_fail * 100 + vita_skin_failsub;
+    for (i = 0; i < vp_cpuskinCount; i++) {
+        if (vp_cpuskin[i].name == sf->name && vp_cpuskin[i].reason == reason) {
+            break;
+        }
+    }
+    if (i == vp_cpuskinCount) {
+        if (vp_cpuskinCount == VP_CPUSKIN_MAX) {
+            return;
+        }
+        vp_cpuskin[i].name   = sf->name;
+        vp_cpuskin[i].reason = reason;
+        vp_cpuskin[i].us     = 0;
+        vp_cpuskin[i].count  = 0;
+        vp_cpuskinCount++;
+    }
+    vp_cpuskin[i].us += dt;
+    vp_cpuskin[i].count++;
+}
+
+static void RB_SkelMesh_Body(skelSurfaceGame_t *sf)
+#else
+void RB_SkelMesh(skelSurfaceGame_t *sf)
+#endif
+{
+#ifdef __vita__
+    if (vita_skip_mask && (vita_skip_mask->integer & 1)) return;
+#endif
     unsigned int       baseIndex, baseVertex;
     unsigned int       render_count;
     unsigned int       indexes;
@@ -1080,6 +1347,7 @@ void RB_SkelMesh(skelSurfaceGame_t *sf)
 
     assert(bFound);
 
+
     //
     // Process LOD
     //
@@ -1137,6 +1405,28 @@ void RB_SkelMesh(skelSurfaceGame_t *sf)
         render_count = sf->numVerts;
     }
 
+#ifdef __vita__
+    /* Phase 2b: GPU skinning. Try to draw this surface through the vertex
+     * shader (vgl* pipeline), at the LOD just computed (render_count). If it
+     * handles it, skip the whole CPU skin path below; ineligible surfaces
+     * return qfalse and fall through to the CPU loop. bones is the same
+     * palette the CPU path uses a few lines down. */
+    if (r_vita_gpu_skinning && r_vita_gpu_skinning->integer && R_VitaGpuSkin_IsReady()) {
+        extern int vita_skin_fail;
+        skelBoneCache_t *gpuBones = &backEnd.data->skelBones[backEnd.currentEntity->e.bonestart];
+        if (R_VitaGpuSkin_DrawSurf(sf, tiki, skelmodel, gpuBones, scale, render_count)) {
+            vp_rt[VPR_SKIN_GPU]++;
+            s_skelMeshGpu = qtrue;
+            return;
+        }
+        vp_rt[VPR_SKIN_CPU]++;
+        vp_rt[VPR_SKINFAIL + (vita_skin_fail >= 0 && vita_skin_fail < 7 ? vita_skin_fail : 0)]++;
+    } else {
+        vp_rt[VPR_SKIN_CPU]++;
+        vp_rt[VPR_SKINFAIL + 1]++;
+    }
+#endif
+
     indexes = sf->numTriangles * 3;
     RB_CHECKOVERFLOW(render_count, indexes);
 
@@ -1191,8 +1481,25 @@ void RB_SkelMesh(skelSurfaceGame_t *sf)
     //
     // just copy the vertexes
     //
-    bones  = &TIKI_Skel_Bones[backEnd.currentEntity->e.bonestart];
-    morphs = &skeletorMorphCache[backEnd.currentEntity->e.morphstart];
+    bones  = &backEnd.data->skelBones[backEnd.currentEntity->e.bonestart];
+    morphs = &backEnd.data->morphCache[backEnd.currentEntity->e.morphstart];
+
+    /* Pre-compute &bones[localChannel] indexed by bone-index. The inner
+     * per-weight loops below otherwise call ri.TIKI_GetLocalChannel for
+     * EVERY weight of EVERY vertex (1000s of calls per NPC per frame).
+     * Profile (Mac sample, post-NEON) showed those lookups + the
+     * skelChannelList::GetLocalFromGlobal hop as ~5-6% of total CPU.
+     * Doing them once per bone (typically 50-80) collapses that to ~0. */
+    skelBoneCache_t *bonePtr[TIKI_MAX_BONES];
+    {
+        int b;
+        int numLocalBones = skelmodel->numBones;
+        for (b = 0; b < numLocalBones; b++) {
+            int chn  = skelmodel->pBones[b].channel;
+            int locl = ri.TIKI_GetLocalChannel(tiki, chn);
+            bonePtr[b] = &bones[locl];
+        }
+    }
 
     if (backEnd.currentEntity->e.hasMorph) {
         if (mesh > 0) {
@@ -1221,21 +1528,17 @@ void RB_SkelMesh(skelSurfaceGame_t *sf)
                     morph++;
                 }
 
+                /* Use cached bonePtr — skips ri.TIKI_GetLocalChannel. */
                 if (newVerts->numMorphs) {
-                    channelNum = skelmodel->pBones[morph->morphIndex].channel;
+                    bone = bonePtr[morph->morphIndex];
                 } else {
-                    channelNum = skelmodel->pBones[weight->boneIndex].channel;
+                    bone = bonePtr[weight->boneIndex];
                 }
-
-                boneNum = ri.TIKI_GetLocalChannel(tiki, channelNum);
-                bone    = &bones[boneNum];
 
                 SkelVertGetNormal(newVerts, bone, normal);
 
                 for (weightNum = 0; weightNum < newVerts->numWeights; weightNum++) {
-                    channelNum = skelmodel->pBones[weight->boneIndex].channel;
-                    boneNum    = ri.TIKI_GetLocalChannel(tiki, channelNum);
-                    bone       = &bones[boneNum];
+                    bone = bonePtr[weight->boneIndex];
 
                     if (!weightNum) {
                         SkelWeightMorphGetXyz(weight, bone, totalmorph, out);
@@ -1331,16 +1634,13 @@ void RB_SkelMesh(skelSurfaceGame_t *sf)
                 weight = (skelWeight_t *)((byte *)newVerts + sizeof(skeletorVertex_t)
                                           + sizeof(skeletorMorph_t) * newVerts->numMorphs);
 
-                channelNum = skelmodel->pBones[weight->boneIndex].channel;
-                boneNum    = ri.TIKI_GetLocalChannel(tiki, channelNum);
-                bone       = &bones[boneNum];
+                /* Use cached bonePtr — skips ri.TIKI_GetLocalChannel. */
+                bone = bonePtr[weight->boneIndex];
 
                 SkelVertGetNormal(newVerts, bone, normal);
 
                 for (weightNum = 0; weightNum < newVerts->numWeights; weightNum++) {
-                    channelNum = skelmodel->pBones[weight->boneIndex].channel;
-                    boneNum    = ri.TIKI_GetLocalChannel(tiki, channelNum);
-                    bone       = &bones[boneNum];
+                    bone = bonePtr[weight->boneIndex];
 
                     SkelWeightGetXyz(weight, bone, out);
 
@@ -1460,6 +1760,10 @@ RB_StaticMesh
 */
 void RB_StaticMesh(staticSurface_t *staticSurf)
 {
+#ifdef __vita__
+    if (vita_skip_mask && (vita_skip_mask->integer & 2)) return;
+    vp_rt[VPR_STATIC_SURFS]++;
+#endif
     int                i, j;
     dtiki_t           *tiki;
     skelSurfaceGame_t *surf;
@@ -1494,7 +1798,7 @@ void RB_StaticMesh(staticSurface_t *staticSurf)
     if (skelmodel->pLOD && r_staticlod->integer) {
         float lod_val;
 
-        lod_val = backEnd.currentStaticModel->lodpercentage[0];
+        lod_val = staticSurf->lodpercentage;
 
         if (surf->numVerts > 3) {
             skelIndex_t *collapseIndex;
@@ -1503,9 +1807,9 @@ void RB_StaticMesh(staticSurface_t *staticSurf)
 
             if (lod_tool->integer && !strcmp(backEnd.currentStaticModel->tiki->a->name, lod_tikiname->string)
                 && meshNum == lod_mesh->integer) {
-                lod_cutoff = GetToolLodCutoff(skelmodel, backEnd.currentStaticModel->lodpercentage[0]);
+                lod_cutoff = GetToolLodCutoff(skelmodel, staticSurf->lodpercentage);
             } else {
-                lod_cutoff = GetLodCutoff(skelmodel, backEnd.currentStaticModel->lodpercentage[0], 0);
+                lod_cutoff = GetLodCutoff(skelmodel, staticSurf->lodpercentage, 0);
             }
 
             collapseIndex = surf->pCollapseIndex;
@@ -1543,6 +1847,66 @@ void RB_StaticMesh(staticSurface_t *staticSurf)
         render_count = surf->numVerts;
     }
 
+#ifdef __vita__
+    /* Static model VBO (tr_vita_vbo.c): the surface's vertices, colours included, are
+     * already on the GPU in world space, with index lists at a few levels of detail;
+     * only an index range is queued: the smallest level keeping at least render_count
+     * vertices (as much detail as the CPU path, or more). */
+    {
+        const vitaStaticVboEntry_t *e =
+            staticSurf->vitaVboEntry >= 0 ? R_VitaStaticVBO_Entry(staticSurf->vitaVboEntry) : NULL;
+        if (e && g_vitaStaticWorld && !backEnd.viewParms.isPortal && !backEnd.viewParms.isPortalSky && backEnd.data->staticModelData
+            && !backEnd.currentStaticModel->useSpecialLighting
+            && r_drawspherelights->integer && !tess.fogNum) {
+            int l = 0, first, n;
+
+            while (l + 1 < e->lodCount && e->lodVerts[l + 1] >= render_count) {
+                l++;
+            }
+            first = e->lodIndexOffset[l];
+            n     = e->lodNumIndexes[l];
+            staticModelNumIndexes[backEnd.currentStaticModel - backEnd.refdef.staticModels] += n;
+            if (n <= 0) {
+                return;
+            }
+            if (tess.useVitaWorldVBO && tess.vitaVboChunk == e->chunk) {
+                const int r = tess.vitaVboRangeCount;
+                if (r > 0 && tess.vitaVboRangeFirst[r - 1] + tess.vitaVboRangeCount_[r - 1] == first) {
+                    tess.vitaVboRangeCount_[r - 1] += n;
+                    tess.numIndexes += n;
+                    return;
+                }
+                if (r < VITA_VBO_MAX_RANGES) {
+                    tess.vitaVboRangeFirst[r]  = first;
+                    tess.vitaVboRangeCount_[r] = n;
+                    tess.vitaVboRangeCount     = r + 1;
+                    tess.numIndexes += n;
+                    return;
+                }
+            }
+            if (tess.numIndexes > 0 || tess.numVertexes > 0 || tess.useVitaWorldVBO) {
+                shader_t *shader = tess.shader;
+                RB_EndSurface();
+                RB_BeginSurface(shader);
+            }
+            tess.useVitaWorldVBO       = qtrue;
+            tess.vitaVboChunk          = e->chunk;
+            tess.vitaVboRangeFirst[0]  = first;
+            tess.vitaVboRangeCount_[0] = n;
+            tess.vitaVboRangeCount     = 1;
+            tess.numIndexes            = n;   /* the stage iterator draws only when non-zero */
+            tess.numVertexes           = 0;   /* no per-vertex stage work */
+            tess.vertexColorValid      = qtrue;
+            return;
+        }
+        if (tess.useVitaWorldVBO) {
+            /* a VBO batch in tess: draw it before queuing client-array vertices */
+            shader_t *shader = tess.shader;
+            RB_EndSurface();
+            RB_BeginSurface(shader);
+        }
+    }
+#endif
     indexes = surf->numTriangles * 3;
     RB_CHECKOVERFLOW(render_count, surf->numTriangles);
 
@@ -1583,6 +1947,50 @@ void RB_StaticMesh(staticSurface_t *staticSurf)
         tess.numIndexes += j;
     }
 
+#ifdef __vita__
+    if (g_vitaStaticWorld) {
+        /* merged batch (tr_backend.c): the instance's transform applied here, as
+         * R_RotateForStaticModel would through the modelview */
+        const cStaticModelUnpacked_t *SM    = backEnd.currentStaticModel;
+        const float                   scale = SM->tiki->load_scale * SM->scale;
+        /* The matrix in locals: the stores into tess may alias SM for the compiler, which
+         * then reloaded all of it for every vertex. Normals only for the shaders that read
+         * them (the colours come baked from staticModelData). */
+        const float ox = SM->origin[0], oy = SM->origin[1], oz = SM->origin[2];
+        const float a0 = SM->axis[0][0], a1 = SM->axis[0][1], a2 = SM->axis[0][2];
+        const float b0 = SM->axis[1][0], b1 = SM->axis[1][1], b2 = SM->axis[1][2];
+        const float c0 = SM->axis[2][0], c1 = SM->axis[2][1], c2 = SM->axis[2][2];
+        const float sa0 = scale * a0, sa1 = scale * a1, sa2 = scale * a2;
+        const float sb0 = scale * b0, sb1 = scale * b1, sb2 = scale * b2;
+        const float sc0 = scale * c0, sc1 = scale * c1, sc2 = scale * c2;
+        float      *xyz = tess.xyz[baseVertex];
+        for (j = 0; j < render_count; j++, xyz += 4) {
+            const float *p = surf->pStaticXyz[j];
+            const float  px = p[0], py = p[1], pz = p[2], pw = p[3];
+            xyz[0] = ox + sa0 * px + sb0 * py + sc0 * pz;
+            xyz[1] = oy + sa1 * px + sb1 * py + sc1 * pz;
+            xyz[2] = oz + sa2 * px + sb2 * py + sc2 * pz;
+            xyz[3] = pw;
+        }
+        if (tess.shader && tess.shader->needsNormal) {
+            float *nrm = tess.normal[baseVertex];
+            for (j = 0; j < render_count; j++, nrm += 4) {
+                const float *n = surf->pStaticNormal[j];
+                const float  nx = n[0], ny = n[1], nz = n[2], nw = n[3];
+                nrm[0] = a0 * nx + b0 * ny + c0 * nz;
+                nrm[1] = a1 * nx + b1 * ny + c1 * nz;
+                nrm[2] = a2 * nx + b2 * ny + c2 * nz;
+                nrm[3] = nw;
+            }
+        }
+    }
+#endif
+#ifdef __vita__
+    /* same layouts on both sides: one block copy each */
+    if (g_vitaStaticWorld) {
+        memcpy(tess.texCoords[baseVertex], surf->pStaticTexCoords, render_count * sizeof(tess.texCoords[0]));
+    } else
+#endif
     for (j = 0; j < render_count; j++) {
         Vector4Copy(surf->pStaticXyz[j], tess.xyz[baseVertex + j]);
         Vector4Copy(surf->pStaticNormal[j], tess.normal[baseVertex + j]);
@@ -1592,20 +2000,24 @@ void RB_StaticMesh(staticSurface_t *staticSurf)
         tess.texCoords[baseVertex + j][1][1] = surf->pStaticTexCoords[j][1][1];
     }
 
-    if (backEndData->staticModelData) {
+    if (backEnd.data->staticModelData) {
         const size_t offset =
             backEnd.currentStaticModel->firstVertexData + staticSurf->ofsStaticData * sizeof(color4ub_t);
         assert(offset < tr.world->numStaticModelData * sizeof(color4ub_t));
         assert(offset + render_count * sizeof(color4ub_t) <= tr.world->numStaticModelData * sizeof(color4ub_t));
 
-        const color4ub_t *in = (const color4ub_t *)&backEndData->staticModelData[offset];
+        const color4ub_t *in = (const color4ub_t *)&backEnd.data->staticModelData[offset];
 
+#ifdef __vita__
+        memcpy(tess.vertexColors[baseVertex], in, render_count * sizeof(color4ub_t));
+#else
         for (i = 0; i < render_count; i++) {
             tess.vertexColors[baseVertex + i][0] = in[i][0];
             tess.vertexColors[baseVertex + i][1] = in[i][1];
             tess.vertexColors[baseVertex + i][2] = in[i][2];
             tess.vertexColors[baseVertex + i][3] = in[i][3];
         }
+#endif
     } else {
         for (i = 0; i < render_count; i++) {
             tess.vertexColors[baseVertex + i][0] = 0xFF;

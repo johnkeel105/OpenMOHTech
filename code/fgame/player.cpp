@@ -2674,6 +2674,15 @@ void Player::ChooseSpawnPoint(void)
     // set up the player's spawn location
     PlayerStart *p = SelectSpawnPoint(this);
     setOrigin(p->origin + Vector(0, 0, 1));
+#ifdef __SWITCH__
+    // Keep the player-state origin in sync with the entity origin so the first
+    // Pmove (which reads client->ps.origin) doesn't snap the player back to
+    // (0,0,0). The MP ClientBegin path does this explicitly; the SP path relied
+    // on it happening implicitly, which doesn't hold on the single-binary Switch.
+    client->ps.origin[0] = origin[0];
+    client->ps.origin[1] = origin[1];
+    client->ps.origin[2] = origin[2];
+#endif
     origin.copyTo(edict->s.origin2);
     edict->s.renderfx |= RF_FRAMELERP;
 
@@ -2747,11 +2756,18 @@ void Player::Respawn(Event *ev)
         gi.centerprintf(edict, " ");
         m_bReadyToRespawn = false;
     } else {
+#ifdef __SWITCH__
+        /* Saving is disabled on the Switch, so g_lastsave still holds a stale
+         * save name from another level -- loadlastgame would warp the player to
+         * the wrong map on death. Restart the current level instead. */
+        gi.SendConsoleCommand("restart\n");
+#else
         if (g_lastsave->string && *g_lastsave->string) {
             gi.SendConsoleCommand("loadlastgame\n");
         } else {
             gi.SendConsoleCommand("restart\n");
         }
+#endif
 
         logfile_started = qfalse;
     }

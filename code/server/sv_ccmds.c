@@ -179,6 +179,39 @@ static void SV_Map_f( void ) {
 		Com_sprintf( mapname, sizeof( mapname ), "%s", Cmd_Argv( 1 ) );
 	}
 
+#if defined(__vita__) || defined(__SWITCH__)
+	/* Briefing → first-level transition is unstable on the single-binary
+	 * console ports (Vita .suprx PRX and Switch NRO): the modules can't
+	 * truly reload (static C++ initialisers don't re-run), so the second
+	 * InitGame leaves fgame globals + engine-side UI caches half-stale.
+	 * On Switch this specifically leaves the briefing MENU stuck on top of
+	 * the level holding KEYCATCH_UI, so the player can't move or look.
+	 * Rewrite the campaign launcher's "map briefing/briefingN" into the
+	 * corresponding mission start map: the user clicks Mission N from the
+	 * menu and jumps straight into the level — single fresh module/state,
+	 * no double InitGame, no stuck briefing. */
+	{
+		static const struct { const char *brief; const char *level; } redirect[] = {
+			{ "briefing/briefing1", "m1l1" },
+			{ "briefing/briefing2", "m2l1" },
+			{ "briefing/briefing3", "m3l1" },
+			{ "briefing/briefing4", "m4l1" },
+			{ "briefing/briefing5", "m5l1" },
+			{ "briefing/briefing6", "m6l1" },
+			{ NULL, NULL },
+		};
+		int i;
+		for( i = 0; redirect[i].brief; i++ ) {
+			if( !Q_stricmp( mapname, redirect[i].brief ) ) {
+				Com_Printf( "[port] Redirecting %s -> %s (briefing skip)\n",
+				            mapname, redirect[i].level );
+				Q_strncpyz( mapname, redirect[i].level, sizeof( mapname ) );
+				break;
+			}
+		}
+	}
+#endif
+
 	Com_BackslashToSlash( mapname );
 
 	spawnpos = strchr( mapname, '$' );
@@ -2232,6 +2265,10 @@ qboolean SV_ArchiveLevelFile(qboolean loading, qboolean autosave)
 	Com_DPrintf("SV_ArchiveLevelFile()\n");
 	name = Com_GetArchiveFileName(svs.gameName, "sav");
 	if (loading) {
+#ifdef __vita__
+		// A save may still be on its way to the memory card (deferred write).
+		S_VitaIoWaitIdle();
+#endif
 		if (!ge->ReadLevel(name, (byte **)&cls.savedCgameState, &cls.savedCgameStateSize)) {
 			return qfalse;
 		}
@@ -2251,6 +2288,48 @@ qboolean SV_ArchiveLevelFile(qboolean loading, qboolean autosave)
 			FS_FCloseFile(f);
 		}
 	} else {
+#if defined(__SWITCH__)
+		/* (Vita: re-enabled 2026-09-24. The stale state described below is now reset
+		 * at CG_Shutdown -- CG_ShutdownCommandManager frees the previous level's
+		 * emitters/temp models, CG_ShutdownSpecialEffectsManager its effect Events.)
+		 *
+		 * CONSOLES: skip ALL level saves. The cross-level cached-module statics
+		 * make the save path unstable: the cgame-state archive
+		 * (CG_SaveStateToBuffer -> ClientGameCommandManager::ArchiveToMemory) walks
+		 * the persistent m_emitters/tempmodel lists, which now retain stale
+		 * spawnthings from the previous level (TAG_CGAME is kept alive for the
+		 * transition fix), and data-aborts in str::operator= on a freed model name
+		 * (Vita coredump, right after passing m1l2). Skipping keeps the campaign
+		 * playable end-to-end crash-free; real cross-level save serialization is the
+		 * deep TODO (needs the transient cgame state reset per level before it can
+		 * be archived safely).
+		 *
+		 * Original Switch notes follow:
+		 * Saving the level via G_ArchiveLevel dereferences a bad pointer in the
+		 * level state on the single-binary Switch build -> data-abort crash.
+		 * Seen on BOTH the level-start autosave ("<map>0000", float-as-pointer)
+		 * and the scripted mid-level checkpoint ("<map>0001", NULL deref).
+		 * In-map autosaves on the FIRST level worked, so the archiver itself is
+		 * fine -- the cross-level transition leaves a stale/uninitialised
+		 * pointer in the persistent statics. Skip ALL level saves so the
+		 * campaign can be played through end to end; proper cross-level save
+		 * serialization is still TODO (the deep transition-stability fix).
+		 *
+		 * Per the user request: NO automatic level-start / transition autosave on
+		 * the Switch (that is the one that crashed on the m1l1 -> m1l2a load).
+		 * Manual menu saves and scripted checkpoints (autosave == qfalse) still
+		 * run -- the object that crashed the save (a stray HelmetObject) is now
+		 * FL_DONTSAVE, so they should serialize cleanly. The [save] >> ... and
+		 * [save] ent ... instrumentation stays in G_ArchiveLevel to pin any
+		 * remaining bad object if a manual/scripted save still aborts. */
+		/* UPDATE: the user confirmed even the scripted "automatic" checkpoint
+		 * saves (autosave == qfalse) crash -- they archive fine and print
+		 * "Game Saved", then abort in the post-save path (Z_Free of the cgame
+		 * state buffer). The whole level-save path is unstable on the
+		 * single-binary Switch, so skip ALL level saves. The campaign plays
+		 * crash-free; real saving waits on the deep serialization fix. */
+		return qtrue;
+#endif
 		cls.savedCgameStateSize = cge->CG_SaveStateToBuffer(&cls.savedCgameState, svs.time);
 		ge->WriteLevel(name, autosave, (byte **)&cls.savedCgameState, &cls.savedCgameStateSize);
 		Z_Free(cls.savedCgameState);
@@ -2310,7 +2389,16 @@ qboolean SV_ArchiveServerFile(qboolean loading, qboolean autosave)
 	name = Com_GetArchiveFileName(svs.gameName, "ssv");
 
 	if (!loading) {
+#ifdef __vita__
+		const int vitaSsT0 = Sys_Milliseconds();
+#endif
+#ifdef __vita__
+		// Built in memory; the I/O worker writes it to the card (FS_FCloseFile below).
+		f = FS_VitaFOpenFileWriteDeferred_HomeData(name);
+		Com_Printf("SAVE-PROF: ssv fopen=%d ms\n", Sys_Milliseconds() - vitaSsT0);
+#else
 		f = FS_FOpenFileWrite_HomeData(name);
+#endif
 		if (!f) {
 			Com_Printf("Couldn't write %s\n", name);
 			return qfalse;
@@ -2361,14 +2449,32 @@ qboolean SV_ArchiveServerFile(qboolean loading, qboolean autosave)
 		}
 
 		Com_SwapSaveStruct(&save);
+#ifdef __vita__
+		const int vitaSsT1 = Sys_Milliseconds();
+#endif
 		FS_Write(&save, sizeof(savegamestruct_t), f);
 		S_Save(f);
+#ifdef __vita__
+		const int vitaSsT2 = Sys_Milliseconds();
+#endif
 		CM_WritePortalState(f);
+#ifdef __vita__
+		const int vitaSsT3 = Sys_Milliseconds();
+#endif
 		FS_FCloseFile(f);
+#ifdef __vita__
+		Com_Printf("SAVE-PROF: ssv open+header=%d ms, sound=%d ms, portals=%d ms, close=%d ms\n",
+			vitaSsT1 - vitaSsT0, vitaSsT2 - vitaSsT1, vitaSsT3 - vitaSsT2, Sys_Milliseconds() - vitaSsT3);
+#endif
 
+#ifndef __vita__
+		/* Vita: skipped. The save thumbnail reads the framebuffer back (a full GPU
+		 * sync), resamples and writes a TGA to the memory card: ~870 ms on hardware,
+		 * the hitch at every scripted checkpoint save. Saves work without it. */
 		name = Com_GetArchiveFileName(svs.gameName, "tga");
 		Com_sprintf(cmdString, sizeof(cmdString), "saveshot %s 256 256\n", name);
 		Cbuf_ExecuteText(svs.autosave ? EXEC_INSERT : EXEC_NOW, cmdString);
+#endif
 	} else {
 		FS_FOpenFileRead(name, &f, qfalse, qtrue);
 		if (!f) {
@@ -2412,6 +2518,11 @@ void SV_Loadgame_f(void)
 	const char *name;
 	const char *archive_name;
 	qboolean    bStartedGame;
+
+#ifdef __vita__
+	// A save may still be on its way to the memory card (deferred write).
+	S_VitaIoWaitIdle();
+#endif
 
 	if (com_cl_running && com_cl_running->integer && clc.state != CA_DISCONNECTED && cg_gametype->integer
 		|| com_sv_running && com_sv_running->integer && g_gametype->integer != GT_SINGLE_PLAYER) {
@@ -2479,6 +2590,11 @@ void SV_Loadgame_f(void)
 SV_SavegameFilename
 ==================
 */
+#ifdef __vita__
+static char sv_vitaSaveKey[MAX_QPATH + 256];
+static int  sv_vitaSaveNext = -1;
+#endif
+
 void SV_SavegameFilename(const char *name, char *fileName, int length)
 {
 #ifndef DEDICATED
@@ -2490,7 +2606,43 @@ void SV_SavegameFilename(const char *name, char *fileName, int length)
 	int         b;
 	int         c;
 
-	for (num = 0; num < 10000; num++) {
+	num = 0;
+#ifdef __vita__
+	{
+		/* Every checkpoint takes the first free "<map>NNNN" number, and finding it opened
+		 * every existing save from 0000 upward: hundreds of memory card opens per checkpoint
+		 * once saves pile up (287 on the test device), growing with each save. List the
+		 * save folder once per map instead and remember the next number. */
+		char        key[MAX_QPATH + 256];
+		char      **files;
+		int         numFiles, i, nameLen, n;
+
+		Com_sprintf(key, sizeof(key), "%s|%s", Com_GetArchiveFolder(), name);
+		if (sv_vitaSaveNext >= 0 && !strcmp(key, sv_vitaSaveKey) && sv_vitaSaveNext < 10000) {
+			// Known next number: no card probe at all (even one miss costs ~60 ms).
+			num = sv_vitaSaveNext;
+			Com_sprintf(fileName, length, "%s%i%i%i%i", name, num / 1000, num % 1000 / 100, num % 100 / 10, num % 10);
+			sv_vitaSaveNext = num + 1;
+			return;
+		} else {
+			nameLen = strlen(name);
+			files   = FS_ListFiles(Com_GetArchiveFolder(), "ssv", qfalse, &numFiles);
+			for (i = 0; i < numFiles; i++) {
+				const char *f = files[i];
+				if (Q_stricmpn(f, name, nameLen) || strlen(f) != nameLen + 8 || Q_stricmp(f + nameLen + 4, ".ssv")) {
+					continue;
+				}
+				n = atoi(f + nameLen);
+				if (n + 1 > num) {
+					num = n + 1;
+				}
+			}
+			FS_FreeFileList(files);
+			Q_strncpyz(sv_vitaSaveKey, key, sizeof(sv_vitaSaveKey));
+		}
+	}
+#endif
+	for (; num < 10000; num++) {
 		a          = num / 1000;
 		b          = num % 1000 / 100;
 		c          = num % 1000 % 100 / 10;
@@ -2502,6 +2654,10 @@ void SV_SavegameFilename(const char *name, char *fileName, int length)
 			break;
 		}
 	}
+#ifdef __vita__
+	// This number is being taken now; the next checkpoint starts after it.
+	sv_vitaSaveNext = num + 1;
+#endif
 #endif
 }
 
@@ -2581,6 +2737,18 @@ void SV_SaveGame(const char *gamename, qboolean autosave)
 		return;
 	}
 
+#ifdef __vita__
+	/* Vita: the AUTOMATIC level-start/transition autosave (SV_Autosavegame_f ->
+	 * SV_SaveGame(NULL, qtrue), fired from SV_SpawnServer in sv_init.c) archives
+	 * the half-built next-level state on the single-binary .suprx and faults on
+	 * the cross-level transition -- the crash seen walking into the 2nd level.
+	 * The user wants MANUAL saves only, so drop every automatic save here.
+	 * Manual menu saves (autosave == qfalse) fall through and run normally. */
+	if (autosave) {
+		return;
+	}
+#endif
+
 	if (gamename) {
 		Q_strncpyz(name, gamename, sizeof(name));
 	} else {
@@ -2588,7 +2756,13 @@ void SV_SaveGame(const char *gamename, qboolean autosave)
 		for (ptr = strchr(mname, '/'); ptr != NULL; ptr = strchr(mname, '/')) {
 			*ptr = '_';
 		}
+#ifdef __vita__
+		const int vitaNameT0 = Sys_Milliseconds();
+#endif
 		SV_SavegameFilename(mname, name, sizeof(name));
+#ifdef __vita__
+		Com_Printf("SAVE-PROF: pick name=%d ms\n", Sys_Milliseconds() - vitaNameT0);
+#endif
 	}
 
 	if (strstr(name, "..") || strchr(name, '/') || strchr(name, '\\')) {
@@ -2605,6 +2779,9 @@ void SV_SaveGame(const char *gamename, qboolean autosave)
 
 	Q_strncpyz(svs.gameName, name, sizeof(svs.gameName));
 
+#ifdef __vita__
+	const int vitaSaveT0 = Sys_Milliseconds();
+#endif
 	if (!SV_ArchiveLevelFile(qfalse, autosave)) {
 		if (cls.savedCgameState) {
 			Z_Free(cls.savedCgameState);
@@ -2612,7 +2789,15 @@ void SV_SaveGame(const char *gamename, qboolean autosave)
 		}
 	}
 
+#ifdef __vita__
+	const int vitaSaveT1 = Sys_Milliseconds();
+#endif
 	SV_ArchiveServerFile(qfalse, autosave);
+#ifdef __vita__
+	/* Checkpoint saves run on the main thread mid-game (hardware hitch): split the cost. */
+	Com_Printf("SAVE-PROF: level archive=%d ms, server archive + saveshot=%d ms\n",
+		vitaSaveT1 - vitaSaveT0, Sys_Milliseconds() - vitaSaveT1);
+#endif
 
 	Com_Printf("Done.\n");
 
@@ -2666,7 +2851,13 @@ void SV_CheckSaveGame(void)
 	if (cl.serverTime >= svs.time) {
 		bSavegame = qfalse;
 		SV_SaveGame(savegame_name[0] ? savegame_name : NULL, qfalse);
+#ifdef __vita__
+		const int vitaUiT0 = Sys_Milliseconds();
+#endif
 		UI_SetupFiles();
+#ifdef __vita__
+		Com_Printf("SAVE-PROF: UI_SetupFiles=%d ms\n", Sys_Milliseconds() - vitaUiT0);
+#endif
 	}
 #endif
 }

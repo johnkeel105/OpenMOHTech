@@ -42,6 +42,12 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "../corepp/tiki.h"
 
+#ifdef __vita__
+#    include "../qcommon/vita_aim_assist.h"
+#    include "g_utils.h"
+#    include "worldspawn.h"
+#endif
+
 #ifdef WIN32
 #    include <intrin.h>
 #endif
@@ -307,7 +313,7 @@ void G_InitGame(int levelTime, int randomSeed)
         //  This frees alias list to avoid filling up memory
         gi.GlobalAlias_Clear();
     }
-}
+    }
 
 /*
 ============
@@ -318,7 +324,7 @@ G_SpawnEntities
 void G_SpawnEntities(char *entities, int svsTime)
 {
     level.SpawnEntities(entities, svsTime);
-}
+    }
 
 /*
 ===============
@@ -423,6 +429,38 @@ G_AddGEntity
 
 ================
 */
+#include "g_vitaprof.h"
+
+#ifdef __vita__
+unsigned int gp_acc[GP_COUNT];
+static int   gp_frames;
+
+static void G_VitaProfFrame(void)
+{
+    static const char *names[GP_COUNT] = {
+        "events", "preanimate", "scripts", "nav", "smoke", "actors", "player", "others", "endframes", "total",
+        "| ai:parms", "state", "angles", "anim", "move", "bones", "steps", "nactors", "nents"
+    };
+    char line[768];
+    int  i, n;
+
+    if (++gp_frames < 60) {
+        return;
+    }
+    n = Com_sprintf(line, sizeof(line), "G-PROF (ms/frame):");
+    for (i = 0; i < GP_COUNT; i++) {
+        if (i >= GP_NACTORS) {
+            n += Com_sprintf(line + n, sizeof(line) - n, " %s=%d", names[i], gp_acc[i] / gp_frames);
+        } else {
+            n += Com_sprintf(line + n, sizeof(line) - n, " %s=%.1f", names[i], gp_acc[i] / 1000.0f / gp_frames);
+        }
+        gp_acc[i] = 0;
+    }
+    gi.Printf("%s\n", line);
+    gp_frames = 0;
+}
+#endif
+
 void G_AddGEntity(gentity_t *edict, qboolean showentnums)
 {
     unsigned long long start, end;
@@ -442,7 +480,16 @@ void G_AddGEntity(gentity_t *edict, qboolean showentnums)
             g_fMsecPerClock
         );
     } else {
+#ifdef __vita__
+        const int slot = ent->IsSubclassOfActor() ? GP_ACTORS : ent->IsSubclassOfPlayer() ? GP_PLAYER : GP_OTHERS;
+        gp_acc[GP_NENTS]++;
+        if (slot == GP_ACTORS) {
+            gp_acc[GP_NACTORS]++;
+        }
+        GP(slot, G_RunEntity(ent));
+#else
         G_RunEntity(ent);
+#endif
     }
 
     // remove the entity in case of invalid server flags
@@ -483,6 +530,9 @@ void G_RunFrame(int levelTime, int frameTime)
     static int         processedFrameID         = 0;
 
     try {
+#ifdef __vita__
+        const unsigned int gpFrameStart = sceKernelGetProcessTimeLow();
+#endif
         g_iInThinks = 0;
 
         if (g_showmem->integer) {
@@ -507,7 +557,7 @@ void G_RunFrame(int levelTime, int frameTime)
         level.setTime(levelTime);
 
         if (level.intermissiontime || level.died_already) {
-            L_ProcessPendingEvents();
+            GP(GP_EVENTS, L_ProcessPendingEvents());
             G_ClientDoBlends();
 
             if (g_gametype->integer != GT_SINGLE_PLAYER && g_maxintermission->value != 0.0f) {
@@ -528,7 +578,7 @@ void G_RunFrame(int levelTime, int frameTime)
 
         // Process most of the events before the physics are run
         // so that we can affect the physics immediately
-        L_ProcessPendingEvents();
+        GP(GP_EVENTS, L_ProcessPendingEvents());
 
         Director.AllowPause(true);
         Director.Pause();
@@ -546,17 +596,17 @@ void G_RunFrame(int levelTime, int frameTime)
             if (actor->IsSubclassOfActor()) {
                 actor->m_bUpdateAnimDoneFlags = false;
                 if (actor->m_bAnimating) {
-                    actor->PreAnimate();
+                    GP(GP_PREANIMATE, actor->PreAnimate());
                 }
             }
         }
 
         g_iInThinks++;
-        Director.Unpause();
+        GP(GP_SCRIPTS, Director.Unpause());
         g_iInThinks--;
 
         // Process any pending events that got posted during the script code
-        L_ProcessPendingEvents();
+        GP(GP_EVENTS, L_ProcessPendingEvents());
 
         path_checksthisframe = 0;
 
@@ -566,14 +616,13 @@ void G_RunFrame(int levelTime, int frameTime)
 
         PathManager.ShowNodes();
 
-        G_Navigation_Frame();
+        GP(GP_NAV, G_Navigation_Frame());
 
         showentnums = (sv_showentnums->integer && (g_gametype->integer == GT_SINGLE_PLAYER || sv_cheats->integer));
 
         g_iInThinks++;
 
-        G_UpdateSmokeSprites();
-        level.UpdateBadPlaces();
+        GP(GP_SMOKE, G_UpdateSmokeSprites(); level.UpdateBadPlaces());
 
         processedFrameID++;
 
@@ -627,16 +676,17 @@ void G_RunFrame(int levelTime, int frameTime)
         g_bBeforeThinks = qfalse;
 
         // Process any pending events that got posted during the physics code.
-        L_ProcessPendingEvents();
-        level.DoEarthquakes();
-
-        // build the playerstate_t structures for all players
-        G_ClientEndServerFrames();
+        GP(GP_EVENTS, L_ProcessPendingEvents());
+        GP(GP_ENDFRAMES, level.DoEarthquakes(); G_ClientEndServerFrames());
 
         level.Unregister(STRING_POSTTHINK);
 
         // Process any pending events that got posted during the script code
-        L_ProcessPendingEvents();
+        GP(GP_EVENTS, L_ProcessPendingEvents());
+#ifdef __vita__
+        gp_acc[GP_TOTAL] += sceKernelGetProcessTimeLow() - gpFrameStart;
+        G_VitaProfFrame();
+#endif
 
         // show how many traces the game code is doing
         if (sv_traceinfo->integer) {
@@ -1467,22 +1517,34 @@ qboolean G_ArchiveLevel(
             }
         }
 
+#ifdef __SWITCH__
+#define SAVEDBG(x) do { if (arc.Saving()) gi.Printf("[save] >> " x "\n"); } while(0)
+#else
+#define SAVEDBG(x) ((void)0)
+#endif
+
         // archive the game object
+        SAVEDBG("game");
         arc.ArchiveObject(&game);
 
         // archive Level
+        SAVEDBG("level");
         arc.ArchiveObject(&level);
 
         // archive camera paths
+        SAVEDBG("CameraMan");
         arc.ArchiveObject(&CameraMan);
 
         // archive paths
+        SAVEDBG("PathManager");
         arc.ArchiveObject(&PathManager);
 
         // archive script controller
+        SAVEDBG("Director");
         arc.ArchiveObject(&Director);
 
         // archive lightstyles
+        SAVEDBG("lightStyles");
         arc.ArchiveObject(&lightStyles);
 
         if (arc.Saving()) {
@@ -1503,6 +1565,7 @@ qboolean G_ArchiveLevel(
 
         if (arc.Saving()) {
             // write out the world
+            SAVEDBG("world");
             arc.ArchiveObject(world);
 
             for (edict = active_edicts.next; edict != &active_edicts; edict = edict->next) {
@@ -1510,6 +1573,9 @@ qboolean G_ArchiveLevel(
                     continue;
                 }
 
+#ifdef __SWITCH__
+                gi.Printf("[save] ent %d %s\n", edict->entity->entnum, edict->entity->getClassID());
+#endif
                 arc.ArchiveObject(edict->entity);
             }
         } else {
@@ -1630,6 +1696,140 @@ qboolean G_ReadLevel(const char *filename, byte **savedCgameState, size_t *saved
     return status;
 }
 
+#ifdef __vita__
+struct VitaAimSight {
+    int playerNum;
+    const float *eye;
+    qboolean (*snapshotVisible)(int);
+    vitaAimDebug_t *debug;
+};
+
+static int G_VitaAimVisible(const vitaAimCandidate_t *candidate, void *context)
+{
+    const auto *sight = static_cast<const VitaAimSight *>(context);
+    vitaAimDebug_t *debug = sight->debug;
+    if (debug) {
+        ++debug->checked;
+        debug->lastChecked = candidate->target.entityNum;
+    }
+    if (!sight->snapshotVisible(candidate->target.entityNum)) {
+        if (debug) ++debug->snapshotRejected;
+        return false;
+    }
+    vec3_t start, end;
+    VectorCopy(sight->eye, start);
+    VectorCopy(candidate->point, end);
+    if (!gi.InPVS(start, end)) {
+        if (debug) ++debug->pvsRejected;
+        return false;
+    }
+
+    if (!gi.SightTrace(start, vec3_origin, vec3_origin, end,
+                       sight->playerNum, candidate->target.entityNum, MASK_CANSEE, qfalse)) {
+        if (debug) ++debug->solidRejected;
+        return false;
+    }
+    const bool visible = G_VisualObfuscation(Vector(start), Vector(end)) < 1.0f;
+    if (debug) {
+        if (visible) ++debug->visible;
+        else ++debug->smokeRejected;
+    }
+    return visible;
+}
+
+static void G_VitaAimTarget(const gentity_t *viewer, const vec3_t eye, const vec3_t angles,
+                           float radiusTangent, qboolean (*snapshotVisible)(int), vitaAimTarget_t *target)
+{
+    vitaAimDebug_t *debug = target->debug;
+    if (g_gametype->integer != GT_SINGLE_PLAYER) {
+        if (debug) debug->stage = VITA_AIM_BAD_MODE;
+        return;
+    }
+    if (!viewer->inuse || !viewer->client || !viewer->entity || !viewer->entity->IsSubclassOfPlayer()) {
+        if (debug) debug->stage = VITA_AIM_BAD_PLAYER;
+        return;
+    }
+    const playerState_t& ps = viewer->client->ps;
+    if (ps.pm_type != PM_NORMAL || ps.stats[STAT_HEALTH] <= 0 || (ps.stats[STAT_CINEMATIC] & 1)
+        || (ps.pm_flags & (PMF_CAMERA_VIEW | PMF_FROZEN | PMF_INTERMISSION | PMF_TURRET))) {
+        if (debug) debug->stage = VITA_AIM_BAD_STATE;
+        return;
+    }
+
+    const auto *player = static_cast<const Player *>(viewer->entity);
+    if (debug) debug->playerTeam = player->m_Team;
+    if (player->m_Team != TEAM_AMERICAN && player->m_Team != TEAM_GERMAN) {
+        if (debug) debug->stage = VITA_AIM_BAD_TEAM;
+        return;
+    }
+    const int opposingTeam = player->m_Team == TEAM_AMERICAN ? TEAM_GERMAN : TEAM_AMERICAN;
+    if (debug) {
+        debug->stage = VITA_AIM_SCANNED;
+        debug->enemyTeam = opposingTeam;
+    }
+    float range = 1536.0f;
+    if (world && world->farplane_distance > 0.0f && world->farplane_distance < range) {
+        range = world->farplane_distance;
+    }
+
+    vec3_t forward, right, up;
+    const vec3_t lookAngles = {angles[PITCH], angles[YAW], 0.0f};
+    AngleVectors(lookAngles, forward, right, up);
+    const float lateralSpeed = DotProduct(ps.velocity, right);
+    const int preferredEntity = target->entityNum;
+    vitaAimCandidate_t best[VITA_AIM_TRACE_BUDGET] = {};
+    float nearestCosineSquared = 0.0f;
+    for (const Sentient *actor = level.m_HeadSentient[opposingTeam]; actor; actor = actor->m_NextSentient) {
+        const gentity_t *ent = actor->edict;
+        if (debug && (ent->r.svFlags & SVF_MONSTER)) ++debug->enemies;
+        if (!(ent->r.svFlags & SVF_MONSTER) || ent->solid != SOLID_BBOX
+            || (ent->r.svFlags & SVF_NOCLIENT) || (ent->s.renderfx & RF_DONTDRAW) || !ent->s.modelindex
+            || ent->s.alpha <= 0.0f || actor->takedamage == DAMAGE_NO
+            || !VitaAimActorActive(ent->inuse && ent->r.linked, actor->IsDead(), actor->health)) {
+            continue;
+        }
+        if (debug) ++debug->eligible;
+
+        vitaAimCandidate_t candidate = {};
+        VectorCopy(ent->r.centroid, candidate.point);
+        candidate.point[2] += 0.15f * (ent->r.maxs[2] - ent->r.mins[2]);
+        vec3_t delta;
+        VectorSubtract(candidate.point, eye, delta);
+        candidate.distanceSquared = VectorLengthSquared(delta);
+        if (candidate.distanceSquared < 1.0f || candidate.distanceSquared > range * range) {
+            continue;
+        }
+        const float depth = DotProduct(delta, forward);
+        if (debug && depth > 0.0f) {
+            const float cosineSquared = depth * depth / candidate.distanceSquared;
+            if (cosineSquared > nearestCosineSquared) {
+                nearestCosineSquared = cosineSquared;
+                debug->nearest = ent->s.number;
+            }
+        }
+        candidate.target = VitaAimProject(depth, DotProduct(delta, right), DotProduct(delta, up), radiusTangent);
+        if (candidate.target.weight > 0.0f) {
+            if (debug) ++debug->inCone;
+            candidate.target.entityNum = ent->s.number;
+            candidate.target.strafeYawRate = RAD2DEG(lateralSpeed / fmaxf(64.0f, depth));
+            VitaAimRank(best, candidate, preferredEntity);
+        }
+    }
+
+    VitaAimSight sight = {viewer->s.number, eye, snapshotVisible, debug};
+    *target = VitaAimVisibleTarget(best, G_VitaAimVisible, &sight);
+    target->debug = debug;
+    if (debug) {
+        if (debug->nearest >= 0) {
+            debug->nearestAngle = RAD2DEG(acosf(sqrtf(fminf(1.0f, nearestCosineSquared))));
+        }
+        if (target->weight > 0.0f) {
+            debug->selectedAngle = RAD2DEG(atanf(radiusTangent * hypotf(target->right, target->down)));
+        }
+    }
+}
+#endif
+
 /*
 ================
 GetGameAPI
@@ -1705,6 +1905,10 @@ extern "C" game_export_t *GetGameAPI(game_import_t *import)
 
     globals.GetNumSimulatedPlayers   = G_GetNumBots;
     globals.GetSimulatedPlayersSkill = G_GetBotSkill;
+
+#ifdef __vita__
+    globals.VitaAimTarget = G_VitaAimTarget;
+#endif
 
     return &globals;
 }

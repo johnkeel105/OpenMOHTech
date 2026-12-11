@@ -24,6 +24,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "win_localization.h"
 #include "../corepp/tiki.h"
+#ifdef __vita__
+#    include <psp2/apputil.h>
+#    include <psp2/system_param.h>
+#endif
 
 #define MAX_BUFFERS             6
 #define MAX_LOCALIZATION_LENGTH 1024
@@ -33,25 +37,163 @@ static char    global_buf[MAX_BUFFERS][MAX_LOCALIZATION_LENGTH];
 static char    szTemp[100];
 static size_t  buf_index = 0;
 
+#if defined(__vita__) || defined(__SWITCH__)
+// Every translation (vita/lang/<code>.txt, plus "" for the game's own text) is read
+// once, at start-up, and kept. Switching language in the Vita menu only points
+// g_localization at another table: nothing is parsed or freed while a level runs,
+// and strings handed out earlier stay valid.
+#define MAX_LOCALIZATION_LANGS 16
+
+static const char *s_buildLang; // language of the cLocalization being built
+static struct {
+    char           code[16];
+    cLocalization *loc;
+} s_langs[MAX_LOCALIZATION_LANGS];
+static int s_numLangs;
+
+static cLocalization *Sys_LocalizationFor(const char *code)
+{
+    cLocalization *loc;
+    int            i;
+
+    if (!Q_stricmp(code, "en")) {
+        code = ""; // English is the game's own text
+    }
+
+    for (i = 0; i < s_numLangs; i++) {
+        if (!Q_stricmp(s_langs[i].code, code)) {
+            return s_langs[i].loc;
+        }
+    }
+    if (s_numLangs == MAX_LOCALIZATION_LANGS) {
+        return s_langs[0].loc;
+    }
+
+    s_buildLang = code;
+    loc         = new cLocalization;
+    s_buildLang = NULL;
+
+    Q_strncpyz(s_langs[s_numLangs].code, code, sizeof(s_langs[s_numLangs].code));
+    s_langs[s_numLangs].loc = loc;
+    s_numLangs++;
+    return loc;
+}
+
+const char *Sys_LV_ConvertStringFor(const char *code, const char *var)
+{
+    for (int i = 0; i < s_numLangs; i++) {
+        if (!Q_stricmp(s_langs[i].code, code)) {
+            return s_langs[i].loc->ConvertString(var);
+        }
+    }
+    return var;
+}
+
+static void Sys_ReloadLocalization_f(void)
+{
+    g_localization = Sys_LocalizationFor(Cvar_VariableString("vita_language"));
+}
+#endif
+
+#if defined(__vita__) || defined(__SWITCH__)
+// The Text Language a new player starts with: the Vita's system language when there is a
+// translation for it, English ("en") otherwise. Common init applies it when the config
+// has no choice yet.
+const char *Sys_DefaultTextLanguage(void)
+{
+#    ifdef __vita__
+    int lang = -1;
+
+    if (sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG, &lang) < 0) {
+        // AppUtil not initialised yet by anyone else: do it and ask again.
+        SceAppUtilInitParam initParam;
+        SceAppUtilBootParam bootParam;
+        memset(&initParam, 0, sizeof(initParam));
+        memset(&bootParam, 0, sizeof(bootParam));
+        sceAppUtilInit(&initParam, &bootParam);
+        lang = -1;
+        sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG, &lang);
+    }
+    switch (lang) {
+    case SCE_SYSTEM_PARAM_LANG_PORTUGUESE_PT:
+    case SCE_SYSTEM_PARAM_LANG_PORTUGUESE_BR:
+        return "pt";
+    case SCE_SYSTEM_PARAM_LANG_SPANISH:
+        return "es";
+    case SCE_SYSTEM_PARAM_LANG_FRENCH:
+        return "fr";
+    case SCE_SYSTEM_PARAM_LANG_GERMAN:
+        return "de";
+    case SCE_SYSTEM_PARAM_LANG_ITALIAN:
+        return "it";
+    }
+#    endif
+    return "en";
+}
+#endif
+
 void Sys_InitLocalization()
 {
+#if defined(__vita__) || defined(__SWITCH__)
+    static qboolean s_cmdAdded;
+    char          **files;
+    int             numFiles, i;
+
+    if (!s_cmdAdded) {
+        s_cmdAdded = qtrue;
+        // Text language chosen in the Vita settings menu (misc/vita/lang/<code>.txt),
+        // empty = the language of the player's own game data.
+        Cvar_Get("vita_language", "en", CVAR_ARCHIVE);
+        Cmd_AddCommand("vita_reloadlanguage", Sys_ReloadLocalization_f);
+    }
+
+    Sys_LocalizationFor("");
+    files = FS_ListFiles("vita/lang", "txt", qfalse, &numFiles);
+    for (i = 0; i < numFiles; i++) {
+        char code[16];
+        COM_StripExtension(files[i], code, sizeof(code));
+        Sys_LocalizationFor(code);
+    }
+    FS_FreeFileList(files);
+
+    Sys_ReloadLocalization_f();
+#else
     g_localization = new cLocalization;
+#endif
 }
 
 void Sys_ShutLocalization()
 {
+#if defined(__vita__) || defined(__SWITCH__)
+    for (int i = 0; i < s_numLangs; i++) {
+        delete s_langs[i].loc;
+    }
+    s_numLangs = 0;
+#else
     delete g_localization;
+#endif
     g_localization = NULL;
 }
 
 const char *Sys_LV_ConvertString(const char *var)
 {
+#if defined(__vita__) || defined(__SWITCH__)
+    // The console ports only play the single-player campaign, where the game and the
+    // client share this table: translate here too. Script hints (loc_convert_string
+    // + iprintlnbold_noloc) and the pickup messages ("Got 10 Rifle Rounds") are only
+    // ever converted on this side.
+    if (g_localization) {
+        return g_localization->ConvertString(var);
+    }
+    return var;
+#else
     //
     // Changed in 2.0
     //  Don't localize messages from fgame.
     //  The client already localize messages it receives
     //
     return var;
+#endif
 }
 
 const char *Sys_LV_CL_ConvertString(const char *var)
@@ -80,6 +222,16 @@ cLocalization::cLocalization()
     char   szFilename[MAX_QPATH];
     size_t iBasePos;
 
+#if defined(__vita__) || defined(__SWITCH__)
+    {
+        // Loaded first so it wins: for an entry present in several files, the first
+        // one read is kept.
+        const char *lang = s_buildLang ? s_buildLang : Cvar_VariableString("vita_language");
+        if (lang[0]) {
+            LoadFile(va("vita/lang/%s.txt", lang));
+        }
+    }
+#endif
     ppszFiles = FS_ListFilteredFiles("global", "txt", "localization*.txt", qfalse, &iFileCount, qtrue);
     Q_strncpyz(szFilename, "global/", sizeof(szFilename));
     memset(szFilename + 8, 0, sizeof(szFilename) - 8);

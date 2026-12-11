@@ -20,6 +20,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "tr_local.h"
+#ifdef __vita__
+#include "tr_vita_perflog.h"
+#endif
 
 static backEndCounters_t pc_save;
 
@@ -38,6 +41,19 @@ R_PerformanceCounters
 =====================
 */
 void R_PerformanceCounters( void ) {
+#ifdef __vita__
+	/* Throttle r_speeds printing to ~1×/sec — printing every frame
+	 * floods the console and adds CPU work that distorts the measurement. */
+	static int r_speeds_lastPrintMsec = 0;
+	int        r_speeds_nowMsec       = ri.Milliseconds();
+	qboolean   r_speeds_shouldPrint   = qfalse;
+	if (r_speeds->integer && (r_speeds_nowMsec - r_speeds_lastPrintMsec) >= 1000) {
+		r_speeds_shouldPrint = qtrue;
+		/* DON'T bump lastPrint here — only bump after we actually
+		 * print a real gameplay frame. Otherwise the throttle skips
+		 * the next 1 sec waiting for nothing. */
+	}
+#endif
 	if (r_fps->integer) {
 		ri.SetPerformanceCounters(
 			backEnd.pc.c_totalIndexes / 3,
@@ -54,12 +70,33 @@ void R_PerformanceCounters( void ) {
 		Com_Memset( &backEnd.pc, 0, sizeof( backEnd.pc ) );
 		return;
 	}
+#ifdef __vita__
+	if ( !r_speeds_shouldPrint ) {
+		/* PERF (2026-05-18): DON'T reset on non-print frames. The
+		 * throttled 1×/sec print should reflect a real gameplay
+		 * frame, not whichever frame happens to win the timer race
+		 * (often a menu/HUD-only frame with 4 draws). Letting counters
+		 * accumulate means the print catches a representative sample
+		 * of the frame budget. They get reset on the print frame. */
+		return;
+	}
+	/* Skip prints from frames where the 3D scene wasn't drawn (menu,
+	 * loading, intermission). c_surfaces is incremented in
+	 * RB_RenderDrawSurfList so zero = no 3D scene this frame. We
+	 * stay in accumulation mode until we catch a gameplay frame. */
+	/* PerformanceCounters runs BEFORE the end-of-frame flush, so the
+	 * counters reflect PRIOR frames' work. Print + reset to start a
+	 * fresh accumulation window for the next 1-sec interval. */
+	r_speeds_lastPrintMsec = r_speeds_nowMsec;
+#endif
 
 	if (r_speeds->integer == 1) {
 		ri.Printf (PRINT_ALL, "%i/%i shaders/surfs %i leafs %i verts %i/%i tris %.2f mtex %.2f dc\n",
-			backEnd.pc.c_shaders, backEnd.pc.c_surfaces, tr.pc.c_leafs, backEnd.pc.c_vertexes, 
-			backEnd.pc.c_indexes/3, backEnd.pc.c_totalIndexes/3, 
-			R_SumOfUsedImages()/(1000000.0f), backEnd.pc.c_overDraw / (float)(glConfig.vidWidth * glConfig.vidHeight) ); 
+			backEnd.pc.c_shaders, backEnd.pc.c_surfaces, tr.pc.c_leafs, backEnd.pc.c_vertexes,
+			backEnd.pc.c_indexes/3, backEnd.pc.c_totalIndexes/3,
+			R_SumOfUsedImages()/(1000000.0f), backEnd.pc.c_overDraw / (float)(glConfig.vidWidth * glConfig.vidHeight) );
+		ri.Printf (PRINT_ALL, "GPU: %i draws %i state %i binds\n",
+			backEnd.pc.c_drawElems, backEnd.pc.c_glStateChanges, backEnd.pc.c_glBinds );
 	} else if (r_speeds->integer == 2) {
 		ri.Printf (PRINT_ALL, "(patch) %i sin %i sclip  %i sout %i bin %i bclip %i bout\n",
 			tr.pc.c_sphere_cull_patch_in, tr.pc.c_sphere_cull_patch_clip, tr.pc.c_sphere_cull_patch_out, 
@@ -107,14 +144,38 @@ void R_IssueRenderCommands( qboolean runPerformanceCounters ) {
 	// clear it out, in case this is a sync and not a buffer flip
 	cmdList->used = 0;
 
-	if ( runPerformanceCounters ) {
+	if ( runPerformanceCounters && R_SmpActive() ) {
+		// End of frame: the render thread draws it while the front end fills the
+		// other buffer (RE_EndFrame flips). Counters are the previous frame's.
+		if ( !r_skipBackEnd->integer ) {
+			R_SmpHandoff( cmdList->cmds );
+		}
 		R_PerformanceCounters();
+#ifdef __vita__
+		VitaPerf_PrintMaybe();
+#endif
+		return;
 	}
 
-	// actually start the commands going
+	// Mid-frame flush (registration, cinematics, debug draws...), or single-threaded:
+	// the render thread must be idle before GL runs here.
+	R_SyncRenderThread();
+
+	// actually start the commands going FIRST so the final-frame
+	// flush (RC_DRAW_SURFS for the scene + RC_SWAP_BUFFERS) is
+	// reflected in the counters before we print + reset them.
 	if ( !r_skipBackEnd->integer ) {
 		// let it start on the new batch
+		backEnd.data = backEndData;
+		backEnd.smpFrame = tr.smpFrame;
 		RB_ExecuteRenderCommands( cmdList->cmds );
+	}
+
+	if ( runPerformanceCounters ) {
+		R_PerformanceCounters();
+#ifdef __vita__
+		VitaPerf_PrintMaybe();
+#endif
 	}
 }
 
@@ -127,10 +188,19 @@ Issue any pending commands and wait for them to complete.
 ====================
 */
 void R_IssuePendingRenderCommands( void ) {
+#ifdef __vita__
+	extern void *r_smpSyncCaller;
+#endif
 	if ( !tr.registered ) {
 		return;
 	}
+#ifdef __vita__
+	r_smpSyncCaller = __builtin_return_address(0);
+#endif
 	R_IssueRenderCommands( qfalse );
+#ifdef __vita__
+	r_smpSyncCaller = NULL;
+#endif
 }
 
 /*
@@ -180,6 +250,10 @@ R_AddDrawSurfCmd
 =============
 */
 void	R_AddDrawSurfCmd( drawSurf_t *drawSurfs, int numDrawSurfs ) {
+#ifdef R_QUEUE_2D
+	// This view's dynamic-light lightmap block goes first in the queue.
+	R_UploadDlights();
+#endif
 	drawSurfsCommand_t	*cmd;
 
 	cmd = R_GetCommandBuffer( sizeof( *cmd ) );
@@ -193,6 +267,9 @@ void	R_AddDrawSurfCmd( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 
 	cmd->refdef = tr.refdef;
 	cmd->viewParms = tr.viewParms;
+	R_SaveFrontViewLights();
+	cmd->viewParms.clearToFog = (tr.viewParms.farplane_distance && !tr.skyRendered && !tr.portalRendered) || tr.farclip;
+	cmd->viewParms.farclip = tr.farclip;
 }
 
 
@@ -337,7 +414,9 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 	if ( !tr.registered ) {
 		return;
 	}
-	glState.finishCalled = qfalse;
+#ifndef __vita__
+	glState.finishCalled = qfalse;	// the Vita resets it in RB_SwapBuffers (backend-owned)
+#endif
 
 	tr.frameCount++;
 	tr.frameSceneNum = 0;
@@ -400,8 +479,9 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 		R_SetColorMappings();
 	}
 
-	// check for errors
-	if ( !r_ignoreGLErrors->integer )
+	// check for errors (not with the render thread: it would wait for the frame in
+	// flight every frame, serializing the two threads)
+	if ( !r_ignoreGLErrors->integer && !R_SmpActive() )
 	{
 		int	err;
 
@@ -519,6 +599,9 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec ) {
 
 	R_IssueRenderCommands( qtrue );
 
+	// Flip to the other frame's data for the next front end frame.
+	tr.smpFrame ^= 1;
+	backEndData = backEndDataFrames[tr.smpFrame];
 	R_InitNextFrame();
 
 	if ( frontEndMsec ) {

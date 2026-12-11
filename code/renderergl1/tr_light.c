@@ -178,8 +178,8 @@ int R_RealDlightPatch(srfGridMesh_t *srf, int dlightBits)
     dli.srcBase = srf->lmData;
     dli.dstBase = &dli.lightmap_buffer[y * 4 * LIGHTMAP_SIZE + x * 4];
 
-    srf->lightmapOffset[0] = (float)x / LIGHTMAP_SIZE - (float)srf->lmX / LIGHTMAP_SIZE;
-    srf->lightmapOffset[1] = (float)y / LIGHTMAP_SIZE - (float)srf->lmY / LIGHTMAP_SIZE;
+    srf->lightmapOffset[tr.smpFrame][0] = (float)x / LIGHTMAP_SIZE - (float)srf->lmX / LIGHTMAP_SIZE;
+    srf->lightmapOffset[tr.smpFrame][1] = (float)y / LIGHTMAP_SIZE - (float)srf->lmY / LIGHTMAP_SIZE;
 
     tr.pc.c_dlightSurfaces++;
     tr.pc.c_dlightTexels += srf->lmWidth * srf->lmHeight;
@@ -344,8 +344,8 @@ int R_RealDlightFace(srfSurfaceFace_t *srf, int dlightBits)
     src = srf->lmData;
     dst = &dli.lightmap_buffer[y * 4 * LIGHTMAP_SIZE + x * 4];
 
-    srf->lightmapOffset[0] = (float)x / LIGHTMAP_SIZE - (float)srf->lmX / LIGHTMAP_SIZE;
-    srf->lightmapOffset[1] = (float)y / LIGHTMAP_SIZE - (float)srf->lmY / LIGHTMAP_SIZE;
+    srf->lightmapOffset[tr.smpFrame][0] = (float)x / LIGHTMAP_SIZE - (float)srf->lmX / LIGHTMAP_SIZE;
+    srf->lightmapOffset[tr.smpFrame][1] = (float)y / LIGHTMAP_SIZE - (float)srf->lmY / LIGHTMAP_SIZE;
 
     tr.pc.c_dlightSurfaces++;
     tr.pc.c_dlightTexels += srf->lmWidth * srf->lmHeight;
@@ -471,8 +471,8 @@ int R_RealDlightTerrain(cTerraPatchUnpacked_t *srf, int dlightBits)
     src = srf->drawinfo.lmData;
     dst = &dli.lightmap_buffer[y * 4 * LIGHTMAP_SIZE + x * 4];
 
-    srf->drawinfo.lmapX = x / (float)LIGHTMAP_SIZE;
-    srf->drawinfo.lmapY = y / (float)LIGHTMAP_SIZE;
+    srf->drawinfo.lmapX[tr.smpFrame] = x / (float)LIGHTMAP_SIZE;
+    srf->drawinfo.lmapY[tr.smpFrame] = y / (float)LIGHTMAP_SIZE;
 
     tr.pc.c_dlightSurfaces++;
     tr.pc.c_dlightTexels += srf->drawinfo.lmapSize * srf->drawinfo.lmapSize;
@@ -648,8 +648,8 @@ int R_RealDlightTerrain(cTerraPatchUnpacked_t *srf, int dlightBits)
     }
 
     lmScale = (1.0 / LIGHTMAP_SIZE) / srf->drawinfo.lmapStep;
-    srf->drawinfo.lmapX -= (srf->x0 * lmScale - (0.5 / LIGHTMAP_SIZE));
-    srf->drawinfo.lmapY -= (srf->y0 * lmScale - (0.5 / LIGHTMAP_SIZE));
+    srf->drawinfo.lmapX[tr.smpFrame] -= (srf->x0 * lmScale - (0.5 / LIGHTMAP_SIZE));
+    srf->drawinfo.lmapY[tr.smpFrame] -= (srf->y0 * lmScale - (0.5 / LIGHTMAP_SIZE));
 
     srf->drawinfo.dlightMap[tr.smpFrame] = dli.dlightMap + 1;
     return srf->drawinfo.dlightMap[tr.smpFrame];
@@ -1109,6 +1109,29 @@ void R_GetLightingForDecal(vec3_t vLight, const vec3_t vFacing, const vec3_t vOr
 
 /*
 ===============
+R_SaveFrontViewLights
+
+The cgame asks for lighting (R_GetLightingForSmoke, R_GatherLightSources) while it
+builds the next scene. Those used to read backEnd.refdef, i.e. the last view the
+backend drew; with the render thread that refdef is being rewritten on the other
+core, so smoke and shadows picked up a torn dlight list / areamask and flashed.
+Keep a front-end copy of the last queued world view instead (R_AddDrawSurfCmd).
+===============
+*/
+frontViewLights_t tr_frontViewLights;
+
+void R_SaveFrontViewLights(void)
+{
+    if (tr.refdef.rdflags & RDF_NOWORLDMODEL) {
+        return;
+    }
+    tr_frontViewLights.num_dlights = tr.refdef.num_dlights;
+    Com_Memcpy(tr_frontViewLights.dlights, tr.refdef.dlights, tr.refdef.num_dlights * sizeof(dlight_t));
+    Com_Memcpy(tr_frontViewLights.areamask, tr.refdef.areamask, sizeof(tr_frontViewLights.areamask));
+}
+
+/*
+===============
 R_GetLightingForSmoke
 ===============
 */
@@ -1126,8 +1149,8 @@ void R_GetLightingForSmoke(vec3_t vLight, const vec3_t vOrigin)
         R_GetLightingGridValueFast(vOrigin, vLight);
     }
 
-    for (i = 0; i < backEnd.refdef.num_dlights; i++) {
-        dl = &backEnd.refdef.dlights[i];
+    for (i = 0; i < tr_frontViewLights.num_dlights; i++) {
+        dl = &tr_frontViewLights.dlights[i];
         VectorSubtract(dl->origin, vOrigin, dir);
         d = VectorLengthSquared(dir);
 
@@ -1485,6 +1508,35 @@ void R_UploadDlights()
     if (!tr.pc.c_dlightSurfaces) {
         return;
     }
+#ifdef R_QUEUE_2D
+    // Queued: the block's texels travel in the command list and the backend uploads
+    // them before the view that uses them (RB_UploadDlightsCmd). Uploading from the
+    // backend at view start read dli after later scenes of the same frame had reset
+    // it, and would race the front end once the backend runs on its own thread.
+    h = 0;
+    for (i = 0; i < LIGHTMAP_SIZE; i++) {
+        if (h < dli.allocated[i]) {
+            h = dli.allocated[i];
+        }
+    }
+    if (h) {
+        uploadDlightsCommand_t *cmd;
+
+        if (h > LIGHTMAP_SIZE) {
+            ri.Error(ERR_DROP, "R_UploadDlights: bad allocated height");
+        }
+        cmd = (uploadDlightsCommand_t *)R_GetCommandBuffer(sizeof(*cmd) + h * LIGHTMAP_SIZE * 4);
+        if (cmd) {
+            cmd->commandId = RC_UPLOAD_DLIGHTS;
+            cmd->image     = dli.dlightMap;
+            cmd->height    = h;
+            Com_Memcpy(cmd + 1, dli.lightmap_buffer, h * LIGHTMAP_SIZE * 4);
+        }
+        tr.pc.c_dlightMaps++;
+        memset(dli.allocated, 0, sizeof(dli.allocated));
+    }
+    return;
+#endif
 
     h = 0;
     for (i = 0; i < LIGHTMAP_SIZE; i++) {
@@ -1498,13 +1550,27 @@ void R_UploadDlights()
             ri.Error(ERR_DROP, "R_UploadDlights: bad allocated height");
         }
 
-        GL_Bind(tr.dlightImages[dli.dlightMap]);
+        GL_Bind(RB_DLIGHT_IMAGE(dli.dlightMap));
         qglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, LIGHTMAP_SIZE, h, GL_RGBA, GL_UNSIGNED_BYTE, dli.lightmap_buffer);
 
         tr.pc.c_dlightMaps++;
         memset(dli.allocated, 0, sizeof(dli.allocated));
     }
 }
+
+#ifdef R_QUEUE_2D
+const void *RB_UploadDlightsCmd(const void *data)
+{
+    const uploadDlightsCommand_t *cmd = (const uploadDlightsCommand_t *)data;
+
+    backEnd.dlightPhys[cmd->image] = backEnd.dlightRingNext;
+    backEnd.dlightRingNext = (backEnd.dlightRingNext + 1) % DLIGHT_RING;
+    GL_Bind(RB_DLIGHT_IMAGE(cmd->image));
+    qglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, LIGHTMAP_SIZE, cmd->height, GL_RGBA, GL_UNSIGNED_BYTE, cmd + 1);
+
+    return (const byte *)(cmd + 1) + cmd->height * LIGHTMAP_SIZE * 4;
+}
+#endif
 
 /*
 ===============
@@ -1538,7 +1604,7 @@ qboolean R_AllocLMBlock(int w, int h, int *x, int *y)
             break;
         }
 
-        if (dli.dlightMap == 14) {
+        if (dli.dlightMap == DLIGHT_IMAGES - 1) {
             return qfalse;
         }
 

@@ -832,7 +832,14 @@ int main( int argc, char **argv )
 #endif
 
 	Sys_ParseArgs( argc, argv );
+#if !defined(__vita__) && !defined(__SWITCH__)
+	/* On Vita / Switch argv[0] is empty/garbage (NULL under Ryujinx), so
+	 * Sys_Dirname(argv[0]) either gives "." or dereferences NULL and crashes.
+	 * Sys_PlatformInit already set binaryPath to the console's data root
+	 * (app0:/ or sdmc:/switch/openmohaa) where modules/autoexec live;
+	 * don't clobber it here. */
 	Sys_SetBinaryPath( Sys_Dirname( argv[ 0 ] ) );
+#endif
 	Sys_SetDefaultInstallPath( DEFAULT_BASEDIR );
 
 	// Concatenate the command line for passing to Com_Init
@@ -874,6 +881,16 @@ int main( int argc, char **argv )
 	}
 #endif
 
+#ifdef __vita__
+	{
+		/* the campaign chosen at boot (vita_bootui.c); com_target_game is read in Com_Init */
+		extern int Sys_VitaTargetGame( void );
+		const int game = Sys_VitaTargetGame();
+		if ( game > 0 ) {
+			Q_strcat( commandLine, sizeof( commandLine ), va( "+set com_target_game %d ", game ) );
+		}
+	}
+#endif
 	CON_Init( );
 	Com_Init( commandLine );
 	Sys_InitEx(); // Added in OPM

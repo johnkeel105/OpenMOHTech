@@ -85,6 +85,8 @@ void MSG_WriteEntityNum(msg_t* sb, short number);
 
 void	MSG_BeginReading (msg_t *sb);
 void	MSG_BeginReadingOOB(msg_t *sb);
+int		MSG_HuffDecodeAll(const byte *in, int inLen, byte *out, int outMax);
+int		MSG_HuffMaxDecoded(int inLen);
 
 int		MSG_ReadBits( msg_t *msg, int bits );
 
@@ -734,6 +736,18 @@ issues.
 #define NUM_ID_PAKS		5
 
 #define	MAX_FILE_HANDLES	64
+#ifdef __vita__
+// The I/O worker thread gets its own file handle range so its opens never race the
+// main thread's FS_HandleForFile (see files.cpp).
+#define	VITA_IO_FILE_HANDLES	8
+void     Com_VitaSetIoThread(void);
+qboolean Com_VitaOnIoThread(void);
+// Runs fn(arg) on the Vita I/O worker thread (snd_openal_new.cpp), in submit order.
+void     S_VitaIoSubmit(void (*fn)(void *), void *arg);
+// Blocks until every submitted job has run (shutdown: don't lose a pending save).
+void     S_VitaIoWaitIdle(void);
+fileHandle_t FS_VitaFOpenFileWriteDeferred_HomeData(const char *filename);
+#endif
 
 #ifdef DEDICATED
 #	define Q3CONFIG_CFG CONFIG_PREFIX "_server.cfg"
@@ -800,6 +814,9 @@ long	FS_FOpenFileRead(const char* filename, fileHandle_t* file, qboolean uniqueF
 // file IO goes through FS_ReadFile, which Does The Right Thing already.
 
 int		FS_FileIsInPAK(const char *filename, int *pChecksum );
+#ifdef __vita__
+const char *FS_VitaFileGameDir( const char *filename );
+#endif
 // returns 1 if a file is in the PAK file, otherwise -1
 
 size_t	FS_Write( const void *buffer, size_t len, fileHandle_t f );
@@ -1282,6 +1299,21 @@ void SV_Init( void );
 void SV_Shutdown( const char *finalmsg );
 void SV_SetFrameNumber(int frameNumber);
 void SV_Frame( int msec );
+#ifdef __vita__
+void CL_VitaTouchEvent( int dx, int dy, int time );
+void CL_VitaPrepareAimAssist( int msec );
+void SV_VitaJoinGame( void );	// waits for the game frames on the server thread (sv_main.c)
+struct vitaAimTarget_s;
+void SV_VitaAimTarget( int clientNum, const vec3_t eye, const vec3_t angles, float radiusTangent,
+                       qboolean (*snapshotVisible)( int ), struct vitaAimTarget_s *target );
+void Com_WriteConfiguration( void );
+qboolean FS_VitaConfigPerCampaign( void );
+qboolean Sys_VitaIme_Open( const char *title, const char *initial, int maxLen );	// on-screen keyboard (vita_ime.c)
+int      Sys_VitaIme_Poll( char *out, int outLen );	// 0 open, 1 text in out, -1 cancelled
+qboolean Sys_VitaIme_Active( void );
+void     Sys_VitaIme_Release( void );
+qboolean Sys_VitaNetUp( void );	// the Vita's network for sockets, started once (sys_vita.c)	// Vita settings > System > Settings per campaign (files.cpp)
+#endif
 void SV_PacketEvent( netadr_t from, msg_t *msg );
 int SV_FrameMsec(void);
 void SV_CheckSaveGame(void);
@@ -1336,7 +1368,10 @@ typedef enum {
 	SE_MOUSE,	// evValue and evValue2 are reletive signed x / y moves
 	SE_JOYSTICK_AXIS,	// evValue is an axis number and evValue2 is the current state (-127 to 127)
 	SE_CONSOLE,	// evPtr is a char*
-	SE_PACKET	// evPtr is a netadr_t followed by data bytes to evPtrLength
+	SE_PACKET,	// evPtr is a netadr_t followed by data bytes to evPtrLength
+#ifdef __vita__
+	SE_VITA_TOUCH_MOUSE, // front-touch deltas use the normal mouse input path
+#endif
 } sysEventType_t;
 
 typedef struct {

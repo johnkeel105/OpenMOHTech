@@ -186,6 +186,10 @@ void RB_SurfacePolychain( srfPoly_t *p ) {
 	int		i;
 	int		numv;
 
+#ifdef __vita__
+	if (vita_skip_mask && (vita_skip_mask->integer & 512)) return;
+#endif
+
 	RB_CHECKOVERFLOW( p->numVerts, 3*(p->numVerts - 2) );
 
 	// fan triangles into the tess array
@@ -220,9 +224,14 @@ void RB_SurfaceMarkFragment(srfMarkFragment_t* p) {
 	int i;
 	int numv;
 
+#ifdef __vita__
+	if (vita_skip_mask && (vita_skip_mask->integer & 1024)) return;
+#endif
+
 	RB_CHECKOVERFLOW( p->numVerts, 3*(p->numVerts - 2) );
 
-	if (p->iIndex <= 0 || R_TerrainHeightForPoly(&tr.world->terraPatches[p->iIndex - 1], p->verts, p->numVerts))
+	// Terrain marks were fitted to the terrain's current tessellation by the front end
+	// (R_AddTerrainMarkSurfaces): the vertex pools it reads change under the render thread.
 	{
 		// FIXME: from here on out, it's mostly the same code as in RB_SurfacePolychain,
 		// common part could be extracted into an inline func
@@ -258,6 +267,73 @@ RB_SurfaceTriangles
 =============
 */
 void RB_SurfaceTriangles( srfTriangles_t *srf ) {
+#ifdef __vita__
+    if (vita_skip_mask && (vita_skip_mask->integer & 128)) return;
+
+    /* Phase 1b: if this surface lives in the world VBO and the cvar
+     * is on, skip the per-vertex copy entirely. Flush any prior
+     * non-VBO data in tess first (one VBO surface per tess flush —
+     * we trade Q3's batching for zero per-frame vertex copy on the
+     * dominant outdoor geometry). RB_EndSurface picks up the
+     * useVitaWorldVBO flag and routes through R_VitaWorldVBO_BindAndDraw. */
+    /* A surface lit by a dynamic light this frame takes the client-array path:
+     * ProjectDlightTexture builds the light's texture coordinates from tess.xyz,
+     * which the VBO path leaves empty, so dlights never showed on VBO surfaces
+     * (muzzle flashes, explosions, moving lights on floors and walls). Only the few
+     * surfaces near a dlight pay the vertex copy. */
+    if (srf->vitaVboSurfIdx >= 0 && R_VitaWorldVBO_IsReady() && !srf->dlightBits[backEnd.smpFrame]) {
+        const vitaWorldVboSurf_t *vboSurf = R_VitaWorldVBO_LookupSurf(srf->vitaVboSurfIdx);
+        if (vboSurf) {
+            shader_t *shdr = tess.shader;
+
+            /* Same shader, already a VBO batch: append this surface as another index
+             * range (merged with the previous one when adjacent in the IBO) instead of
+             * flushing one draw per surface. */
+            if (tess.useVitaWorldVBO && tess.vitaVboChunk == 0) {
+                const int n = tess.vitaVboRangeCount;
+                if (n > 0 && tess.vitaVboRangeFirst[n - 1] + tess.vitaVboRangeCount_[n - 1] == vboSurf->indexOffset) {
+                    tess.vitaVboRangeCount_[n - 1] += vboSurf->numIndexes;
+                    tess.numIndexes                += vboSurf->numIndexes;
+                    tess.dlightBits                |= srf->dlightBits[backEnd.smpFrame];
+                    return;
+                }
+                if (n < VITA_VBO_MAX_RANGES) {
+                    tess.vitaVboRangeFirst[n]  = vboSurf->indexOffset;
+                    tess.vitaVboRangeCount_[n] = vboSurf->numIndexes;
+                    tess.vitaVboRangeCount     = n + 1;
+                    tess.numIndexes           += vboSurf->numIndexes;
+                    tess.dlightBits           |= srf->dlightBits[backEnd.smpFrame];
+                    return;
+                }
+            }
+
+            if (tess.numIndexes > 0 || tess.numVertexes > 0 || tess.useVitaWorldVBO) {
+                /* tess already has client-array data from a prior
+                 * surface in this batch (or the range list is full) —
+                 * flush it, then restart the surface as VBO-only. */
+                RB_EndSurface();
+                RB_BeginSurface(shdr);
+            }
+            tess.useVitaWorldVBO        = qtrue;
+            tess.vitaWorldVboFirstIndex = vboSurf->indexOffset;
+            tess.vitaWorldVboNumIndexes = vboSurf->numIndexes;
+            tess.vitaVboRangeFirst[0]   = vboSurf->indexOffset;
+            tess.vitaVboRangeCount_[0]  = vboSurf->numIndexes;
+            tess.vitaVboRangeCount      = 1;
+            tess.dlightBits             |= srf->dlightBits[backEnd.smpFrame];
+            /* Trick the stage iterator into firing R_DrawElements:
+             * it short-circuits when numIndexes == 0. We set it to
+             * the VBO count even though tess.indexes is unused —
+             * R_DrawElements branches on useVitaWorldVBO before
+             * reading tess.indexes. numVertexes stays 0 so the
+             * per-vert compute loops (ComputeColors, CalcTcMod...)
+             * are no-ops. */
+            tess.numIndexes  = vboSurf->numIndexes;
+            tess.numVertexes = 0;
+            return;
+        }
+    }
+#endif
 	int			i;
 	drawVert_t	*dv;
 	float		*xyz, *normal, *texCoords;
@@ -376,8 +452,17 @@ RB_SurfaceFace
 ==============
 */
 void RB_SurfaceFace( srfSurfaceFace_t *surf ) {
+#ifdef __vita__
+    if (vita_skip_mask && (vita_skip_mask->integer & 64)) return;
+    /* NOTE: on Vita, ParseFace in tr_bsp.c emits srfTriangles_t for
+     * brush faces, so this function should rarely / never be reached
+     * for world geometry. Kept compiled in for safety + non-world
+     * paths that might still feed an SF_FACE. */
+#endif
 	int			i;
+#ifndef __vita__
 	qboolean	needsNormal;
+#endif
 	unsigned	*indices, *tessIndexes;
 	float		*v;
 	float		*normal;
@@ -399,38 +484,68 @@ void RB_SurfaceFace( srfSurfaceFace_t *surf ) {
 
 	Bob = tess.numVertexes;
 	tessIndexes = tess.indexes + tess.numIndexes;
+#ifdef __vita__
+	/* Vita: forward iteration + explicit narrowing cast. On stock x86 the
+	 * backwards loop and implicit 32→size_t conversion are both fine, but
+	 * on ARM with glIndex_t=uint16_t the original pattern produced the
+	 * "stretched triangles" artefact in m1l1. */
+	for ( i = 0 ; i < surf->numIndices ; i++ ) {
+		tessIndexes[i] = (glIndex_t)( indices[i] + Bob );
+	}
+#else
 	for ( i = surf->numIndices-1 ; i >= 0  ; i-- ) {
 		tessIndexes[i] = indices[i] + Bob;
 	}
+#endif
 
 	tess.numIndexes += surf->numIndices;
 
 	numPoints = surf->numPoints;
 
-	needsNormal = qfalse;
-	if (tess.shader->needsNormal || tess.shader->needsLSpherical || tr.refdef.num_dlights) {
-		needsNormal = qtrue;
-	}
-
 	v = surf->points[0];
 
 	ndx = tess.numVertexes;
 
-	if (needsNormal) {
-		normal = surf->plane.normal;
-		for ( i = 0, ndx = tess.numVertexes; i < numPoints; i++, ndx++ ) {
-			VectorCopy( normal, tess.normal[ndx] );
+#ifdef __vita__
+	/* Vita: ALWAYS initialise tess.normal (RB_DrawTerrainTris does this and
+	 * never corrupts). The stock code only writes normal when needsNormal,
+	 * leaving stale vec3 data from whichever surface previously occupied
+	 * these tess slots. vitaGL's FFP path appears to read normal even when
+	 * the shader doesn't ask for it, picking up NaN/garbage that projects
+	 * vertices to infinity. Use the surface plane normal we already have. */
+	normal = surf->plane.normal;
+	for ( i = 0, ndx = tess.numVertexes; i < numPoints; i++, ndx++ ) {
+		tess.normal[ndx][0] = normal[0];
+		tess.normal[ndx][1] = normal[1];
+		tess.normal[ndx][2] = normal[2];
+		tess.normal[ndx][3] = 0.0f;  /* W=0 for a direction vector */
+	}
+#else
+	{
+		qboolean needsNormal = qfalse;
+		if (tess.shader->needsNormal || tess.shader->needsLSpherical || backEnd.refdef.num_dlights) {
+			needsNormal = qtrue;
+		}
+		if (needsNormal) {
+			normal = surf->plane.normal;
+			for ( i = 0, ndx = tess.numVertexes; i < numPoints; i++, ndx++ ) {
+				VectorCopy( normal, tess.normal[ndx] );
+			}
 		}
 	}
+#endif
 
 	if (tess.dlightMap)
 	{
 		for (i = 0, v = surf->points[0], ndx = tess.numVertexes; i < numPoints; i++, v += VERTEXSIZE, ndx++) {
 			VectorCopy(v, tess.xyz[ndx]);
+#ifdef __vita__
+			tess.xyz[ndx][3] = 1.0f;  /* W=1 for a position; clobbers any stale value */
+#endif
 			tess.texCoords[ndx][0][0] = v[3];
 			tess.texCoords[ndx][0][1] = v[4];
-			tess.texCoords[ndx][1][0] = v[5] + surf->lightmapOffset[0];
-			tess.texCoords[ndx][1][1] = v[6] + surf->lightmapOffset[1];
+			tess.texCoords[ndx][1][0] = v[5] + surf->lightmapOffset[backEnd.smpFrame][0];
+			tess.texCoords[ndx][1][1] = v[6] + surf->lightmapOffset[backEnd.smpFrame][1];
 			*(unsigned int*)&tess.vertexColors[ndx] = *(unsigned int*)&v[7];
 			tess.vertexDlightBits[ndx] = dlightBits;
 		}
@@ -439,6 +554,9 @@ void RB_SurfaceFace( srfSurfaceFace_t *surf ) {
 	{
 		for (i = 0, v = surf->points[0], ndx = tess.numVertexes; i < numPoints; i++, v += VERTEXSIZE, ndx++) {
 			VectorCopy(v, tess.xyz[ndx]);
+#ifdef __vita__
+			tess.xyz[ndx][3] = 1.0f;
+#endif
 			tess.texCoords[ndx][0][0] = v[3];
 			tess.texCoords[ndx][0][1] = v[4];
 			tess.texCoords[ndx][1][0] = v[5];
@@ -491,6 +609,9 @@ Just copy the grid of points and triangulate
 =============
 */
 void RB_SurfaceGrid( srfGridMesh_t *cv ) {
+#ifdef __vita__
+    if (vita_skip_mask && (vita_skip_mask->integer & 256)) return;
+#endif
 	int		i, j;
 	float	*xyz;
 	float	*texCoords;
@@ -578,7 +699,7 @@ void RB_SurfaceGrid( srfGridMesh_t *cv ) {
 		texCoords = tess.texCoords[numVertexes][0];
 		color = ( unsigned char * ) &tess.vertexColors[numVertexes];
 		vDlightBits = &tess.vertexDlightBits[numVertexes];
-		needsNormal = tess.shader->needsNormal || tess.shader->needsLSpherical || tr.refdef.num_dlights;
+		needsNormal = tess.shader->needsNormal || tess.shader->needsLSpherical || backEnd.refdef.num_dlights;
 
 		if ( tess.dlightMap ) {
 			for ( i = 0 ; i < rows ; i++ ) {
@@ -591,8 +712,8 @@ void RB_SurfaceGrid( srfGridMesh_t *cv ) {
 					xyz[2] = dv->xyz[2];
 					texCoords[0] = dv->st[0];
 					texCoords[1] = dv->st[1];
-					texCoords[2] = dv->lightmap[0] + cv->lightmapOffset[0];
-					texCoords[3] = dv->lightmap[1] + cv->lightmapOffset[1];
+					texCoords[2] = dv->lightmap[0] + cv->lightmapOffset[backEnd.smpFrame][0];
+					texCoords[3] = dv->lightmap[1] + cv->lightmapOffset[backEnd.smpFrame][1];
 					if ( needsNormal ) {
 						normal[0] = dv->normal[0];
 						normal[1] = dv->normal[1];
@@ -809,26 +930,40 @@ void RB_SurfaceSkip( void *surf ) {
 }
 
 void RB_DrawTerrainTris(srfTerrain_t* p) {
+#ifdef __vita__
+    if (vita_skip_mask && (vita_skip_mask->integer & 16)) return;
+#endif
+	// Draw the mesh snapshot the front end made for this frame (R_SnapshotTerrainPatch):
+	// the live mesh (g_pTris/g_pVert) is already being retessellated for the next one.
+	const int				slot = backEnd.smpFrame;
+	const terrainSnapVert_t	*v = &g_terrainSnapVerts[slot][p->snapVert[slot]];
+	const unsigned short	*idx = &g_terrainSnapIdx[slot][p->snapIdx[slot]];
+	const int				numVerts = p->snapNumVerts[slot];
+	const int				numIdx = p->snapNumIdx[slot];
 	int i;
-	terraInt numv;
+	int base;
 	int dlightBits;
 
-	RB_CHECKOVERFLOW(p->nVerts, p->nTris * 3);
+	if (!numIdx) {
+		return;
+	}
+
+	RB_CHECKOVERFLOW(numVerts, numIdx);
 
 	dlightBits = p->dlightBits[backEnd.smpFrame];
 	tess.dlightBits |= dlightBits;
+	base = tess.numVertexes;
+
 	if (p->dlightMap[backEnd.smpFrame])
 	{
 		float lmScale = (1.0 / LIGHTMAP_SIZE) / p->lmapStep;
 
-		for (i = p->iVertHead; i; i = g_pVert[i].iNext) {
-			assert(tess.numVertexes < SHADER_MAX_VERTEXES);
-
-			VectorCopy(g_pVert[i].xyz, tess.xyz[tess.numVertexes]);
-			tess.texCoords[tess.numVertexes][0][0] = g_pVert[i].texCoords[0][0];
-			tess.texCoords[tess.numVertexes][0][1] = g_pVert[i].texCoords[0][1];
-			tess.texCoords[tess.numVertexes][1][0] = g_pVert[i].xyz[0] * lmScale + p->lmapX;
-			tess.texCoords[tess.numVertexes][1][1] = g_pVert[i].xyz[1] * lmScale + p->lmapY;
+		for (i = 0; i < numVerts; i++) {
+			VectorCopy(v[i].xyz, tess.xyz[tess.numVertexes]);
+			tess.texCoords[tess.numVertexes][0][0] = v[i].st[0][0];
+			tess.texCoords[tess.numVertexes][0][1] = v[i].st[0][1];
+			tess.texCoords[tess.numVertexes][1][0] = v[i].xyz[0] * lmScale + p->lmapX[backEnd.smpFrame];
+			tess.texCoords[tess.numVertexes][1][1] = v[i].xyz[1] * lmScale + p->lmapY[backEnd.smpFrame];
 			tess.normal[tess.numVertexes][0] = 0;
 			tess.normal[tess.numVertexes][1] = 0;
 			tess.normal[tess.numVertexes][2] = 1.0;
@@ -836,21 +971,17 @@ void RB_DrawTerrainTris(srfTerrain_t* p) {
 			tess.vertexColors[tess.numVertexes][1] = -1;
 			tess.vertexColors[tess.numVertexes][2] = -1;
 			tess.vertexColors[tess.numVertexes][3] = -1;
-
-			g_pVert[i].iVertArray = tess.numVertexes;
 			tess.numVertexes++;
 		}
 	}
 	else
 	{
-		for (i = p->iVertHead; i; i = g_pVert[i].iNext) {
-			assert(tess.numVertexes < SHADER_MAX_VERTEXES);
-
-			VectorCopy(g_pVert[i].xyz, tess.xyz[tess.numVertexes]);
-			tess.texCoords[tess.numVertexes][0][0] = g_pVert[i].texCoords[0][0];
-			tess.texCoords[tess.numVertexes][0][1] = g_pVert[i].texCoords[0][1];
-			tess.texCoords[tess.numVertexes][1][0] = g_pVert[i].texCoords[1][0];
-			tess.texCoords[tess.numVertexes][1][1] = g_pVert[i].texCoords[1][1];
+		for (i = 0; i < numVerts; i++) {
+			VectorCopy(v[i].xyz, tess.xyz[tess.numVertexes]);
+			tess.texCoords[tess.numVertexes][0][0] = v[i].st[0][0];
+			tess.texCoords[tess.numVertexes][0][1] = v[i].st[0][1];
+			tess.texCoords[tess.numVertexes][1][0] = v[i].st[1][0];
+			tess.texCoords[tess.numVertexes][1][1] = v[i].st[1][1];
 			tess.vertexDlightBits[tess.numVertexes] = dlightBits;
 			tess.normal[tess.numVertexes][0] = 0;
 			tess.normal[tess.numVertexes][1] = 0;
@@ -859,26 +990,12 @@ void RB_DrawTerrainTris(srfTerrain_t* p) {
 			tess.vertexColors[tess.numVertexes][1] = -1;
 			tess.vertexColors[tess.numVertexes][2] = -1;
 			tess.vertexColors[tess.numVertexes][3] = -1;
-
-			g_pVert[i].iVertArray = tess.numVertexes;
 			tess.numVertexes++;
 		}
 	}
 
-	for (i = p->iTriHead; i; i = g_pTris[i].iNext)
-	{
-		assert(tess.numVertexes < SHADER_MAX_INDEXES);
-
-		//
-		// Make sure these can be drawn
-		//
-		if (g_pTris[i].byConstChecks & 4)
-		{
-			tess.indexes[tess.numIndexes] = g_pVert[g_pTris[i].iPt[0]].iVertArray;
-			tess.indexes[tess.numIndexes + 1] = g_pVert[g_pTris[i].iPt[1]].iVertArray;
-			tess.indexes[tess.numIndexes + 2] = g_pVert[g_pTris[i].iPt[2]].iVertArray;
-			tess.numIndexes += 3;
-		}
+	for (i = 0; i < numIdx; i++) {
+		tess.indexes[tess.numIndexes++] = base + idx[i];
 	}
 }
 

@@ -301,7 +301,7 @@ CLOUD VERTEX GENERATION
 **
 ** Parms: s, t range from -1 to 1
 */
-static void MakeSkyVec( float s, float t, int axis, float outSt[2], vec3_t outXYZ )
+static void MakeSkyVec( float s, float t, int axis, float outSt[2], vec3_t outXYZ, float zFar )
 {
 	// 1 = s, 2 = t, 3 = 2048
 	static int	st_to_vec[6][3] =
@@ -320,7 +320,7 @@ static void MakeSkyVec( float s, float t, int axis, float outSt[2], vec3_t outXY
 	int			j, k;
 	float	boxSize;
 
-	boxSize = backEnd.viewParms.zFar / 1.75;		// div sqrt(3)
+	boxSize = zFar / 1.75;		// div sqrt(3)
 	b[0] = s*boxSize;
 	b[1] = t*boxSize;
 	b[2] = boxSize;
@@ -378,6 +378,44 @@ static void DrawSkySide( struct image_s *image, const int mins[2], const int max
 	int s, t;
 
 	GL_Bind( image );
+
+#ifdef __vita__
+	/* One indexed draw over the side's grid instead of immediate mode: vitaGL takes each
+	 * glVertex3fv/glTexCoord2fv as a call with its own copy, a seventh of the render
+	 * thread at the m3l1 beach (Vita3K profile). The generic stage iterator that draws
+	 * next sets its own client arrays again. */
+	{
+		static unsigned short idx[SKY_SUBDIVISIONS * SKY_SUBDIVISIONS * 6];
+		int                   n = 0;
+
+		for ( t = mins[1]+HALF_SKY_SUBDIVISIONS; t < maxs[1]+HALF_SKY_SUBDIVISIONS; t++ )
+		{
+			for ( s = mins[0]+HALF_SKY_SUBDIVISIONS; s < maxs[0]+HALF_SKY_SUBDIVISIONS; s++ )
+			{
+				const unsigned short a = t * ( SKY_SUBDIVISIONS + 1 ) + s;
+				const unsigned short b = a + SKY_SUBDIVISIONS + 1;	/* the next row */
+
+				/* the strip's (t,s) (t+1,s) (t,s+1) (t+1,s+1), same winding */
+				idx[n++] = a;
+				idx[n++] = b;
+				idx[n++] = a + 1;
+				idx[n++] = a + 1;
+				idx[n++] = b;
+				idx[n++] = b + 1;
+			}
+		}
+		if ( !n ) {
+			return;
+		}
+		qglDisableClientState( GL_COLOR_ARRAY );
+		qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
+		qglTexCoordPointer( 2, GL_FLOAT, 0, s_skyTexCoords );
+		qglEnableClientState( GL_VERTEX_ARRAY );
+		qglVertexPointer( 3, GL_FLOAT, 0, s_skyPoints );
+		qglDrawElements( GL_TRIANGLES, n, GL_UNSIGNED_SHORT, idx );
+		return;
+	}
+#endif
 
 	for ( t = mins[1]+HALF_SKY_SUBDIVISIONS; t < maxs[1]+HALF_SKY_SUBDIVISIONS; t++ )
 	{
@@ -455,7 +493,7 @@ static void DrawSkyBox( shader_t *shader )
 							( t - HALF_SKY_SUBDIVISIONS ) / ( float ) HALF_SKY_SUBDIVISIONS, 
 							i, 
 							s_skyTexCoords[t][s], 
-							s_skyPoints[t][s] );
+							s_skyPoints[t][s] , backEnd.viewParms.zFar);
 			}
 		}
 
@@ -599,7 +637,7 @@ static void FillCloudBox( const shader_t *shader, int stage )
 							( t - HALF_SKY_SUBDIVISIONS ) / ( float ) HALF_SKY_SUBDIVISIONS, 
 							i, 
 							NULL,
-							s_skyPoints[t][s] );
+							s_skyPoints[t][s] , backEnd.viewParms.zFar);
 
 				s_skyTexCoords[t][s][0] = s_cloudTexCoords[i][t][s][0];
 				s_skyTexCoords[t][s][1] = s_cloudTexCoords[i][t][s][1];
@@ -656,9 +694,8 @@ void R_InitSkyTexCoords( float heightCloud )
 	vec3_t skyVec;
 	vec3_t v;
 
-	// init zfar so MakeSkyVec works even though
-	// a world hasn't been bounded
-	backEnd.viewParms.zFar = 1024;
+	// MakeSkyVec with a fixed zfar: only the direction matters here, and this runs
+	// on the main thread (shader parsing) where backEnd belongs to the render thread.
 
 	for ( i = 0; i < 6; i++ )
 	{
@@ -671,7 +708,7 @@ void R_InitSkyTexCoords( float heightCloud )
 							( t - HALF_SKY_SUBDIVISIONS ) / ( float ) HALF_SKY_SUBDIVISIONS, 
 							i, 
 							NULL,
-							skyVec );
+							skyVec , 1024);
 
 				// compute parametric value 'p' that intersects with cloud layer
 				p = ( 1.0f / ( 2 * DotProduct( skyVec, skyVec ) ) ) *
@@ -808,7 +845,10 @@ Other things could be stuck in here, like birds in the sky, etc
 ================
 */
 void RB_StageIteratorSky( void ) {
-	if ( r_fastsky->integer || tr.farclip ) {
+#ifdef __vita__
+    if (vita_skip_mask && (vita_skip_mask->integer & 32)) return;
+#endif
+	if ( r_fastsky->integer || backEnd.viewParms.farclip ) {
 		return;
 	}
 
@@ -829,7 +869,7 @@ void RB_StageIteratorSky( void ) {
 	// draw the outer skybox
 	if ( tess.shader->sky.outerbox[0] && tess.shader->sky.outerbox[0] != tr.defaultImage ) {
 		qglColor3f( tr.identityLight, tr.identityLight, tr.identityLight );
-		
+
 		qglPushMatrix ();
 		GL_State( 0 );
 		qglTranslatef (backEnd.viewParms.ori.origin[0], backEnd.viewParms.ori.origin[1], backEnd.viewParms.ori.origin[2]);
@@ -837,6 +877,21 @@ void RB_StageIteratorSky( void ) {
 		DrawSkyBox( tess.shader );
 
 		qglPopMatrix();
+
+#ifdef __vita__
+		/* DrawSkyBox routes through vitaGL's legacy immediate-mode
+		 * pool, which leaves ffp_dirty_vert / ffp_dirty_frag = GL_TRUE
+		 * (good — forces the next FFP draw to rebuild from app
+		 * pointers). The ONE thing we need: make sure
+		 * GL_VERTEX_ARRAY stays enabled — vitaGL's
+		 * _glDrawElements_FixedFunctionIMPL silently early-returns
+		 * if bit 0 of ffp_vertex_attrib_state is clear (draw.c:405)
+		 * and the previous "fix" that disabled the client states
+		 * actually CAUSED the m1l1 vertex artefact (legacy_pool
+		 * reused while glDrawElements no-oped). Leave every other
+		 * pointer/texture state alone. */
+		qglEnableClientState(GL_VERTEX_ARRAY);
+#endif
 	}
 
 	// generate the vertexes for all the clouds, which will be drawn

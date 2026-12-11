@@ -20,6 +20,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "tr_local.h"
+#ifdef __vita__
+#include "tr_vita_perflog.h"
+#endif
 
 // tr_shader.c -- this file deals with the parsing and definition of shaders
 
@@ -1679,7 +1682,13 @@ static qboolean ParseStage(shaderStage_t* stage, char** text, qboolean picmip)
         else if (!Q_stricmp(token, "nextBundle"))
         {
 			if (!qglActiveTextureARB) {
-				ri.Printf(PRINT_ALL, "WARNING: " PRODUCT_NAME " requires a video card with multitexturing capability\n");
+				/* Was printed per multitexture shader (24× per level load on
+				 * Vita). Print once at startup instead and stay silent here. */
+				static int warned_once = 0;
+				if (!warned_once) {
+					ri.Printf(PRINT_ALL, "WARNING: " PRODUCT_NAME " requires a video card with multitexturing capability (further shaders will silently fall back)\n");
+					warned_once = 1;
+				}
 				return qfalse;
 			}
 
@@ -2733,6 +2742,11 @@ static void CollapseMultitexture(int *stagecounter) {
 	shaderStage_t* stage;
 	textureBundle_t tmpBundle;
 
+#ifdef __vita__
+	extern vitaPerfStats_t g_vitaPerf;
+	g_vitaPerf.collapse_attempted++;
+#endif
+
 	for (stagenum = 0; stagenum < *stagecounter - 1; stagenum++) {
 		stage = &unfoggedStages[stagenum];
 
@@ -2847,6 +2861,9 @@ static void CollapseMultitexture(int *stagecounter) {
 
 		Com_Memset(&unfoggedStages[MAX_SHADER_STAGES - 1], 0, sizeof(unfoggedStages[0]));
 		(*stagecounter)--;
+#ifdef __vita__
+		g_vitaPerf.collapse_succeeded++;
+#endif
 	}
 }
 
@@ -2935,6 +2952,9 @@ Sets shader->sortedIndex
 ==============
 */
 static void SortNewShader( void ) {
+	// Renumbers sortedIndex, which the backend decodes queued sort keys with.
+	R_SyncRenderThread();
+
 	int		i;
 	float	sort;
 	shader_t	*newShader;

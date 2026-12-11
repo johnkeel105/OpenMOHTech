@@ -35,6 +35,40 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../sys/sys_local.h"
 #include "sdl_icon.h"
 
+#ifdef __vita__
+/*
+ * Forward-declare vitaGL/GXM bits we need without dragging the full
+ * vitaGL.h header in. vitaGL.h re-declares standard gl* prototypes with
+ * non-const GLfloat / GLint parameters that conflict with SDL_opengl.h.
+ * Function-pointer assignments still resolve at link time because
+ * vitaGL is statically linked into the binary.
+ */
+typedef enum { SCE_GXM_MULTISAMPLE_NONE = 0 } VitaGxmMsaa;
+extern int vglInitExtended(int legacy_pool_size, int width, int height,
+                           int ram_threshold, VitaGxmMsaa msaa);
+extern int vglInitWithCustomThreshold(int pool_size, int width, int height,
+                                      int ram_threshold, int cdram_threshold,
+                                      int phycont_threshold, int cdlg_threshold,
+                                      VitaGxmMsaa msaa);
+extern void vglSetParamBufferSize(uint32_t size);
+extern void vglSetVertexBufferSize(uint32_t size);
+extern void vglSetFragmentBufferSize(uint32_t size);
+/* Runtime shader compiler tuning. opt_level matches vitashark's shark_opt
+ * enum (0=slow / 1=safe / 2=default / 3=fast). All three "use_fast*" flags
+ * relax precision/IEEE conformance for ~30-40% speedup on SGX543. */
+extern void vglSetupRuntimeShaderCompiler(int opt_level, int use_fastmath,
+                                          int use_fastprecision, int use_fastint);
+extern void vglUseLowPrecision(unsigned char val);
+/* GL2 entry points vitaGL omits; implementations live in vita_gl_stubs.c */
+extern void glDetachShader(unsigned int program, unsigned int shader);
+extern void glValidateProgram(unsigned int program);
+/* GL ES 1.x float-suffix entry points vitaGL provides directly but
+ * desktop GL headers (SDL_opengl_glext.h) don't declare. */
+extern void glClipPlanef(unsigned int plane, const float *equation);
+extern void glFrustumf(float l, float r, float b, float t, float n, float f);
+extern void glOrthof(float l, float r, float b, float t, float n, float f);
+#endif
+
 typedef enum
 {
 	RSERR_OK,
@@ -80,6 +114,64 @@ QGL_ARB_framebuffer_object_PROCS;
 QGL_ARB_vertex_array_object_PROCS;
 QGL_EXT_direct_state_access_PROCS;
 #undef GLE
+
+#ifdef __vita__
+/*
+ * r_vita_gltrace 1 (diagnostic): every qgl* pointer goes through a thunk that
+ * reports GL calls made by the main thread while the render thread may still be
+ * executing a frame (vitaGL is not thread-safe). The thunk saves the argument
+ * registers, calls R_GLTraceCheck(return address, name) and tail-jumps to vitaGL.
+ */
+void R_GLTraceCheck( void *caller, const char *name );
+
+#define GLTRACE_THUNK( name ) \
+	__attribute__((used)) static void *gltrace_real_##name; \
+	__attribute__((used)) static const char gltrace_nm_##name[] = #name; \
+	__attribute__((naked, used)) static void gltrace_thunk_##name( void ) { \
+		__asm__ volatile( \
+			"push {r0-r3, r12, lr}\n\t" \
+			"vpush {d0-d7}\n\t" \
+			"mov r0, lr\n\t" \
+			"ldr r1, =gltrace_nm_" #name "\n\t" \
+			"bl R_GLTraceCheck\n\t" \
+			"vpop {d0-d7}\n\t" \
+			"pop {r0-r3, r12, lr}\n\t" \
+			"ldr r12, =gltrace_real_" #name "\n\t" \
+			"ldr r12, [r12]\n\t" \
+			"bx r12\n\t" \
+			".ltorg\n\t" ); \
+	}
+#define GLE( ret, name, ... ) GLTRACE_THUNK( name )
+QGL_1_1_PROCS;
+QGL_1_1_FIXED_FUNCTION_PROCS;
+QGL_DESKTOP_1_1_PROCS;
+QGL_DESKTOP_1_1_FIXED_FUNCTION_PROCS;
+QGL_1_3_PROCS;
+GLTRACE_THUNK( ActiveTextureARB )
+GLTRACE_THUNK( ClientActiveTextureARB )
+GLTRACE_THUNK( MultiTexCoord2fARB )
+#undef GLE
+
+static void GLimp_VitaInstallGLTrace( void ) {
+#define GLTRACE_INSTALL( name ) \
+	if ( qgl##name && (void *)qgl##name != (void *)gltrace_thunk_##name ) { \
+		gltrace_real_##name = (void *)qgl##name; \
+		*(void **)&qgl##name = (void *)gltrace_thunk_##name; \
+	}
+#define GLE( ret, name, ... ) GLTRACE_INSTALL( name )
+	QGL_1_1_PROCS;
+	QGL_1_1_FIXED_FUNCTION_PROCS;
+	QGL_DESKTOP_1_1_PROCS;
+	QGL_DESKTOP_1_1_FIXED_FUNCTION_PROCS;
+	QGL_1_3_PROCS;
+	GLTRACE_INSTALL( ActiveTextureARB )
+	GLTRACE_INSTALL( ClientActiveTextureARB )
+	GLTRACE_INSTALL( MultiTexCoord2fARB )
+#undef GLE
+#undef GLTRACE_INSTALL
+	ri.Printf( PRINT_ALL, "GL-TRACE: installed (R_GLTraceCheck at %p)\n", (void *)R_GLTraceCheck );
+}
+#endif
 
 /*
 ===============
@@ -264,7 +356,11 @@ static qboolean GLimp_GetProcAddresses( qboolean fixedFunction ) {
 	const char *version;
 
 #ifdef __SDL_NOGETPROCADDR__
-#define GLE( ret, name, ... ) qgl##name = gl#name;
+/* Static-link path used on Vita where the GL implementation (vitaGL)
+ * is statically linked into the binary — there is no SDL_GL_GetProcAddress
+ * to resolve at runtime. Original code shipped with `gl#name` (a stray
+ * stringification) which would never have compiled if anyone enabled it. */
+#define GLE( ret, name, ... ) qgl##name = gl##name;
 #else
 #define GLE( ret, name, ... ) qgl##name = (name##proc *) SDL_GL_GetProcAddress("gl" #name); \
 	if ( qgl##name == NULL ) { \
@@ -312,6 +408,19 @@ static qboolean GLimp_GetProcAddresses( qboolean fixedFunction ) {
 			QGL_ES_1_1_FIXED_FUNCTION_PROCS;
 			// error so this doesn't segfault due to NULL desktop GL functions being used
 			Com_Error( ERR_FATAL, "Unsupported OpenGL Version: %s", version );
+#ifdef __vita__
+		} else if ( qglesMajorVersion >= 2 ) {
+			// vitaGL reports as "OpenGL ES 2.0 VitaGL" but still
+			// implements the GL 1.x fixed-function entry points
+			// (glBegin/glEnd, glMatrixMode, ...). Load both the
+			// 1.1 desktop and ES 1.1 proc tables — qgl* are
+			// statically linked through __SDL_NOGETPROCADDR__ so
+			// missing entries from the ES set are filled by vitaGL.
+			QGL_1_1_PROCS;
+			QGL_1_1_FIXED_FUNCTION_PROCS;
+			QGL_DESKTOP_1_1_PROCS;
+			QGL_DESKTOP_1_1_FIXED_FUNCTION_PROCS;
+#endif
 		} else {
 			Com_Error( ERR_FATAL, "Unsupported OpenGL Version (%s), OpenGL 1.1 is required", version );
 		}
@@ -397,8 +506,122 @@ static void GLimp_ClearProcAddresses( void ) {
 GLimp_SetMode
 ===============
 */
+#ifdef __vita__
+static int s_vitaWidth = 960, s_vitaHeight = 544;
+/* the size vitaGL renders at (r_vita_resolution), for the boot splash */
+void Vita_RenderSize(int *w, int *h) { *w = s_vitaWidth; *h = s_vitaHeight; }
+#endif
 static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qboolean fixedFunction)
 {
+#ifdef __vita__
+	/* On the Vita the GL implementation is vitaGL, which talks to GXM
+	 * directly. There is no system OpenGL provider and SDL_GL_CreateContext
+	 * has nothing to back it, so the desktop-style context-loop below would
+	 * hang trying every fallback. Instead create a fullscreen 960x544
+	 * SDL window (purely for input/event delivery) and bring vitaGL up
+	 * via vglInit*; qgl* pointers are statically wired to gl* by the
+	 * __SDL_NOGETPROCADDR__ branch in GLimp_GetProcAddresses.
+	 *
+	 * Memory pool is 16 MB — gives the renderer enough room for typical
+	 * Q3-class scene draw calls without starving the rest of the heap. */
+	(void)mode; (void)fullscreen; (void)noborder; (void)fixedFunction;
+
+	if ( !SDL_window ) {
+		SDL_window = SDL_CreateWindow( CLIENT_WINDOW_TITLE,
+			SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+			960, 544,
+			SDL_WINDOW_FULLSCREEN | SDL_WINDOW_OPENGL );
+	}
+
+	/* legacy_pool_size = 4 MB feeds glBegin/glEnd, glMaterial*, glLight*
+	 * style immediate-mode state. ram_threshold = 16 MB caps the GXM
+	 * memory pool used for vertex/uniform buffers. vitaGL handles
+	 * CDRAM/PHYCONT allocation internally with sensible defaults.
+	 *
+	 * Tried vglInitWithCustomThreshold to push textures into CDRAM
+	 * but vitaGL reserves PHYCONT during init regardless of the
+	 * threshold, which competed with sceKernelLoadStartModule for the
+	 * ~26 MiB system PHYCONT pool and broke game.suprx loading. */
+	{ extern void Sys_VitaDumpMemSnapshot(const char *); Sys_VitaDumpMemSnapshot("T2 pre-vglInit"); }
+	/* Performance tuning — must be called BEFORE vglInit*:
+	 *   shark_opt 3 (FAST/O3): aggressive shader optimization
+	 *   fastmath=1: skip denormal/NaN handling (Q3 doesn't need IEEE)
+	 *   fastprecision=1: half-precision floats where possible
+	 *   fastint=1: relaxed integer ops
+	 * These shave a chunk off shader runtime cost on SGX543.
+	 * vglUseLowPrecision(GL_TRUE) makes the GLSL translator emit
+	 * `half` instead of `float` for varying interpolators — big win
+	 * on a tile-based GPU with limited register bandwidth. */
+	vglSetupRuntimeShaderCompiler(3 /*SHARK_OPT_FAST*/, 1, 1, 1);
+	vglUseLowPrecision(1);
+	/* Half-res test (480x272) confirmed NOT fillrate-bound — FPS
+	 * unchanged with 4x fewer pixels, only the 2D HUD/cursor got
+	 * upscaled-blurry. Back to native; bottleneck is draw call /
+	 * state change overhead, not pixels.
+	 *
+	 * legacy_pool_size: this is the buffer vitaGL uses to MIRROR the
+	 * client-side vertex arrays that Q3 passes via glVertexPointer +
+	 * glDrawElements. Q3 doesn't use VBOs, so every draw copies its
+	 * verts into this pool. m1l1 outdoor needs ~1 MB/frame of vert
+	 * data across ~15 draws. With 4 MB the pool wraps within a single
+	 * frame and vitaGL blocks waiting for GPU to finish reading the
+	 * old data — measured 55-62 ms in V3-PROF's set2d slot (which is
+	 * the first R_IssuePendingRenderCommands of the frame, the point
+	 * where the queued 3D scene actually submits). Bumping to 32 MB
+	 * gives ~30 frames of headroom so vitaGL never blocks mid-frame. */
+	/* r_vita_resolution 1: render at 720x408, which the Vita's display scales to the
+	 * whole screen; the GPU fills 44% fewer pixels (water, smoke and fog are what make
+	 * the D-Day beach GPU bound). Read once here: vitaGL starts with it. */
+	{
+		static qboolean vglStarted = qfalse;
+		if ( !vglStarted ) {
+			/* not latched: a change applies at the next start of the game (vitaGL cannot
+			 * start twice, so a vid_restart keeps the size it started with) */
+			const cvar_t *res  = ri.Cvar_Get( "r_vita_resolution", "0", CVAR_ARCHIVE );
+			/* test runs (vita_test_early.cfg) set this one, which is never saved */
+			const cvar_t *test = ri.Cvar_Get( "r_vita_resolution_test", "-1", CVAR_TEMP );
+			const int     mode = test->integer >= 0 ? test->integer : res->integer;
+			s_vitaWidth  = mode == 1 ? 720 : 960;
+			s_vitaHeight = mode == 1 ? 408 : 544;
+			ri.Printf( PRINT_ALL, "[VITA] render resolution %dx%d\n", s_vitaWidth, s_vitaHeight );
+			/* vitaGL's garbage collector thread may run on any core by default, the render
+			 * thread's (core 1) included: keep it on core 2 with the game's server thread,
+			 * which leaves the most room. Must be set before vglInit*. */
+			{
+				extern void vglSetupGarbageCollector( int priority, int affinity );
+				vglSetupGarbageCollector( 0x10000100, 0x40000 /* SCE_KERNEL_CPU_MASK_USER_2 */ );
+			}
+			vglInitExtended( 4 * 1024 * 1024, s_vitaWidth, s_vitaHeight, 16 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE );
+			vglStarted = qtrue;
+		}
+	}
+
+	/* Bridge the LiveArea startup.png onto our first GL frame so the
+	 * zoom-in animation flows straight into a static splash that stays
+	 * up until the engine begins rendering its menu / cinematic. */
+	{
+		extern void Vita_BootSplash_Show(void);
+		Vita_BootSplash_Show();
+	}
+
+	{ extern void Sys_VitaDumpMemSnapshot(const char *); Sys_VitaDumpMemSnapshot("T3 post-vglInit"); }
+
+	glConfig.vidWidth         = s_vitaWidth;
+	glConfig.vidHeight        = s_vitaHeight;
+	glConfig.windowAspect     = (float)s_vitaWidth / s_vitaHeight;
+	glConfig.colorBits        = 32;
+	glConfig.depthBits        = 24;
+	glConfig.stencilBits      = 8;
+	glConfig.displayFrequency = 60;
+	glConfig.isFullscreen     = qtrue;
+
+	if ( !GLimp_GetProcAddresses( fixedFunction ) ) {
+		ri.Printf( PRINT_ALL, "vitaGL proc-address resolution failed\n" );
+		return RSERR_INVALID_MODE;
+	}
+
+	return RSERR_OK;
+#else
 	struct GLimp_ContextType {
 		int profileMask;
 		int majorVersion;
@@ -837,6 +1060,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 	ri.Printf( PRINT_ALL, "GL_RENDERER: %s\n", glstring );
 
 	return RSERR_OK;
+#endif /* __vita__ */
 }
 
 /*
@@ -852,6 +1076,20 @@ static qboolean GLimp_StartDriverAndSetMode(int mode, qboolean fullscreen, qbool
 	{
 		const char *driverName;
 
+#ifdef __vita__
+		/* Per SDL2 docs:
+		 *   SDL_HINT_TOUCH_MOUSE_EVENTS — default "1", but no synthetic
+		 *     mouse events were arriving from finger taps on Vita in our
+		 *     earlier boot.log capture, so pin it on explicitly.
+		 *   SDL_HINT_VITA_TOUCH_MOUSE_DEVICE — "0"=front (default), "1"=
+		 *     back, "2"=both. The MOHAA menu UI is a spatial point-and-
+		 *     click layout (war room desk) so we want the front touch to
+		 *     drive the cursor; "2" also lets the rear pad work.
+		 * Hints must be set BEFORE SDL_Init reads them. */
+		SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+		SDL_SetHint(SDL_HINT_VITA_TOUCH_MOUSE_DEVICE, "2");
+#endif
+
 		if (SDL_Init(SDL_INIT_VIDEO) != 0)
 		{
 			ri.Printf( PRINT_ALL, "SDL_Init( SDL_INIT_VIDEO ) FAILED (%s)\n", SDL_GetError());
@@ -861,6 +1099,13 @@ static qboolean GLimp_StartDriverAndSetMode(int mode, qboolean fullscreen, qbool
 		driverName = SDL_GetCurrentVideoDriver( );
 		ri.Printf( PRINT_ALL, "SDL using driver \"%s\"\n", driverName );
 		ri.Cvar_Set( "r_sdlDriver", driverName );
+
+#ifdef __vita__
+		/* Verify the touch subsystem actually came up. SDL_GetNumTouchDevices
+		 * should be >= 1 on Vita (front pad, optionally rear). If it's 0,
+		 * synthetic mouse events will never fire regardless of hints. */
+		ri.Printf( PRINT_ALL, "SDL touch devices: %d\n", SDL_GetNumTouchDevices() );
+#endif
 	}
 
 	if (fullscreen && ri.Cvar_VariableIntegerValue( "in_nograb" ) )
@@ -906,9 +1151,18 @@ static void GLimp_InitExtensions( qboolean fixedFunction )
 
 	glConfig.textureCompression = TC_NONE;
 
+#ifdef __vita__
+	// No compressed textures on the Vita: vitaGL's compressed upload crashes on the
+	// hardware and qglCompressedTexImage2D is not wired. The first start reports the
+	// extension as missing, but a vid_restart found it, loaded the game's .dds files
+	// and called that NULL pointer.
+	ri.Printf( PRINT_ALL, "...compressed textures off on the Vita\n" );
+	if ( 0 )
+#else
 	// GL_EXT_texture_compression_s3tc
 	if ( ( QGLES_VERSION_ATLEAST( 2, 0 ) || SDL_GL_ExtensionSupported( "GL_ARB_texture_compression" ) ) &&
 	     SDL_GL_ExtensionSupported( "GL_EXT_texture_compression_s3tc" ) )
+#endif
 	{
 		if ( r_ext_compressed_textures->value )
 		{
@@ -926,7 +1180,11 @@ static void GLimp_InitExtensions( qboolean fixedFunction )
 	}
 
 	// GL_S3_s3tc ... legacy extension before GL_EXT_texture_compression_s3tc.
+#ifdef __vita__
+	if ( 0 )
+#else
 	if (glConfig.textureCompression == TC_NONE)
+#endif
 	{
 		if ( SDL_GL_ExtensionSupported( "GL_S3_s3tc" ) )
 		{
@@ -945,6 +1203,14 @@ static void GLimp_InitExtensions( qboolean fixedFunction )
 			ri.Printf( PRINT_ALL, "...GL_S3_s3tc not found\n" );
 		}
 	}
+
+	// DXT/.dds compressed textures on the Vita are DISABLED for now. Even with the
+	// vitaGL rebuilt from source (small-mip transfer guarded), the compressed
+	// upload still corrupts the GPU memory pool -- the crash surfaces later in
+	// vglSetUniformData -> sceClibMemcpy with a bad size. Pinning it needs runtime
+	// logging inside vitaGL's gpu_alloc_compressed_texture. The offline conditioner
+	// (tools/dxt_pak.py) and the patched vitaGL are ready; re-enable the force +
+	// qglCompressedTexImage2D bind here once that memory bug is fixed.
 
 	// OpenGL 1 fixed function pipeline
 	if ( fixedFunction )
@@ -986,6 +1252,36 @@ static void GLimp_InitExtensions( qboolean fixedFunction )
 					GLint glint = 0;
 					qglGetIntegerv( GL_MAX_TEXTURE_UNITS_ARB, &glint );
 					glConfig.numTextureUnits = (int) glint;
+#ifdef __vita__
+					/* PHASE 3 fix (2026-05-18): vitaGL returns 0 for the
+					 * legacy GL_MAX_TEXTURE_UNITS_ARB query (it's a GL 1.x
+					 * fixed-function limit; vitaGL exposes only the modern
+					 * GL_MAX_TEXTURE_IMAGE_UNITS). With 0, the engine
+					 * disables multitexture, which kills CollapseMultitexture
+					 * in tr_shader.c, which forces diffuse+lightmap onto
+					 * TWO separate draw calls. Profile showed 267 draws/
+					 * frame on m1l1 with ~34 of them being these extra
+					 * multipass draws. PowerVR SGX543MP4+ supports 8 TMUs
+					 * — query the modern constant; if that also fails,
+					 * force 2 so the multitexture path activates. */
+					if (glConfig.numTextureUnits < 2) {
+						GLint imgUnits = 0;
+						/* GL_MAX_TEXTURE_IMAGE_UNITS = 0x8872 */
+						qglGetIntegerv( 0x8872, &imgUnits );
+						if (imgUnits > 1) {
+							glConfig.numTextureUnits = imgUnits;
+							ri.Printf(PRINT_ALL,
+								"[VITA-MTEX] forced numTextureUnits=%d "
+								"(MAX_TEXTURE_UNITS_ARB returned 0, used MAX_TEXTURE_IMAGE_UNITS)\n",
+								glConfig.numTextureUnits);
+						} else {
+							glConfig.numTextureUnits = 2;
+							ri.Printf(PRINT_ALL,
+								"[VITA-MTEX] forced numTextureUnits=2 "
+								"(both queries returned <2; vitaGL supports multitexture anyway)\n");
+						}
+					}
+#endif
 					if ( glConfig.numTextureUnits > 1 )
 					{
 						ri.Printf( PRINT_ALL, "...using GL_ARB_multitexture\n" );
@@ -1007,9 +1303,46 @@ static void GLimp_InitExtensions( qboolean fixedFunction )
 		else
 		{
 			ri.Printf( PRINT_ALL, "...GL_ARB_multitexture not found\n" );
+#ifdef __vita__
+			/* PHASE 3 (2026-05-19): gated by cvar r_vita_force_mtex.
+			 * Set 1 to force multitexture ON via static-symbol bind
+			 * (vitaGL is statically linked, SDL_GL_ExtensionSupported
+			 * doesn't see it). Set 0 to keep legacy 2-pass rendering.
+			 * Companion fix in tr_shade.c DrawMultitextured forces
+			 * GL_MODULATE on TMU 0 so diffuse stays applied. */
+			cvar_t *r_vita_force_mtex_cv = ri.Cvar_Get("r_vita_force_mtex", "1", CVAR_ARCHIVE | CVAR_LATCH);
+			if (r_ext_multitexture->value && r_vita_force_mtex_cv->integer) {
+				extern void glActiveTexture(unsigned int);
+				extern void glClientActiveTexture(unsigned int);
+				extern void glMultiTexCoord2f(unsigned int, float, float);
+				qglActiveTextureARB       = (void *)glActiveTexture;
+				qglClientActiveTextureARB = (void *)glClientActiveTexture;
+				qglMultiTexCoord2fARB     = (void *)glMultiTexCoord2f;
+				glConfig.numTextureUnits  = 4;
+				ri.Printf(PRINT_ALL,
+					"[VITA-MTEX] multitexture ON, numTextureUnits=%d\n",
+					glConfig.numTextureUnits);
+			} else {
+				ri.Printf(PRINT_ALL, "[VITA-MTEX] multitexture left OFF (r_vita_force_mtex=%d)\n",
+					r_vita_force_mtex_cv->integer);
+			}
+#endif
 		}
 
 		// GL_EXT_compiled_vertex_array
+#ifdef __vita__
+		/* Match vitaQuakeIII / vitaRTCW: force-disable
+		 * glLockArraysEXT / glUnlockArraysEXT on Vita. Their
+		 * implementation in vitaGL is known to scramble vertex
+		 * layouts between batches, which is the suspected source of
+		 * the m1l1 "broken vertices after the inspection scene"
+		 * artefact. Skipping the extension makes the engine fall
+		 * back to direct-pointer draws — slower in theory, but the
+		 * Vita is GPU-bound elsewhere anyway. */
+		ri.Printf( PRINT_ALL, "...forcing GL_EXT_compiled_vertex_array off on Vita\n" );
+		qglLockArraysEXT   = NULL;
+		qglUnlockArraysEXT = NULL;
+#else
 		if ( SDL_GL_ExtensionSupported( "GL_EXT_compiled_vertex_array" ) )
 		{
 			if ( r_ext_compiled_vertex_array->value )
@@ -1031,6 +1364,7 @@ static void GLimp_InitExtensions( qboolean fixedFunction )
 		{
 			ri.Printf( PRINT_ALL, "...GL_EXT_compiled_vertex_array not found\n" );
 		}
+#endif
 	}
 
 	textureFilterAnisotropic = qfalse;
@@ -1173,6 +1507,12 @@ success:
 	// initialize extensions
 	GLimp_InitExtensions( fixedFunction );
 
+#ifdef __vita__
+	if ( ri.Cvar_Get( "r_vita_gltrace", "0", CVAR_LATCH )->integer ) {
+		GLimp_VitaInstallGLTrace();
+	}
+#endif
+
 	ri.Cvar_Get( "r_availableModes", "", CVAR_ROM );
 
 	// This depends on SDL_INIT_VIDEO, hence having it here
@@ -1187,12 +1527,45 @@ GLimp_EndFrame
 Responsible for doing a swapbuffers
 ===============
 */
+#ifdef __vita__
+extern void vglSwapBuffers(unsigned char has_commondialog);
+#endif
+
 void GLimp_EndFrame( void )
 {
 	// don't flip if drawing to front buffer
 	if ( Q_stricmp( r_drawBuffer->string, "GL_FRONT" ) != 0 )
 	{
+#ifdef __vita__
+		/* SDL_GL_SwapWindow is a no-op on the Vita because SDL2-Vita
+		 * never owned a real GL context. vitaGL provides its own
+		 * presentation primitive that asks GXM to flip the back buffer
+		 * onto the display surface. The bool argument enables Sony's
+		 * common-dialog overlay (PS button menu); pass GL_TRUE so
+		 * vitaGL retains its full present pipeline (matches what
+		 * vitaQuakeIII does — Vita3K is known to miss the present
+		 * with GL_FALSE). */
+		{
+			/* Time the swap separately so we can see how much of
+			 * SCR_UpdateScreen is just waiting for the GPU to finish
+			 * the queued commands. Print 1x/sec. */
+			extern int Sys_Milliseconds(void);
+			static int s_lastSwapPrint = 0;
+			int swap_t0 = Sys_Milliseconds();
+			vglSwapBuffers( 1 );
+			int swap_t1 = Sys_Milliseconds();
+			int now = swap_t1;
+			extern int vp_on; /* r_vita_perflog (qcommon/vita_prof.h): off for players */
+			if (vp_on && (now - s_lastSwapPrint) >= 1000) {
+				s_lastSwapPrint = now;
+				ri.Printf(PRINT_ALL, "GFX-SWAP: vglSwapBuffers=%d ms\n", swap_t1 - swap_t0);
+			}
+		}
+		{ extern void Vita_BootSplash_NoteEngineFrame(void);
+		  Vita_BootSplash_NoteEngineFrame(); }
+#else
 		SDL_GL_SwapWindow( SDL_window );
+#endif
 	}
 
 	if( r_fullscreen->modified )

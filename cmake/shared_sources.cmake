@@ -2,7 +2,9 @@ include_guard(GLOBAL)
 
 include(utils/add_git_dependency)
 include(utils/disable_warnings)
-include(gamespy)
+if(NOT SWITCH)
+    include(gamespy)
+endif()
 
 set(COMMON_SOURCES
     ${SOURCE_DIR}/qcommon/alias.c
@@ -28,12 +30,25 @@ set(COMMON_SOURCES
     ${SOURCE_DIR}/qcommon/memory.c
     ${SOURCE_DIR}/qcommon/msg.cpp
     ${SOURCE_DIR}/qcommon/net_chan.c
-    ${SOURCE_DIR}/qcommon/net_ip.c
     ${SOURCE_DIR}/qcommon/q_math.c
     ${SOURCE_DIR}/qcommon/q_shared.c
     ${SOURCE_DIR}/qcommon/unzip.c
-    ${SOURCE_DIR}/gamespy/q_gamespy.c
 )
+
+if(SWITCH)
+    # Switch has real BSD sockets via libnx, so it keeps the full net_ip.c
+    # (direct-IP / LAN play works). Only GameSpy's offline master-server
+    # SDK is stubbed out — same no-op shim the Vita uses.
+    list(APPEND COMMON_SOURCES
+        ${SOURCE_DIR}/gamespy/gamespy_vita_stub.c
+        ${SOURCE_DIR}/qcommon/net_ip.c
+    )
+else()
+    list(APPEND COMMON_SOURCES
+        ${SOURCE_DIR}/gamespy/q_gamespy.c
+        ${SOURCE_DIR}/qcommon/net_ip.c
+    )
+endif()
 
 disable_warnings(
     ${SOURCE_DIR}/qcommon/unzip.c
@@ -95,12 +110,15 @@ list(APPEND COMMON_SOURCES
 	${SOURCE_DIR}/corepp/tiki_script.cpp
 )
 
-# Gamespy
+# Gamespy: stubbed out on the Switch. The Vita builds the real SDK (the vitasdk's newlib
+# has BSD sockets over sceNet): LAN and internet server lists, and hosting.
 
-list(APPEND SERVER_SOURCES
-	${SOURCE_DIR}/gamespy/sv_gamespy.c
-	${SOURCE_DIR}/gamespy/sv_gqueryreporting.c
-)
+if(NOT SWITCH)
+    list(APPEND SERVER_SOURCES
+        ${SOURCE_DIR}/gamespy/sv_gamespy.c
+        ${SOURCE_DIR}/gamespy/sv_gqueryreporting.c
+    )
+endif()
 
 include_directories(${SOURCE_DIR}/qcommon)
 include_directories(${SOURCE_DIR}/script)

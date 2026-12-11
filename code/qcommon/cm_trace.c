@@ -19,6 +19,7 @@ along with Quake III Arena source code; if not, write to the Free Software
 Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
+#include "vita_prof.h"
 #include "cm_local.h"
 
 // always use bbox vs. bbox collision and never capsule vs. bbox or vice versa
@@ -793,6 +794,14 @@ void CM_TraceToLeaf( traceWork_t *tw, cLeaf_t *leaf ) {
 			continue;
 		}
 
+#ifdef __vita__
+		// Skip brushes whose box can't touch the swept trace box (ioquake3 does the same).
+		// Same results, but CM_TraceThroughBrush's plane loop was ~12% of the Vita frame.
+		if( !CM_BoundsIntersectFast( tw->bounds[0], tw->bounds[1], b->bounds[0], b->bounds[1] ) ) {
+			continue;
+		}
+#endif
+
 		CM_TraceThroughBrush( tw, b );
 		if( !tw->trace.fraction ) {
 			return;
@@ -1257,9 +1266,75 @@ void CM_TraceThroughTree( traceWork_t *tw, int num, float p1f, float p2f, vec3_t
 CM_BoxTrace
 ==================
 */
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+
+static SceKernelLwMutexWork	cm_vitaLock;
+static qboolean				cm_vitaLockReady;
+
+void CM_VitaInitLock( void ) {
+	if ( !cm_vitaLockReady ) {
+		sceKernelCreateLwMutex( &cm_vitaLock, "cm_trace", SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0, NULL );
+		cm_vitaLockReady = qtrue;
+	}
+}
+
+
+static volatile int cm_vitaLockDepth;
+static int cm_vitaHoldDepth[2];
+static unsigned int cm_vitaHoldStart[2];
+
+void CM_VitaLock( void ) {
+	if ( cm_vitaLockReady && !vp_on ) {
+		sceKernelLockLwMutex( &cm_vitaLock, 1, NULL );
+	} else if ( cm_vitaLockReady ) {
+		// FRAME-PROF: time waiting for the lock and holding it, per thread
+		const int isRT = sceKernelGetThreadId() == vp_renderThreadId;
+		if ( sceKernelTryLockLwMutex( &cm_vitaLock, 1 ) < 0 ) {
+			VP_BEGIN( vpWait );
+			sceKernelLockLwMutex( &cm_vitaLock, 1, NULL );
+			vp_acc[isRT ? VP_CMWAIT_RT : VP_CMWAIT] += VP_Now() - vpWait;
+		}
+		if ( cm_vitaHoldDepth[isRT]++ == 0 ) {
+			cm_vitaHoldStart[isRT] = VP_Now();
+		}
+	}
+	cm_vitaLockDepth++;
+}
+
+void CM_VitaUnlock( void ) {
+	cm_vitaLockDepth--;
+	if ( cm_vitaLockReady && !vp_on && !cm_vitaHoldDepth[0] && !cm_vitaHoldDepth[1] ) {
+		sceKernelUnlockLwMutex( &cm_vitaLock, 1 );
+	} else if ( cm_vitaLockReady ) {
+		const int isRT = sceKernelGetThreadId() == vp_renderThreadId;
+		if ( cm_vitaHoldDepth[isRT] > 0 && --cm_vitaHoldDepth[isRT] == 0 ) {
+			vp_acc[isRT ? VP_CMHOLD_RT : VP_CMHOLD] += VP_Now() - cm_vitaHoldStart[isRT];
+		}
+		sceKernelUnlockLwMutex( &cm_vitaLock, 1 );
+	}
+}
+
+static void CM_BoxTrace_Impl( trace_t *results, const vec3_t start, const vec3_t end,
+						  const vec3_t mins, const vec3_t maxs,
+						  clipHandle_t model, int brushmask, int cylinder );
+
 void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 						  const vec3_t mins, const vec3_t maxs,
 						  clipHandle_t model, int brushmask, int cylinder ) {
+	CM_VitaLock();
+	CM_BoxTrace_Impl( results, start, end, mins, maxs, model, brushmask, cylinder );
+	CM_VitaUnlock();
+}
+
+static void CM_BoxTrace_Impl( trace_t *results, const vec3_t start, const vec3_t end,
+						  const vec3_t mins, const vec3_t maxs,
+						  clipHandle_t model, int brushmask, int cylinder ) {
+#else
+void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
+						  const vec3_t mins, const vec3_t maxs,
+						  clipHandle_t model, int brushmask, int cylinder ) {
+#endif
 	int			i;
 	traceWork_t	tw;
 	vec3_t		offset;
@@ -1958,7 +2033,23 @@ qboolean CM_SightTraceThroughTree( traceWork_t *tw, int num, float p1f, float p2
 CM_BoxSightTrace
 ==================
 */
+#ifdef __vita__
+static qboolean CM_BoxSightTrace_Impl( const vec3_t start, const vec3_t end, const vec3_t mins, const vec3_t maxs, clipHandle_t model, int brushmask, qboolean cylinder );
+
 qboolean CM_BoxSightTrace( const vec3_t start, const vec3_t end, const vec3_t mins, const vec3_t maxs, clipHandle_t model, int brushmask, qboolean cylinder )
+{
+	qboolean passed;
+
+	CM_VitaLock();
+	passed = CM_BoxSightTrace_Impl( start, end, mins, maxs, model, brushmask, cylinder );
+	CM_VitaUnlock();
+	return passed;
+}
+
+static qboolean CM_BoxSightTrace_Impl( const vec3_t start, const vec3_t end, const vec3_t mins, const vec3_t maxs, clipHandle_t model, int brushmask, qboolean cylinder )
+#else
+qboolean CM_BoxSightTrace( const vec3_t start, const vec3_t end, const vec3_t mins, const vec3_t maxs, clipHandle_t model, int brushmask, qboolean cylinder )
+#endif
 {
 	int			i;
 	traceWork_t	tw;

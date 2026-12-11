@@ -245,6 +245,17 @@ extern	sphere_t	sphere;
 
 int CM_BoxBrushes( const vec3_t mins, const vec3_t maxs, cbrush_t **list, int listsize );
 
+#ifdef __vita__
+// Traces, sight traces and box->leaf queries bump cm.checkcount and mark brushes and
+// patches with it, so two of them must never run at the same time. The renderer's
+// backend (spherical entity lighting, lens flares) traces from the render thread while
+// the game/cgame trace on the main thread: these four entry points take a recursive
+// lock (a few ns uncontended). CM_VitaInitLock runs in Com_Init.
+void CM_VitaInitLock( void );
+void CM_VitaLock( void );
+void CM_VitaUnlock( void );
+#endif
+
 void CM_StoreLeafs( leafList_t *ll, int nodenum );
 void CM_StoreBrushes( leafList_t *ll, int nodenum );
 
@@ -252,6 +263,20 @@ void CM_BoxLeafnums_r( leafList_t *ll, int nodenum );
 
 cmodel_t	*CM_ClipHandleToModel( clipHandle_t handle );
 qboolean CM_BoundsIntersect( const vec3_t mins, const vec3_t maxs, const vec3_t mins2, const vec3_t maxs2 );
+
+#ifdef __vita__
+// Inline copy of CM_BoundsIntersect for the per-brush / per-patch rejection tests in the
+// trace hot loops (the out-of-line call itself was ~2.4% of the Vita frame).
+static ID_INLINE qboolean CM_BoundsIntersectFast( const vec3_t mins, const vec3_t maxs, const vec3_t mins2, const vec3_t maxs2 )
+{
+	return !( maxs[0] < mins2[0] - SURFACE_CLIP_EPSILON ||
+		maxs[1] < mins2[1] - SURFACE_CLIP_EPSILON ||
+		maxs[2] < mins2[2] - SURFACE_CLIP_EPSILON ||
+		mins[0] > maxs2[0] + SURFACE_CLIP_EPSILON ||
+		mins[1] > maxs2[1] + SURFACE_CLIP_EPSILON ||
+		mins[2] > maxs2[2] + SURFACE_CLIP_EPSILON );
+}
+#endif
 qboolean CM_BoundsIntersectPoint( const vec3_t mins, const vec3_t maxs, const vec3_t point );
 
 // cm_patch.c

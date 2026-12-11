@@ -287,6 +287,19 @@ void Container<Type>::FreeObjectList(void)
     size_t i;
 
     if (objlist) {
+#ifdef __SWITCH__
+        /* Switch: the single-binary symbol isolation leaves global containers in
+         * a stale/corrupted state across the InitGame map-transition — objlist
+         * can point into a freed string buffer or numobjects can be garbage.
+         * Bail out and leak rather than iterating destructors over wild memory
+         * (mirrors the Z_Free / con_arrayset / str Switch guards). */
+        if ((size_t)objlist < 0x100000000ULL || (size_t)objlist >= 0x10000000000ULL
+            || numobjects > 0x100000) {
+            objlist    = NULL;
+            numobjects = 0;
+            return;
+        }
+#endif
         for (i = 0; i < numobjects; ++i) {
             objlist[i].~Type();
         }
@@ -486,8 +499,18 @@ void Container<Type>::Resize(int maxelements)
         objlist = (Type *)CONTAINER_Alloc(sizeof(Type) * maxobjects);
 
         for (i = 0; i < numobjects; i++) {
+#ifdef __SWITCH__
+            // The SafePtr move-constructor (SafePtrBase::Move) relinks the
+            // object's safe-pointer list and faults here on aarch64 during the
+            // first SafePtr<Listener> container realloc (level entity spawn).
+            // Use the well-exercised copy path instead — copy-construct
+            // registers a fresh reference, then the old element's destructor
+            // unregisters it. Correct, just slightly slower than a move.
+            new (objlist + i) Type(temp[i]);
+#else
             // move the older type
             new (objlist + i) Type(std::move(temp[i]));
+#endif
 
             // destruct the older type
             temp[i].~Type();

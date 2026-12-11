@@ -896,6 +896,13 @@ float MSG_ReadAngle16( msg_t *msg ) {
 void MSG_ReadData( msg_t *msg, void *data, int len ) {
 	int		i;
 
+	// plain bytes (OOB): one copy, the same bytes and counters as the loop below
+	if ( msg->oob && len > 0 && msg->readcount + len <= msg->cursize ) {
+		Com_Memcpy( data, &msg->data[msg->readcount], len );
+		msg->readcount += len;
+		msg->bit += len << 3;
+		return;
+	}
 	for (i=0 ; i<len ; i++) {
 		((byte *)data)[i] = MSG_ReadByte (msg);
 	}
@@ -2347,6 +2354,11 @@ void MSG_WriteDeltaEntity( msg_t *msg, struct entityState_s *from, struct entity
     entityStateFields = MSG_GetEntityStateFields(numFields);
 
 	lc = 0;
+	// Most entities of a snapshot did not change at all: one compare of the whole state
+	// says so (every field's compare below would), instead of a call per field.
+	if ( from && !memcmp( from, to, sizeof( *to ) ) ) {
+		numFields = 0;
+	}
 	// build the change vector as bytes so it is endien independent
 	for ( i = 0, field = entityStateFields ; i < numFields; i++, field++ ) {
 		fromF = (int *)( (byte *)from + field->offset );
@@ -2661,6 +2673,30 @@ void MSG_WritePackedCoordExtra_ver_15(msg_t* msg, float fromValue, float toValue
 	MSG_WriteDeltaCoordExtra(msg, packedFrom, packedTo);
 }
 
+// A field unchanged: the common sizes compared inline (this runs for every field of every
+// entity of every snapshot, a memcmp call each).
+static inline qboolean MSG_FieldSame(const void* fromField, const void* toField, int size)
+{
+	switch (size) {
+	case 4: {
+		int a, b;
+		memcpy(&a, fromField, 4);
+		memcpy(&b, toField, 4);
+		return a == b;
+	}
+	case 2: {
+		short a, b;
+		memcpy(&a, fromField, 2);
+		memcpy(&b, toField, 2);
+		return a == b;
+	}
+	case 1:
+		return *(const byte*)fromField == *(const byte*)toField;
+	default:
+		return !memcmp(fromField, toField, size);
+	}
+}
+
 qboolean MSG_DeltaNeeded_ver_15(const void* fromField, const void* toField, int fieldType, int bits, int size)
 {
 	int packedFrom;
@@ -2669,7 +2705,7 @@ qboolean MSG_DeltaNeeded_ver_15(const void* fromField, const void* toField, int 
 	int xoredValue;
 	int i;
 
-	if (!memcmp(fromField, toField, size)) {
+	if (MSG_FieldSame(fromField, toField, size)) {
 		// same values, not needed
 		return qfalse;
 	}
@@ -2918,7 +2954,7 @@ qboolean MSG_DeltaNeeded_ver_6(const void* fromField, const void* toField, int f
 {
 	// Unoptimized in base game
 	// Doesn't compare packed values
-	return memcmp(fromField, toField, size);
+	return !MSG_FieldSame(fromField, toField, size);
 }
 
 float MSG_ReadPackedAngle(msg_t* msg, int bits) {
@@ -4237,6 +4273,89 @@ int msg_hData[256] = {
 11457,			// 254
 13504,			// 255
 };
+
+/*
+=================
+MSG_HuffDecodeAll
+
+Decodes a whole Huffman stream of bytes (what MSG_ReadByte/Short/Long/Float/Data/String
+read one symbol at a time from a non-OOB message) into plain bytes, in one pass. A table
+indexed by the next MSG_HUFF_FAST_BITS bits gives most symbols in one lookup instead of a
+tree walk per bit; longer codes, and the end of the stream, take Huff_offsetReceive's
+walk as before. Returns the number of bytes decoded (outMax when out was too small).
+=================
+*/
+#define MSG_HUFF_FAST_BITS 12
+static unsigned short	msgHuffFast[1 << MSG_HUFF_FAST_BITS];	// symbol | length << 9, 0 = longer code
+static qboolean			msgHuffFastReady;
+static int				msgHuffMinLen = 1;	// shortest code: bounds the decoded size
+
+static void MSG_BuildHuffFast( void ) {
+	int v, len;
+	node_t *node;
+
+	for ( v = 0; v < ( 1 << MSG_HUFF_FAST_BITS ); v++ ) {
+		node = msgHuff.decompressor.tree;
+		len = 0;
+		while ( node && node->symbol == INTERNAL_NODE && len < MSG_HUFF_FAST_BITS ) {
+			node = ( ( v >> len ) & 1 ) ? node->right : node->left;
+			len++;
+		}
+		msgHuffFast[v] = ( node && node->symbol != INTERNAL_NODE && len > 0 ) ? (unsigned short)( node->symbol | ( len << 9 ) ) : 0;
+	}
+	msgHuffMinLen = MSG_HUFF_FAST_BITS;
+	for ( v = 0; v < ( 1 << MSG_HUFF_FAST_BITS ); v++ ) {
+		if ( msgHuffFast[v] && ( msgHuffFast[v] >> 9 ) < msgHuffMinLen ) {
+			msgHuffMinLen = msgHuffFast[v] >> 9;
+		}
+	}
+	msgHuffFastReady = qtrue;
+}
+
+// The most bytes inLen bytes of Huffman stream can decode to.
+int MSG_HuffMaxDecoded( int inLen ) {
+	if ( !msgInit ) {
+		MSG_initHuffman();
+	}
+	if ( !msgHuffFastReady ) {
+		MSG_BuildHuffFast();
+	}
+	return inLen * 8 / msgHuffMinLen + 1;
+}
+
+int MSG_HuffDecodeAll( const byte *in, int inLen, byte *out, int outMax ) {
+	const int	maxbit = inLen << 3;
+	int			bit = 0, n = 0, get;
+
+	if ( !msgInit ) {
+		MSG_initHuffman();
+	}
+	if ( !msgHuffFastReady ) {
+		MSG_BuildHuffFast();
+	}
+	while ( n < outMax && bit < maxbit ) {
+		const int	at = bit >> 3;
+		unsigned int v = in[at];
+		unsigned short e;
+
+		if ( at + 1 < inLen ) v |= in[at + 1] << 8;
+		if ( at + 2 < inLen ) v |= in[at + 2] << 16;
+		e = msgHuffFast[( v >> ( bit & 7 ) ) & ( ( 1 << MSG_HUFF_FAST_BITS ) - 1 )];
+		// a symbol ending on the stream's last bit is refused, like MSG_ReadBits does
+		// (readcount = bit / 8 + 1 > cursize)
+		if ( e && bit + ( e >> 9 ) < maxbit ) {
+			out[n++] = (byte)( e & 0x1ff );
+			bit += e >> 9;
+		} else {
+			Huff_offsetReceive( msgHuff.decompressor.tree, &get, (byte *)in, &bit, maxbit );
+			if ( bit >= maxbit ) {
+				break;
+			}
+			out[n++] = (byte)get;
+		}
+	}
+	return n;
+}
 
 void MSG_initHuffman( void ) {
 	int i,j;

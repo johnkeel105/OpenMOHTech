@@ -2394,6 +2394,38 @@ void UI_Update(void)
     }
 
     uWinMan.UpdateViews();
+
+#if defined(__vita__) || defined(__SWITCH__)
+    // Vita settings/debug menu outside of gameplay (main menu, loading, launched from
+    // the LiveArea): in game View3D::Draw2D draws it.
+    {
+        extern qboolean CL_VitaPerfMenu_IsActive(void);
+        extern void     CL_VitaPerfMenu_Draw(class UIFont * menuFont, float screenW, float screenH);
+#ifdef __vita__
+        extern void CL_VitaUpdate_Frame(void);
+        extern void CL_VitaCredits_Draw(class UIFont * font, float screenW, float screenH);
+        CL_VitaUpdate_Frame(); // new version check in the main menu
+#endif
+        static UIFont *s_menuFont;
+        if (!s_menuFont) {
+#ifdef __vita__
+            s_menuFont = new UIFont("vita-14"); // has the accented letters
+#else
+            s_menuFont = new UIFont("verdana-14");
+#endif
+        }
+#ifdef __vita__
+        // version and credits, bottom left of the main menu
+        if (!CL_VitaPerfMenu_IsActive() && menuManager.CurrentMenu()
+            && !str::icmp(menuManager.CurrentMenu()->m_name, "main")) {
+            CL_VitaCredits_Draw(s_menuFont, uWinMan.getFrame().size.width, uWinMan.getFrame().size.height);
+        }
+#endif
+        if (CL_VitaPerfMenu_IsActive() && !(view3d && view3d->IsVisible())) {
+            CL_VitaPerfMenu_Draw(s_menuFont, uWinMan.getFrame().size.width, uWinMan.getFrame().size.height);
+        }
+    }
+#endif
 }
 
 /*
@@ -2596,6 +2628,33 @@ void UI_DeactiveFloatingWindows(void)
     uWinMan.DeactiveFloatingWindows();
 }
 
+#if defined(__vita__)
+/*
+====================
+CL_VitaNetEnsure
+
+The sockets are off while the campaigns run (net_ip.c). Brings the Vita's network up
+and turns them on, or shows the Wi-Fi notice and returns qfalse. Used by the
+multiplayer menus and by connect, which can be typed before any menu was opened.
+====================
+*/
+qboolean CL_VitaNetEnsure(void)
+{
+    if (!Sys_VitaNetUp()) {
+        extern void CL_VitaNotice_Multiplayer(void);
+        CL_VitaNotice_Multiplayer();
+        return qfalse;
+    }
+    if (!Cvar_VariableIntegerValue("net_enabled")) {
+        Cvar_Set("net_enabled", "1");
+        // NET_Config directly, not "net_restart" through the command buffer: connect
+        // calls this while its own arguments are still being read.
+        NET_Config(qtrue);
+    }
+    return qtrue;
+}
+#endif
+
 /*
 ====================
 UI_PushMenu
@@ -2605,6 +2664,25 @@ void UI_PushMenu(const char *name)
 {
     Menu    *menu  = menuManager.CurrentMenu();
     qboolean bDiff = qfalse;
+
+#if defined(__vita__)
+    // Multiplayer: the sockets are off while the campaigns run (net_ip.c); opening the
+    // multiplayer menus brings the Vita's network up and turns them on, or says Wi-Fi is
+    // needed.
+    if (!str::icmp(name, "multiplayer") || !str::icmp(name, "dm_main")) {
+        if (!CL_VitaNetEnsure()) {
+            return;
+        }
+    }
+#elif defined(__SWITCH__)
+    // No multiplayer on the Switch port: the main menu's multiplayer door shows a
+    // notice instead of the server browser.
+    if (!str::icmp(name, "multiplayer") || !str::icmp(name, "dm_main")) {
+        extern void CL_VitaNotice_Multiplayer(void);
+        CL_VitaNotice_Multiplayer();
+        return;
+    }
+#endif
 
     if (menu) {
         bDiff = strcmp(menu->m_name, name) != 0;
@@ -4044,6 +4122,16 @@ void UI_ServerLoaded(void)
         return;
     }
 
+#ifdef __vita__
+    // Test automation: start the level without waiting for CONTINUE, then run
+    // vita_levelcmd (e.g. "god; notarget").
+    if (Cvar_VariableIntegerValue("vita_autocontinue")) {
+        UI_FinishLoadingScreen_f();
+        Cbuf_AddText(va("%s\n", Cvar_VariableString("vita_levelcmd")));
+        return;
+    }
+#endif
+
     server_loading_waiting = qtrue;
 
     event = new Event(EV_Widget_Enable);
@@ -5363,7 +5451,17 @@ void CL_InitializeUI(void)
     Cmd_AddCommand("salesscreen", UI_SalesScreen_f);
     Cmd_AddCommand("launchgamespy", UI_LaunchGameSpy_f);
 
-    if (developer->integer) {
+#ifdef __vita__
+    /* On Vita we always register `devcon` (toggle dev console) regardless
+     * of the `developer` cvar — there is no physical keyboard, so the
+     * D-pad bind in autoexec.cfg needs a real command to call. Without
+     * this, `bind PAD0_DPAD_DOWN devcon` silently does nothing because
+     * the command was only registered when developer mode was on. */
+    if (1)
+#else
+    if (developer->integer)
+#endif
+    {
         UColor bgColor;
 
         Cmd_AddCommand("devcon", UI_ToggleDeveloperConsole_f);

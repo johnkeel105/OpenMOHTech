@@ -32,13 +32,22 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  * You may also wish to include "jerror.h".
  */
 
-#define JPEG_INTERNALS
+/* JPEG_INTERNALS exposes private struct members. Nothing in this file
+ * actually uses them — the JPEG calls below are all public API — and
+ * defining it forces jpeglib.h to pull in jpegint.h, which isn't shipped
+ * by libjpeg-turbo on most platforms (vitasdk included). */
 #include <jpeglib.h>
 
 
 static void LoadBMP( const char *name, byte **pic, int *width, int *height );
 static void LoadTGA( const char *name, byte **pic, int *width, int *height );
 static void LoadJPG( const char *name, byte **pic, int *width, int *height );
+#ifdef __vita__
+/* LoadJPG on the Vita (see LoadJPG_Vita): the picmip the image will get (set around
+ * R_LoadImage by R_FindImageFileOld), the part of it the decoding already did, and the
+ * size the game knows the image by. */
+static int jpegShrinkWanted, jpegShrinkDone, jpegNominalW, jpegNominalH;
+#endif
 
 static byte			 s_intensitytable[256];
 static unsigned char s_gammatable[256];
@@ -445,6 +454,11 @@ Upload32
 ===============
 */
 extern qboolean charSet;
+#ifdef __vita__
+/* vitaGL is statically linked; gl* symbols resolve directly (same as
+ * tr_vita_vbo.c). Hardware mipmap chain build — replaces the CPU loop. */
+extern void glGenerateMipmap( unsigned int target );
+#endif
 static void Upload32(
 	unsigned int* data,
 	int width,
@@ -614,6 +628,21 @@ static void Upload32(
 	} else {
 		internalFormat = GL_RGB;
 	}
+#ifdef __vita__
+	{
+		// DXT (S3TC) on the Vita: vitaGL compresses at upload (stb_dxt) and the GPU samples
+		// it natively, 4-8x less memory and bandwidth than RGBA8. Only picmip'd world/model
+		// textures: lightmaps and dynamic images are updated with glTexSubImage2D, and UI /
+		// font images would smear.
+		static cvar_t *r_vita_dxt;
+		if (!r_vita_dxt) {
+			r_vita_dxt = ri.Cvar_Get("r_vita_dxt", "0", CVAR_ARCHIVE | CVAR_LATCH);
+		}
+		if (r_vita_dxt->integer && picmip && !dynamicallyUpdated && !force32bit && !bIsLightmap) {
+			internalFormat = (samples == 3) ? GL_COMPRESSED_RGB_S3TC_DXT1_EXT : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+		}
+	}
+#endif
 	// copy or resample data as appropriate for first MIP level
 	if ( ( scaled_width == width ) && 
 		( scaled_height == height ) ) {
@@ -658,28 +687,51 @@ static void Upload32(
 
 	if (numMipmaps)
 	{
-		int		miplevel;
-
-		miplevel = 0;
-		while (scaled_width > 1 || scaled_height > 1)
+#ifdef __vita__
+		/* Load-time win: build the whole mip chain on the GXM GPU from
+		 * the level-0 texture already uploaded above. Skips the CPU
+		 * R_MipMap loop (per texture, per level — the dominant level-load
+		 * CPU cost at 444 MHz) AND the per-level qglTexImage2D uploads.
+		 * r_colorMipLevels debug tinting isn't possible on GPU mips, so
+		 * fall back to the CPU loop when that debug cvar is on. */
+		if ( r_vita_gpu_mipmap && r_vita_gpu_mipmap->integer
+			&& !( r_colorMipLevels && r_colorMipLevels->integer ) )
 		{
-			R_MipMap( (byte *)scaledBuffer, scaled_width, scaled_height );
-			scaled_width >>= 1;
-			scaled_height >>= 1;
-			if (scaled_width < 1)
-				scaled_width = 1;
-			if (scaled_height < 1)
-				scaled_height = 1;
-			miplevel++;
+			glGenerateMipmap( GL_TEXTURE_2D );
+		}
+		else
+#endif
+		{
+			int		miplevel;
 
-			if ( r_colorMipLevels->integer ) {
-				R_BlendOverTexture( (byte *)scaledBuffer, scaled_width * scaled_height, mipBlendColors[miplevel] );
+			miplevel = 0;
+			while (scaled_width > 1 || scaled_height > 1)
+			{
+				R_MipMap( (byte *)scaledBuffer, scaled_width, scaled_height );
+				scaled_width >>= 1;
+				scaled_height >>= 1;
+				if (scaled_width < 1)
+					scaled_width = 1;
+				if (scaled_height < 1)
+					scaled_height = 1;
+				miplevel++;
+
+				if ( r_colorMipLevels->integer ) {
+					R_BlendOverTexture( (byte *)scaledBuffer, scaled_width * scaled_height, mipBlendColors[miplevel] );
+				}
+
+				qglTexImage2D (GL_TEXTURE_2D, miplevel, internalFormat, scaled_width, scaled_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, scaledBuffer );
 			}
-
-			qglTexImage2D (GL_TEXTURE_2D, miplevel, internalFormat, scaled_width, scaled_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, scaledBuffer );
 		}
 	}
 done:
+#ifdef __vita__
+	if (internalFormat == GL_COMPRESSED_RGB_S3TC_DXT1_EXT) {
+		*bytesUsed = (*pUploadWidth * *pUploadHeight) / 2;	// 4 bits/texel
+	} else if (internalFormat == GL_COMPRESSED_RGBA_S3TC_DXT5_EXT) {
+		*bytesUsed = *pUploadWidth * *pUploadHeight;		// 8 bits/texel
+	}
+#endif
 
 	if (numMipmaps)
 	{
@@ -795,6 +847,19 @@ static void UploadCompressed(
 		if (!scaled_width) scaled_width = 1;
 		if (!scaled_height) scaled_height = 1;
 
+#if defined(__vita__)
+		/* vitaGL-specific: its compressed-texture upload runs
+		 * sceGxmTransferCopy(w/4, h/4) internally; a mip level below 4x4 makes that
+		 * a 0x0 transfer and faults inside gpu_alloc_compressed_texture. Stop the
+		 * compressed mip chain at 4x4 once the base level was uploaded. (Gated to
+		 * __vita__ only -- the Switch uses a different GL backend, not vitaGL.
+		 * Currently inert: DXT is not enabled on the Vita until vitaGL's compressed
+		 * allocator is fixed; kept for when it is.) */
+		if ((scaled_width < 4 || scaled_height < 4) && i > iStartImage) {
+			break;
+		}
+#endif
+
 		h = (scaled_height + 3) / 4;
 		w = (scaled_width + 3) / 4;
 		size = blockSize * w * h;
@@ -847,6 +912,9 @@ image_t* R_CreateImageOld(
 	int glWrapClampModeX,
 	int glWrapClampModeY
 ) {
+	// GL upload on this thread: the render thread must be idle.
+	R_SyncRenderThread();
+
 	image_t		*image;
 	qboolean	isLightmap = qfalse;
 	qboolean	dynamicallyUpdated = qfalse;
@@ -913,6 +981,13 @@ image_t* R_CreateImageOld(
 
 	GL_Bind(image);
 
+#ifdef __vita__
+	if (glCompressMode) {
+		// qglCompressedTexImage2D is not wired on the Vita: never call it.
+		ri.Printf(PRINT_WARNING, "R_CreateImageOld: '%s' is compressed (0x%x), not supported on the Vita\n", name, glCompressMode);
+		glCompressMode = 0;
+	}
+#endif
 	if (glCompressMode) {
 		UploadCompressed(
 			(byte*)pic,
@@ -1625,6 +1700,27 @@ TARGA LOADING
 LoadTGA
 =============
 */
+/* Build a 4×4 magenta placeholder RGBA buffer for unsupported TGAs so the
+ * caller still gets a valid image. Returning *pic = NULL caused upstream
+ * crashes when shaders dereferenced a NULL image_t — visible as a silent
+ * segfault during the m1l1 → m1l2a transition on Vita. Useful on every
+ * platform: an obvious magenta texture is better than a crash. */
+static void LoadTGA_FillPlaceholder(byte **pic, int *width, int *height)
+{
+	int   i;
+	byte *p;
+	*width  = 4;
+	*height = 4;
+	p = ri.Malloc(4 * 4 * 4);
+	*pic = p;
+	for (i = 0; i < 4 * 4; i++) {
+		p[i * 4 + 0] = 0xff;  /* R */
+		p[i * 4 + 1] = 0x00;  /* G */
+		p[i * 4 + 2] = 0xff;  /* B */
+		p[i * 4 + 3] = 0xff;  /* A */
+	}
+}
+
 static void LoadTGA ( const char *name, byte **pic, int *width, int *height)
 {
 	int		columns, rows, numPixels;
@@ -1644,6 +1740,11 @@ static void LoadTGA ( const char *name, byte **pic, int *width, int *height)
 	if (!buffer) {
 		return;
 	}
+#ifdef __vita__
+	/* DIAGNOSTIC: log every TGA we try to decode so we can see which one
+	 * the engine was loading right before any crash. */
+	ri.Printf( PRINT_ALL, "LoadTGA: %s\n", name );
+#endif
 
 	buf_p = buffer;
 
@@ -1667,21 +1768,36 @@ static void LoadTGA ( const char *name, byte **pic, int *width, int *height)
 	targa_header.pixel_size = *buf_p++;
 	targa_header.attributes = *buf_p++;
 
-	if (targa_header.image_type!=2 
+	if (targa_header.image_type!=2
 		&& targa_header.image_type!=10
-		&& targa_header.image_type != 3 ) 
+		&& targa_header.image_type != 3 )
 	{
-		ri.Error (ERR_DROP, "LoadTGA: Only type 2 (RGB), 3 (gray), and 10 (RGB) TGA images supported\n");
+		/* Don't kill the server on an exotic TGA (RLE grayscale type 11,
+		 * color-mapped type 1/9, etc.) — log the file name and leave
+		 * *pic = NULL so the caller falls back to the default image.
+		 * The m1l1 → m1l2a transition crashed here on real retail TGAs. */
+		ri.Printf( PRINT_WARNING, "LoadTGA: unsupported image_type %d in '%s' (only 2/3/10) — skipping\n",
+			targa_header.image_type, name );
+		ri.FS_FreeFile( buffer );
+		LoadTGA_FillPlaceholder(pic, width, height);
+		return;
 	}
 
 	if ( targa_header.colormap_type != 0 )
 	{
-		ri.Error( ERR_DROP, "LoadTGA: colormaps not supported\n" );
+		ri.Printf( PRINT_WARNING, "LoadTGA: colormaps not supported in '%s' — skipping\n", name );
+		ri.FS_FreeFile( buffer );
+		LoadTGA_FillPlaceholder(pic, width, height);
+		return;
 	}
 
 	if ( ( targa_header.pixel_size != 32 && targa_header.pixel_size != 24 ) && targa_header.image_type != 3 )
 	{
-		ri.Error (ERR_DROP, "LoadTGA: Only 32 or 24 bit images supported (no colormaps)\n");
+		ri.Printf( PRINT_WARNING, "LoadTGA: pixel_size %d in '%s' (only 24/32 supported) — skipping\n",
+			targa_header.pixel_size, name );
+		ri.FS_FreeFile( buffer );
+		LoadTGA_FillPlaceholder(pic, width, height);
+		return;
 	}
 
 	columns = targa_header.width;
@@ -1898,7 +2014,93 @@ static void R_JPGOutputMessage(j_common_ptr cinfo)
   ri.Printf(PRINT_ALL, "%s\n", buffer);
 }
 
+#ifdef __vita__
+#include <turbojpeg.h>
+/*
+LoadJPG_Vita
+
+The libjpeg the port links has a decompression struct 4 bytes off the one in its header,
+so libjpeg read out_color_space (JCS_RGB = 2) as scale_num: every JPEG came out at twice
+its size (4x the pixels, through the 16x16 IDCT) and the picmip then halved it again. The
+turbojpeg API passes no struct. To keep every texture exactly as the game has had it
+(twice the file's size, then the picmip), it decodes straight at that final size,
+2 / 2^picmip of the file (2x ... 1/8), into RGBA: on the D-Day levels' 512x512 terrain
+textures, a quarter of the pixels at the default picmip 1, and no RGB -> RGBA pass.
+*/
+static qboolean LoadJPG_Vita( const char *filename, byte **pic, int *width, int *height, int *done ) {
+	static const tjscalingfactor factors[] = { { 2, 1 }, { 1, 1 }, { 1, 2 }, { 1, 4 }, { 1, 8 } };
+	byte			*fbuffer, *out;
+	tjhandle		tj;
+	int				len, w, h, outW, outH, shrink;
+	tjscalingfactor	sf;
+
+	len = ri.FS_ReadFile( ( char * )filename, ( void ** )&fbuffer );
+	if ( len <= 0 || !fbuffer ) {
+		return qfalse;
+	}
+	VP_BEGIN( lpJpeg );
+	tj = tj3Init( TJINIT_DECOMPRESS );
+	if ( !tj ) {
+		ri.FS_FreeFile( fbuffer );
+		return qfalse;
+	}
+	if ( tj3DecompressHeader( tj, fbuffer, len ) < 0 ) {
+		ri.Printf( PRINT_WARNING, "LoadJPG: %s: %s\n", filename, tj3GetErrorStr( tj ) );
+		tj3Destroy( tj );
+		ri.FS_FreeFile( fbuffer );
+		return qfalse;
+	}
+	w      = tj3Get( tj, TJPARAM_JPEGWIDTH );
+	h      = tj3Get( tj, TJPARAM_JPEGHEIGHT );
+	shrink = jpegShrinkWanted > 4 ? 4 : ( jpegShrinkWanted < 0 ? 0 : jpegShrinkWanted );
+	/* small pictures: not below a sixteenth of the file's size per side */
+	while ( shrink > 0 && ( TJSCALED( w, factors[shrink] ) < 8 || TJSCALED( h, factors[shrink] ) < 8 ) ) {
+		shrink--;
+	}
+	sf   = factors[shrink];
+	outW = TJSCALED( w, sf );
+	outH = TJSCALED( h, sf );
+	if ( w <= 0 || h <= 0 || outW <= 0 || outH <= 0 || tj3SetScalingFactor( tj, sf ) < 0 ) {
+		tj3Destroy( tj );
+		ri.FS_FreeFile( fbuffer );
+		return qfalse;
+	}
+	out = ( byte * )ri.Malloc( outW * outH * 4 );
+	if ( tj3Decompress8( tj, fbuffer, len, out, outW * 4, TJPF_RGBA ) < 0 ) {
+		ri.Printf( PRINT_WARNING, "LoadJPG: %s: %s\n", filename, tj3GetErrorStr( tj ) );
+		if ( tj3GetErrorCode( tj ) == TJERR_FATAL ) {
+			ri.Free( out );
+			tj3Destroy( tj );
+			ri.FS_FreeFile( fbuffer );
+			return qfalse;
+		}
+	}
+	tj3Destroy( tj );
+	ri.FS_FreeFile( fbuffer );
+	lp_acc[LP_JPEG] += VP_Now() - lpJpeg;
+	lp_acc[LP_JPEG_N]++;
+
+	*pic         = out;
+	*width       = outW;
+	*height      = outH;
+	*done        = shrink;
+	jpegNominalW = w * 2;
+	jpegNominalH = h * 2;
+	return qtrue;
+}
+#endif
+
 static void LoadJPG( const char *filename, unsigned char **pic, int *width, int *height ) {
+#ifdef __vita__
+  {
+    int done = 0;
+    *pic = NULL;
+    if ( LoadJPG_Vita( filename, pic, width, height, &done ) ) {
+      jpegShrinkDone = done;
+    }
+    return;
+  }
+#endif
   /* This struct contains the JPEG decompression parameters and pointers to
    * working space (which is allocated as needed by the JPEG library).
    */
@@ -2527,11 +2729,95 @@ image_t* R_FindImageFileOld(const char* name, qboolean mipmap, qboolean allowPic
 	//
 	numMipmaps = mipmap;
 	iMipmapsAvailable = 0;
+#ifdef __vita__
+	{
+		VP_BEGIN( lpT );
+		pic = NULL;
+		glCompressMode = 0;
+		jpegShrinkWanted = 0;
+		jpegShrinkDone = 0;
+		jpegNominalW = jpegNominalH = 0;
+		// Menu pictures with words on them can have a translated copy in
+		// lang/<code>/ (built by misc/vita/make_menu_text.py) for the Text Language
+		// chosen in the Vita settings. Only the menu folder is looked at, so level
+		// loads do not pay for the extra lookups. The expansions repaint some of
+		// Allied Assault's menu pictures (blue instead of green): a picture that comes
+		// from an expansion's own paks takes its copy from lang/<code>/<mainta|maintt>/,
+		// or stays as it is, never Allied Assault's.
+		{
+			const char *lang = ri.Cvar_Get("vita_language", "", CVAR_ARCHIVE)->string;
+			if (lang[0] && Q_stricmp(lang, "en") && !Q_stricmpn(name, "textures/mohmenu/", 17)) {
+				char        langName[MAX_QPATH];
+				const char *gameDir = FS_VitaFileGameDir(name);
+				if (!gameDir) {
+					/* the shader may name .tga for a .jpg (R_LoadImage tries both) */
+					char        other[MAX_QPATH];
+					const char *dot = strrchr(name, '.');
+					if (dot && (!Q_stricmp(dot, ".tga") || !Q_stricmp(dot, ".jpg"))) {
+						Q_strncpyz(other, name, sizeof(other));
+						Q_strncpyz(other + (dot - name), Q_stricmp(dot, ".tga") ? ".tga" : ".jpg", sizeof(other) - (dot - name));
+						gameDir = FS_VitaFileGameDir(other);
+					}
+				}
+				if (gameDir && Q_stricmp(gameDir, "main")) {
+					Com_sprintf(langName, sizeof(langName), "lang/%s/%s/%s", lang, gameDir, name);
+				} else {
+					Com_sprintf(langName, sizeof(langName), "lang/%s/%s", lang, name);
+				}
+				R_LoadImage(langName, &pic, &width, &height, &hasAlpha, &glCompressMode, &numMipmaps, &iMipmapsAvailable);
+				if (!pic) {
+					numMipmaps = mipmap;
+					iMipmapsAvailable = 0;
+				}
+			}
+		}
+		if (!pic) {
+			jpegShrinkWanted = allowPicmip > 0 ? allowPicmip : 0;
+			jpegShrinkDone   = 0;
+			jpegNominalW     = jpegNominalH = 0;
+			R_LoadImage(name, &pic, &width, &height, &hasAlpha, &glCompressMode, &numMipmaps, &iMipmapsAvailable);
+			jpegShrinkWanted = 0;
+		} else {
+			jpegShrinkDone = 0;
+			jpegNominalW   = jpegNominalH = 0;
+		}
+		lp_acc[LP_IMGLOAD] += VP_Now() - lpT;
+		lp_acc[LP_IMG_N]++;
+	}
+#else
 	R_LoadImage(name, &pic, &width, &height, &hasAlpha, &glCompressMode, &numMipmaps, &iMipmapsAvailable);
+#endif
 	if (pic == NULL) {
 		return NULL;
 	}
 
+#ifdef __vita__
+	{
+	VP_BEGIN( lpUp );
+	image = R_CreateImageOld(
+		name,
+		pic,
+		width,
+		height,
+		numMipmaps,
+		iMipmapsAvailable,
+		allowPicmip - jpegShrinkDone,	/* the rest of the picmip (LoadJPG_Vita did part of it) */
+		force32bit,
+		hasAlpha,
+		glCompressMode,
+		glWrapClampModeX,
+		glWrapClampModeY);
+	if (image && jpegNominalW) {
+		/* the size and picmip the game has always known this JPEG by */
+		image->width       = jpegNominalW;
+		image->height      = jpegNominalH;
+		image->allowPicmip = allowPicmip;
+	}
+	jpegShrinkDone = 0;
+	jpegNominalW   = jpegNominalH = 0;
+	lp_acc[LP_IMGUP] += VP_Now() - lpUp;
+	}
+#else
 	image = R_CreateImageOld(
 		name,
 		pic,
@@ -2545,6 +2831,7 @@ image_t* R_FindImageFileOld(const char* name, qboolean mipmap, qboolean allowPic
 		glCompressMode,
 		glWrapClampModeX,
 		glWrapClampModeY);
+#endif
 
     len = strlen(name);
     if (len > 4 && !strcmp(&name[len - 4], ".gst")) {
@@ -2561,6 +2848,9 @@ R_RefreshImageFile
 ================
 */
 image_t* R_RefreshImageFileOld(const char* name, qboolean mipmap, qboolean allowPicmip, qboolean force32bit, int glWrapClampModeX, int glWrapClampModeY) {
+	// Re-uploads a texture a queued frame may still use.
+	R_SyncRenderThread();
+
 	char imagename[64];
 	image_t* image;
 	long hash;
@@ -2732,13 +3022,17 @@ void R_CreateBuiltinImages(void) {
 	}
 
 	Com_Memset(lightmap_buffer, 0xFFFFFFFF, sizeof(lightmap_buffer));
-	for (i = 0; i < 15; i++) {
+	for (i = 0; i < DLIGHT_RING; i++) {
 		char filename[64];
 
 		Com_sprintf(filename, sizeof(filename), "*lightmapD%i", i);
 		tr.dlightImages[i] = R_CreateImageOld(filename, lightmap_buffer, LIGHTMAP_SIZE, LIGHTMAP_SIZE, 0, 1, qfalse, qfalse, qfalse, 0, GL_CLAMP, GL_CLAMP);
 		tr.dlightImages[i]->r_sequence = -1;
 	}
+	for (i = 0; i < DLIGHT_IMAGES; i++) {
+		backEnd.dlightPhys[i] = i;
+	}
+	backEnd.dlightRingNext = 0;
 
 	tr.identityLightImage = R_CreateImageOld("*identityLight", (byte *)data, 8, 8, 0, 1, qfalse, qfalse, qfalse, qfalse, GL_REPEAT, GL_REPEAT);
 	tr.identityLightImage->r_sequence = -1;
@@ -2900,6 +3194,9 @@ R_FreeImage
 ===============
 */
 void R_FreeImage(image_t* image) {
+	// Deletes a GL texture a queued frame may still use.
+	R_SyncRenderThread();
+
 	if (image->texnum) {
 		qglDeleteTextures(1, &image->texnum);
 	}

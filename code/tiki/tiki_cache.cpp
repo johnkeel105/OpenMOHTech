@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 // tiki_cache.cpp : TIKI's fast implementation
 
+#include "../qcommon/vita_prof.h"
 #include "q_shared.h"
 #include "qcommon.h"
 #include "../skeletor/skeletor.h"
@@ -43,6 +44,22 @@ struct pchar {
 con_map<pchar, dtikianim_t *> *tikianimcache;
 con_map<pchar, dtiki_t *>     *tikicache;
 static skeletor_c             *skel_entity_cache[TIKI_MAX_ENTITY_CACHE];
+#ifdef __vita__
+/* The game's own skeletors while its frames run on the server thread (sv_vita_thread 2,
+ * sv_main.c): the renderer sets each entity's pose on its skeletor and computes its bones
+ * right after, so the game must not set another pose on the same one in between. */
+#include <psp2/kernel/threadmgr.h>
+extern "C" int com_vitaSvThreadId;
+static skeletor_c *skel_entity_cache_sv[TIKI_MAX_ENTITY_CACHE];
+
+static skeletor_c **TIKI_VitaEntityCache(void)
+{
+    if (com_vitaSvThreadId >= 0 && sceKernelGetThreadId() == com_vitaSvThreadId) {
+        return skel_entity_cache_sv;
+    }
+    return skel_entity_cache;
+}
+#endif
 
 template<>
 int HashCode<pchar>(const pchar& key)
@@ -147,7 +164,28 @@ dtikianim_t *TIKI_RegisterTikiAnim(const char *path)
 TIKI_RegisterTikiFlags
 ===============
 */
+#ifdef __vita__
+static dtiki_t *TIKI_RegisterTikiFlags_Real(const char *path, qboolean use);
+
 dtiki_t *TIKI_RegisterTikiFlags(const char *path, qboolean use)
+{
+    static int depth;
+    dtiki_t   *tiki;
+    VP_BEGIN(lpT);
+
+    depth++;
+    tiki = TIKI_RegisterTikiFlags_Real(path, use);
+    if (--depth == 0) {
+        lp_acc[LP_TIKI] += VP_Now() - lpT;
+        lp_acc[LP_TIKI_N]++;
+    }
+    return tiki;
+}
+
+static dtiki_t *TIKI_RegisterTikiFlags_Real(const char *path, qboolean use)
+#else
+dtiki_t *TIKI_RegisterTikiFlags(const char *path, qboolean use)
+#endif
 {
     dtiki_t          *tiki     = NULL;
     dtikianim_t      *tikianim = NULL;
@@ -202,7 +240,13 @@ dtiki_t *TIKI_RegisterTikiFlags(const char *path, qboolean use)
 
     tikianim = TIKI_RegisterTikiAnimFlags(filename, use);
     if (tikianim) {
+#ifdef __vita__
+        VP_BEGIN(tkModel);
+#endif
         tiki = TIKI_LoadTikiModel(tikianim, full_filename, &keyValues);
+#ifdef __vita__
+        lp_acc[LP_TK_MODEL] += VP_Now() - tkModel;
+#endif
         if (tiki) {
             // cache the tiki
             (*tikicache)[tiki->name] = tiki;
@@ -307,6 +351,9 @@ void *TIKI_GetSkeletor(dtiki_t *tiki, int entnum)
     skeletor_c *skel;
     int         i;
     int         index;
+#ifdef __vita__
+    skeletor_c **const skel_entity_cache = TIKI_VitaEntityCache();
+#endif
 
     if (entnum == ENTITYNUM_NONE) {
         if (!tiki->skeletor) {
@@ -366,6 +413,12 @@ static void TIKI_DeleteSkeletor(int entnum)
         if (skel) {
             delete skel;
         }
+#ifdef __vita__
+        skel = skel_entity_cache_sv[entnum * TIKI_MAX_ENTITY_CACHE_PER_ENT + i];
+        if (skel) {
+            delete skel;
+        }
+#endif
     }
 }
 
@@ -380,6 +433,9 @@ void TIKI_Begin(void)
 
     for (i = 0; i < TIKI_MAX_ENTITY_CACHE; i++) {
         skel_entity_cache[i] = 0;
+#ifdef __vita__
+        skel_entity_cache_sv[i] = 0;
+#endif
     }
 
     tiki_started = true;

@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
+#include "../qcommon/vita_prof.h"
 #include "snd_local.h"
 #include "cl_ui.h"
 
@@ -347,12 +348,18 @@ qboolean DownSampleWav(wavinfo_t *info, byte *wav, int wavlength, int newkhz, by
 
     error = 0;
     width = info->width;
+    if (newkhz > 0 && (int)info->rate % newkhz == 0) {
+        // Whole ratio k (44.1 -> 22.05 kHz): the loops below keep the samples k, 2k, 3k...
+        const int k = (int)info->rate / newkhz;
+        newdatasize = info->samples > 0 ? ((info->samples - 1) / k) * width : 0;
+    } else {
     for (i = 0; i < info->samples; i++) {
         error += newkhz;
         while (error > info->rate) {
             error -= info->rate;
             newdatasize += width;
         }
+    }
     }
 
     oldsamples    = info->samples;
@@ -394,6 +401,13 @@ qboolean DownSampleWav(wavinfo_t *info, byte *wav, int wavlength, int newkhz, by
     SetLittleLong((int)(info->samples * info->width));
 
     error = 0;
+    if (newkhz > 0 && oldrate % newkhz == 0) {
+        const int k = oldrate / newkhz;
+        for (i = k; i < oldsamples; i += k) {
+            memcpy(data_p, datap + i * width, width);
+            data_p += width;
+        }
+    } else {
     for (i = 0; i < oldsamples; i++) {
         error += newkhz;
         while (error > oldrate) {
@@ -406,6 +420,7 @@ qboolean DownSampleWav(wavinfo_t *info, byte *wav, int wavlength, int newkhz, by
         }
 
         datap += width;
+    }
     }
 
     assert(iff_end - data_p == 0);
@@ -429,7 +444,29 @@ int DownSampleWav_MILES(wavinfo_t *info, byte *wav, int wavlength, int newkhz, b
 S_LoadSound
 ==============
 */
+#ifdef __vita__
+static qboolean S_LoadSound_Real(const char *fileName, sfx_t *sfx, int streamed, qboolean force_load);
+
+/* Vita: log sound loads that stall the main thread (hardware showed 183 ms "snd" hitches
+ * while walking, outside the streamed-sound start path). */
 qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean force_load)
+{
+    const int t0 = Sys_Milliseconds();
+    VP_BEGIN(lpT);
+    const qboolean ret = S_LoadSound_Real(fileName, sfx, streamed, force_load);
+    lp_acc[LP_SND] += VP_Now() - lpT;
+    lp_acc[LP_SND_N]++;
+    const int dt = Sys_Milliseconds() - t0;
+    if (dt > 20) {
+        Com_Printf("SND-LOAD: '%s' %d ms (streamed=%d)\n", fileName, dt, streamed);
+    }
+    return ret;
+}
+
+static qboolean S_LoadSound_Real(const char *fileName, sfx_t *sfx, int streamed, qboolean force_load)
+#else
+qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean force_load)
+#endif
 {
     int          size;
     fileHandle_t file_handle;

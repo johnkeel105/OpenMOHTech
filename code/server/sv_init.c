@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
+#include "../qcommon/vita_prof.h"
 #include "server.h"
 #include "../client/client.h"
 #include "../corepp/tiki.h"
@@ -576,10 +577,16 @@ This is NOT called for map_restart
 ================
 */
 void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qboolean bTransition ) {
+#ifdef __vita__
+	SV_VitaJoinGame();	// the game frames on the server thread end first
+#endif
 	int			i;
 	int			iStart;
 	int			iEnd;
 	int			checksum;
+#ifdef __vita__
+	Com_VitaLoadMark( "start" );
+#endif
 	char		systemInfo[ MAX_INFO_STRING ];
 	char		mapname[ MAX_QPATH ];
 	char		*spawnpos;
@@ -761,10 +768,19 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 	UI_LoadResource( "*137" );
 
 	// set game dll map
+#ifdef __vita__
+	Com_VitaLoadMark( "sv_setup" );	// shutdown, CM_LoadMap, configstrings, ...
+#endif
+	Com_Printf("[sv] ge->SetMap\n");
 	ge->SetMap( sv_mapname->string );
 
 	if( !keep_scripts ) {
+		Com_Printf("[sv] ge->Precache\n");
 		ge->Precache();
+		Com_Printf("[sv] ge->Precache done\n");
+#ifdef __vita__
+		Com_VitaLoadMark( "sv_precache" );	// ge->SetMap + ge->Precache (models, scripts)
+#endif
 	}
 
 	UI_LoadResource( "*138" );
@@ -794,13 +810,19 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 		UI_LoadResource( "*139a" );
 
 		// tell the game dll to spawn entities
+		Com_Printf("[sv] ge->SpawnEntities\n");
 		ge->SpawnEntities( CM_EntityString(), svs.time );
+		Com_Printf("[sv] ge->SpawnEntities done\n");
+#ifdef __vita__
+		Com_VitaLoadMark( "sv_spawn" );
+#endif
 
 		UI_LoadResource( "*140" );
 
 		p = ge->errorMessage;
 		if( p )
 		{
+			Com_Printf("[sv] SpawnEntities errorMessage: %s\n", p);
 			ge->errorMessage = NULL;
 			Com_Error(ERR_DROP, "%s", p);
 		}
@@ -969,6 +991,11 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 
 	iEnd = Sys_Milliseconds();
 	Com_Printf( "------ Server Initialization Complete ------ %5.2f seconds\n", ( float )iEnd / 1000.0f );
+#ifdef __vita__
+	// with "[VITA] in game ... level time" (cl_cgame.cpp): how far the level ran before
+	// the player got in
+	Com_Printf( "[VITA] level spawned at server time %d ms\n", svs.time );
+#endif
 
 	UI_LoadResource( "*143" );
 
@@ -993,6 +1020,11 @@ void SV_ServerLoaded( void ) {
 		return;
 	}
 
+#ifdef __vita__
+	// called by the UI at the end of the loading screen (client frame): ServerSpawned runs
+	// the level's scripts, the server thread's game frames end first
+	SV_VitaJoinGame();
+#endif
 	sv.state = SS_GAME;
 	sv.timeResidual = 0;
 	svs.startTime = svs.time - svs.mapTime;
@@ -1194,6 +1226,9 @@ before Sys_Quit or SyScriptError
 ================
 */
 void SV_Shutdown( const char *finalmsg ) {
+#ifdef __vita__
+	SV_VitaJoinGame();	// the game frames on the server thread end first
+#endif
 	if ( !com_sv_running || !com_sv_running->integer ) {
 		return;
 	}

@@ -21,6 +21,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 // cl_cgame.c  -- client system interaction with client game
 
+#include "../qcommon/vita_prof.h"
 #include "client.h"
 #include "cl_ui.h"
 #include "cl_uiradar.h"
@@ -548,7 +549,24 @@ void CL_ShutdownCGame( void ) {
 		re.FreeModels();
 	}
 
+#if defined(__SWITCH__) || defined(__vita__)
+	// CONSOLES: same reasoning as TAG_GAME in SV_ShutdownGameProgs. The cgame's C++
+	// statics persist across CL_InitCGame (the Vita's game/cgame .suprx are dlopen'd
+	// ONCE and the handle is cached -- see sys_vita.c -- so the static constructors
+	// never re-run, exactly like the single-binary Switch). Those statics cache
+	// pointers INTO TAG_CGAME memory: the con_set/con_arrayset hash TABLES (con_set.h
+	// SET_Alloc -> cgi.Malloc -> TAG_CGAME), most visibly Event::commandList, plus
+	// the compiled cgame scripts and ubersound/uberdialog alias data. Freeing
+	// TAG_CGAME on a map change frees those tables under the persistent containers,
+	// so the next level's CL_InitCGame data-aborts in con_arrayset::findKeyEntry
+	// (a command_t str reads back as float-as-pointer garbage) -- the m1l2a->m1l2b
+	// crash after the TAG_GAME side was fixed. Keep the cgame zone alive too. The
+	// Vita's 240MB now fits because the heavy cgame data (scripts/aliases) is built
+	// ONCE and reused instead of re-allocated+leaked per map.
+	(void)0;
+#else
 	Z_FreeTags( TAG_CGAME );
+#endif
 }
 
 static int	FloatAsInt( float f ) {
@@ -923,6 +941,9 @@ void CL_InitCGame( void ) {
 	clientGameImport_t	cgi;
 
 	t1 = Sys_Milliseconds();
+#ifdef __vita__
+	Com_VitaLoadMark( "connect" );	// server done -> client starts cgame
+#endif
 
 	// find the current mapname
 	info = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SERVERINFO ];
@@ -976,6 +997,10 @@ void CL_InitCGame( void ) {
 	t2 = Sys_Milliseconds();
 
 	Com_Printf( "CL_InitCGame: %5.2f seconds\n", ( t2 - t1 ) / 1000.0 );
+#ifdef __vita__
+	Com_VitaLoadMark( "cgame" );	// world, models, sounds, cgame init
+	Com_VitaLoadReport();
+#endif
 }
 
 
@@ -1005,7 +1030,11 @@ void CL_CGameRendering( stereoFrame_t stereo ) {
 		cl.oldServerTime = cl.serverStartTime;
 	}
 
-	cge->CG_DrawActiveFrame( cl.serverTime, cl.serverTime - cl.oldServerTime, stereo, clc.demoplaying );
+	{
+		VP_FBEGIN( vpCg );
+		cge->CG_DrawActiveFrame( cl.serverTime, cl.serverTime - cl.oldServerTime, stereo, clc.demoplaying );
+		VP_END( VP_CG, vpCg );
+	}
 
 	cl.oldServerTime = cl.serverTime;
 	//
@@ -1133,6 +1162,13 @@ void CL_FirstSnapshot( void ) {
 		Cbuf_AddText( cl_activeAction->string );
 		Cvar_Set( "activeAction", "" );
 	}
+#ifdef __vita__
+	// marks the start of play for the test tools (tools/vita-bench)
+	// server time: minus "[VITA] level spawned at server time" (sv_init.c) = how long the
+	// level ran before the player got in
+	Com_Printf( "[VITA] in game: %s at %d ms, server time %d ms\n", Cvar_VariableString( "mapname" ), Sys_Milliseconds(),
+		cl.snap.serverTime );
+#endif
 
 #ifdef USE_MUMBLE
 	if ((cl_useMumble->integer) && !mumble_islinked()) {

@@ -1059,10 +1059,23 @@ CL_KeyEvent
 Called by the system for both key up and key down events
 ===================
 */
+#if defined(__vita__) || defined(__SWITCH__)
+extern qboolean CL_VitaPerfMenu_HandleKey(int key, qboolean down);
+#endif
+
 void CL_KeyEvent(int key, qboolean down, unsigned time)
 {
     char *kb;
     char  cmd[1024];
+
+#if defined(__vita__) || defined(__SWITCH__)
+    /* Perf menu intercepts ALL keys when active so gameplay binds don't
+     * fire while the user navigates the tree. Returns true if consumed. */
+    if (CL_VitaPerfMenu_HandleKey(key, down)) {
+        keys[key].down = down;
+        return;
+    }
+#endif
 
     // update auto-repeat status and BUTTON_ANY status
     keys[key].down = down;
@@ -1128,6 +1141,36 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
         ctrlkeys[key].down = down;
     }
 
+#if defined(__vita__) || defined(__SWITCH__)
+    /* Start (+) is the ESC button EVERYWHERE: it opens the in-game menu while
+     * playing and backs out of menus in the UI. Previously this only happened
+     * inside KEYCATCH_UI, so in-game the button did nothing. (Minus already
+     * maps to the TAB/objectives key, which works fine.) */
+    if (key == K_PAD0_START) {
+        key = K_ESCAPE;
+    }
+
+    /* The MOHAA UI is cursor-based (war room is point-and-click): clicks
+     * go through K_MOUSE1 at (cl.mousex, cl.mousey), not K_ENTER. Map
+     * the bottom face button (K_PAD0_A) to K_MOUSE1 so the user can click
+     * whatever the cursor is hovering. K_PAD0_B and START close menus.
+     *
+     * D-pad still translates to arrow keys for list-style sub-menus
+     * (controls/options) that genuinely use keyboard nav. */
+    if ((Key_GetCatcher() & KEYCATCH_UI) && !UI_BindActive()) {
+        switch (key) {
+            case K_PAD0_A:           key = K_MOUSE1;    break;
+            case K_PAD0_B:           key = K_ESCAPE;    break;
+            case K_PAD0_START:       key = K_ESCAPE;    break;
+            case K_PAD0_DPAD_UP:     key = K_UPARROW;   break;
+            case K_PAD0_DPAD_DOWN:   key = K_DOWNARROW; break;
+            case K_PAD0_DPAD_LEFT:   key = K_LEFTARROW; break;
+            case K_PAD0_DPAD_RIGHT:  key = K_RIGHTARROW;break;
+            default:                                    break;
+        }
+    }
+#endif
+
     if (key == K_ENTER) {
         if (down) {
             if (keys[K_ALT].down) {
@@ -1156,6 +1199,19 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
         Cvar_Set("nextdemo", "");
         key = K_ESCAPE;
     }
+
+#ifdef __vita__
+    // Cross skips videos and scripted cutscenes, like Esc on a keyboard (it is bound
+    // to +use, which would otherwise swallow it during a cutscene).
+    // Not while a menu is up: the mission briefing's CONTINUE shows while the level's
+    // opening cutscene flag is already set, and Cross must click it.
+    if (down && key == K_PAD0_A && Key_GetCatcher() == 0 && !UI_MenuUp()
+        && (clc.demoplaying || clc.state == CA_CINEMATIC
+            || (clc.state == CA_ACTIVE && (cl.snap.ps.stats[STAT_CINEMATIC] & 1)))) {
+        Cvar_Set("nextdemo", "");
+        key = K_ESCAPE;
+    }
+#endif
 
     // escape is always handled special
     if (key == K_ESCAPE) {

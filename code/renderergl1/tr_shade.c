@@ -22,6 +22,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // tr_shade.c
 
 #include "tr_local.h"
+#ifdef __vita__
+#include "tr_vita_perflog.h"
+#endif
 
 /*
 
@@ -161,6 +164,50 @@ without compiled vertex arrays.
 ==================
 */
 static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
+#ifdef __vita__
+	/* MUST go through qglDrawElements unconditionally on Vita. The fall-
+	 * back paths (qglArrayElement / R_ArrayElementDiscrete inside
+	 * qglBegin/qglEnd) rely on glArrayElement, which is a no-op stub
+	 * here (vita_gl_stubs.c). Calling them submits ZERO verts but
+	 * leaves vitaGL's legacy_pool populated with the previous
+	 * surface's tail — so the next batch draws giant stretched
+	 * triangles textured with whatever was bound last. That's exactly
+	 * the m1l1 post-inspection "blue/yellow shards across the screen"
+	 * artefact.
+	 *
+	 * vitaQuakeIII does the same simplification (their tr_shade.c
+	 * R_DrawElements is just this single glDrawElements call). */
+	backEnd.pc.c_drawElems++;
+	int _vp_de_t0 = (r_vita_perflog && r_vita_perflog->integer) ? Sys_Milliseconds() : 0;
+	/* Phase 1b: if the current tess is a world surface that lives in
+	 * the VBO, dispatch the draw via the VBO bind path instead of
+	 * passing client-side indexes. The shader stage iterator will
+	 * call us once per stage with the same (numIndexes, indexes)
+	 * tuple; each call binds + draws + unbinds so concurrent
+	 * non-VBO draws (HUD, entities) keep working. */
+	if (tess.useVitaWorldVBO && tess.vitaVboChunk > 0) {
+		/* static models: index ranges of their VBO chunk */
+		R_VitaStaticVBO_DrawRanges(tess.vitaVboRangeFirst, tess.vitaVboRangeCount_, tess.vitaVboRangeCount);
+		return;
+	}
+	if (tess.useVitaWorldVBO) {
+		R_VitaWorldVBO_BindAndDrawRanges(tess.vitaVboRangeFirst, tess.vitaVboRangeCount_,
+		                                 tess.vitaVboRangeCount);
+		if (r_vita_perflog && r_vita_perflog->integer) {
+			g_vitaPerf.us_drawElems     += (Sys_Milliseconds() - _vp_de_t0);
+			g_vitaPerf.drawElems_calls++;
+			g_vitaPerf.drawElems_indexes += tess.vitaWorldVboNumIndexes;
+		}
+		return;
+	}
+	qglDrawElements( GL_TRIANGLES, numIndexes, GL_INDEX_TYPE, indexes );
+	if (r_vita_perflog && r_vita_perflog->integer) {
+		g_vitaPerf.us_drawElems     += (Sys_Milliseconds() - _vp_de_t0);
+		g_vitaPerf.drawElems_calls++;
+		g_vitaPerf.drawElems_indexes += numIndexes;
+	}
+	return;
+#else
 	int		primitives;
 
 	primitives = r_primitives->integer;
@@ -174,9 +221,8 @@ static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 		}
 	}
 
-
 	if ( primitives == 2 ) {
-		qglDrawElements( GL_TRIANGLES, 
+		qglDrawElements( GL_TRIANGLES,
 						numIndexes,
 						GL_INDEX_TYPE,
 						indexes );
@@ -187,13 +233,14 @@ static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 		R_DrawStripElements( numIndexes,  indexes, qglArrayElement );
 		return;
 	}
-	
+
 	if ( primitives == 3 ) {
 		R_DrawStripElements( numIndexes,  indexes, R_ArrayElementDiscrete );
 		return;
 	}
 
 	// anything else will cause no drawing
+#endif
 }
 
 
@@ -360,6 +407,16 @@ to overflow.
 ==============
 */
 void RB_BeginSurface( shader_t *shader ) {
+#ifdef __vita__
+	{
+		static int vita_skip_announced = 0;
+		if (!vita_skip_announced && vita_skip_mask) {
+			vita_skip_announced = 1;
+			ri.Printf( PRINT_ALL, "^3[VITA] first surface ^7vita_skip_mask=%d (raw=\"%s\")\n",
+				vita_skip_mask->integer, vita_skip_mask->string );
+		}
+	}
+#endif
 	tess.numIndexes = 0;
 	tess.numVertexes = 0;
 	tess.shader = shader;
@@ -368,7 +425,13 @@ void RB_BeginSurface( shader_t *shader ) {
 	tess.xstages = shader->unfoggedStages;
 	tess.numPasses = shader->numUnfoggedPasses;
 	tess.currentStageIteratorFunc = shader->optimalStageIteratorFunc;
-
+#ifdef __vita__
+	tess.useVitaWorldVBO         = qfalse;
+	tess.vitaWorldVboFirstIndex  = 0;
+	tess.vitaWorldVboNumIndexes  = 0;
+	tess.vitaVboRangeCount       = 0;
+	tess.vitaVboChunk            = 0;
+#endif
 }
 
 /*
@@ -383,6 +446,9 @@ t1 = most downstream according to spec
 */
 static void DrawMultitextured( shaderCommands_t *input, int stage ) {
 	shaderStage_t	*pStage;
+#ifdef __vita__
+	int _vp_mt_t0 = (r_vita_perflog && r_vita_perflog->integer) ? Sys_Milliseconds() : 0;
+#endif
 
 	pStage = tess.xstages[stage];
 
@@ -398,6 +464,16 @@ static void DrawMultitextured( shaderCommands_t *input, int stage ) {
 	// base
 	//
 	GL_SelectTexture( 0 );
+#ifdef __vita__
+	/* Phase 3 visual fix (2026-05-19): vitaGL doesn't carry a sensible
+	 * default TEXTURE_ENV_MODE on TMU 0 when multitexture activates —
+	 * test showed lightmap visible (TMU 1 had explicit GL_MODULATE/
+	 * GL_REPLACE set) but diffuse missing (TMU 0 was in some default
+	 * that discarded the texture). Force MODULATE here so TMU 0
+	 * outputs (primary_color × diffuse_tex), then TMU 1's combine
+	 * multiplies with lightmap. */
+	GL_TexEnv( GL_MODULATE );
+#endif
 	qglTexCoordPointer( 2, GL_FLOAT, 0, input->svars.texcoords[0] );
 	R_BindAnimatedImage( &pStage->bundle[0] );
 
@@ -471,7 +547,7 @@ static void DrawMultitextured( shaderCommands_t *input, int stage ) {
 	if (!input->dlightMap || !pStage->bundle[1].isLightmap) {
 		R_BindAnimatedImage(&pStage->bundle[1]);
 	} else {
-		GL_Bind(tr.dlightImages[input->dlightMap - 1]);
+		GL_Bind(RB_DLIGHT_IMAGE(input->dlightMap - 1));
 	}
 
 	R_DrawElements( input->numIndexes, input->indexes );
@@ -483,6 +559,13 @@ static void DrawMultitextured( shaderCommands_t *input, int stage ) {
 	qglDisableClientState(GL_TEXTURE_COORD_ARRAY);
 
 	GL_SelectTexture( 0 );
+
+#ifdef __vita__
+	if (r_vita_perflog && r_vita_perflog->integer) {
+		g_vitaPerf.us_multitex   += (Sys_Milliseconds() - _vp_mt_t0);
+		g_vitaPerf.multitex_draws++;
+	}
+#endif
 }
 
 
@@ -1066,10 +1149,10 @@ static void ComputeColors( shaderStage_t *pStage )
 		RB_CalcAlphaFromConstant((unsigned char*)tess.svars.colors, backEnd.color2D[3]);
 		break;
 	case AGEN_SKYALPHA:
-		RB_CalcAlphaFromConstant((unsigned char*)tess.svars.colors, tr.refdef.sky_alpha * 255.0);
+		RB_CalcAlphaFromConstant((unsigned char*)tess.svars.colors, backEnd.refdef.sky_alpha * 255.0);
 		break;
 	case AGEN_ONE_MINUS_SKYALPHA:
-		RB_CalcAlphaFromConstant((unsigned char*)tess.svars.colors, (1.0 - tr.refdef.sky_alpha) * 255.0);
+		RB_CalcAlphaFromConstant((unsigned char*)tess.svars.colors, (1.0 - backEnd.refdef.sky_alpha) * 255.0);
 		break;
 	case AGEN_SCOORD:
 		RB_CalcAlphaFromTexCoords(
@@ -1298,9 +1381,26 @@ static void ComputeColors( shaderStage_t *pStage )
 ComputeTexCoords
 ===============
 */
+#ifdef __vita__
+qboolean g_vitaBakedTexCoords = qfalse;
+#endif
+
 static void ComputeTexCoords( shaderStage_t *pStage ) {
 	int		i;
 	int		b;
+
+#ifdef __vita__
+	if ( g_vitaBakedTexCoords ) {
+		/* rotated per sprite already (RB_RenderSpriteSurfList) */
+		for ( b = 0; b < NUM_TEXTURE_BUNDLES && pStage->bundle[b].image[0]; b++ ) {
+			for ( i = 0 ; i < tess.numVertexes ; i++ ) {
+				tess.svars.texcoords[b][i][0] = tess.texCoords[i][b][0];
+				tess.svars.texcoords[b][i][1] = tess.texCoords[i][b][1];
+			}
+		}
+		return;
+	}
+#endif
 
 	for ( b = 0; b < NUM_TEXTURE_BUNDLES && pStage->bundle[b].image[0]; b++ ) {
 		int tm;
@@ -1435,6 +1535,10 @@ static void ComputeTexCoords( shaderStage_t *pStage ) {
 static void RB_IterateStagesGeneric( shaderCommands_t *input )
 {
 	int stage;
+#ifdef __vita__
+	int _vp_iter_t0 = (r_vita_perflog && r_vita_perflog->integer) ? Sys_Milliseconds() : 0;
+	int _vp_iter_stages = 0;
+#endif
 
 	for (stage = 0; stage < MAX_SHADER_STAGES; stage++)
 	{
@@ -1445,15 +1549,32 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 			break;
 		}
 
-		if (pStage->alphaGen == AGEN_SKYALPHA && tr.refdef.sky_alpha < 0.01) {
+		if (pStage->alphaGen == AGEN_SKYALPHA && backEnd.refdef.sky_alpha < 0.01) {
 			continue;
 		}
-		else if (pStage->alphaGen == AGEN_ONE_MINUS_SKYALPHA && tr.refdef.sky_alpha > 0.99) {
+		else if (pStage->alphaGen == AGEN_ONE_MINUS_SKYALPHA && backEnd.refdef.sky_alpha > 0.99) {
 			continue;
 		}
 
+#ifdef __vita__
+		_vp_iter_stages++;
+		int _vp_ctc_t0 = (r_vita_perflog && r_vita_perflog->integer) ? Sys_Milliseconds() : 0;
+#endif
 		ComputeTexCoords(pStage);
+#ifdef __vita__
+		if (r_vita_perflog && r_vita_perflog->integer) {
+			g_vitaPerf.us_computeTC += (Sys_Milliseconds() - _vp_ctc_t0);
+			g_vitaPerf.computeTC_calls++;
+		}
+		int _vp_cc_t0 = (r_vita_perflog && r_vita_perflog->integer) ? Sys_Milliseconds() : 0;
+#endif
 		ComputeColors(pStage);
+#ifdef __vita__
+		if (r_vita_perflog && r_vita_perflog->integer) {
+			g_vitaPerf.us_computeColors += (Sys_Milliseconds() - _vp_cc_t0);
+			g_vitaPerf.computeColors_calls++;
+		}
+#endif
 
 		if (!setArraysOnce)
 		{
@@ -1491,7 +1612,7 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 			}
 			else {
 				if (input->dlightMap && tess.xstages[stage]->bundle[0].isLightmap) {
-					GL_Bind(tr.dlightImages[input->dlightMap - 1]);
+					GL_Bind(RB_DLIGHT_IMAGE(input->dlightMap - 1));
 				}
 				else {
 					R_BindAnimatedImage(&pStage->bundle[0]);
@@ -1501,7 +1622,16 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 			//
 			// draw
 			//
+#ifdef __vita__
+			int _vp_sd_t0 = (r_vita_perflog && r_vita_perflog->integer) ? Sys_Milliseconds() : 0;
+#endif
 			R_DrawElements(input->numIndexes, input->indexes);
+#ifdef __vita__
+			if (r_vita_perflog && r_vita_perflog->integer) {
+				g_vitaPerf.us_single   += (Sys_Milliseconds() - _vp_sd_t0);
+				g_vitaPerf.single_draws++;
+			}
+#endif
 		}
 		// allow skipping out to show just lightmaps during development
 		if (r_lightmap->integer && (pStage->bundle[0].isLightmap || pStage->bundle[1].isLightmap || pStage->bundle[0].vertexLightmap))
@@ -1509,6 +1639,13 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 			break;
 		}
 	}
+#ifdef __vita__
+	if (r_vita_perflog && r_vita_perflog->integer) {
+		g_vitaPerf.us_stageIter += (Sys_Milliseconds() - _vp_iter_t0);
+		g_vitaPerf.stageIter_calls++;
+		g_vitaPerf.stageIter_total_stages += _vp_iter_stages;
+	}
+#endif
 }
 
 
@@ -1577,6 +1714,7 @@ void RB_StageIteratorGeneric( void )
 	// lock XYZ
 	//
 	qglVertexPointer (3, GL_FLOAT, 16, input->xyz);	// padded for SIMD
+
 	if (qglLockArraysEXT)
 	{
 		qglLockArraysEXT(0, input->numVertexes);
@@ -1769,7 +1907,7 @@ void RB_StageIteratorLightmappedMultitextureUnfogged( void ) {
 		GL_TexEnv( GL_MODULATE );
 	}
 	if (tess.dlightMap && tess.xstages[0]->bundle[1].isLightmap) {
-		GL_Bind(tr.dlightImages[tess.dlightMap - 1]);
+		GL_Bind(RB_DLIGHT_IMAGE(tess.dlightMap - 1));
 	} else {
 		R_BindAnimatedImage(&tess.xstages[0]->bundle[1]);
 	}
@@ -1817,8 +1955,108 @@ void RB_StageIteratorLightmappedMultitextureUnfogged( void ) {
 /*
 ** RB_EndSurface
 */
+#ifdef __vita__
+/*
+DRAW-CHECK (diagnostic, r_vita_drawcheck 1): sanity-check what each draw hands the
+GPU -- out-of-range indexes, non-finite or absurd positions, wild texture
+coordinates -- and log per 60 frames how many draws were bad and from which shaders.
+Clean data here while the screen still shows garbage means the corruption is past
+the CPU side (GPU / vitaGL memory reuse).
+*/
+static int  s_dcDraws, s_dcBadIdx, s_dcBadPos, s_dcBadSt, s_dcNumNames;
+static char s_dcNames[4][48];
+
+static void RB_VitaDrawCheck(void)
+{
+	static cvar_t *r_vita_drawcheck;
+	int i, bad = 0;
+
+	if (!r_vita_drawcheck) {
+		r_vita_drawcheck = ri.Cvar_Get("r_vita_drawcheck", "0", 0);
+	}
+	if (!r_vita_drawcheck->integer) {
+		return;
+	}
+	s_dcDraws++;
+	for (i = 0; i < tess.numIndexes; i++) {
+		if (tess.indexes[i] >= (glIndex_t)tess.numVertexes) {
+			s_dcBadIdx++;
+			bad = 1;
+			break;
+		}
+	}
+	for (i = 0; i < tess.numVertexes; i++) {
+		const float *p = tess.xyz[i];
+		if (!(p[0] > -262144.f && p[0] < 262144.f) || !(p[1] > -262144.f && p[1] < 262144.f)
+			|| !(p[2] > -262144.f && p[2] < 262144.f)) {
+			s_dcBadPos++;
+			bad = 1;
+			break;
+		}
+	}
+	for (i = 0; i < tess.numVertexes; i++) {
+		const float *t = tess.texCoords[i][0];
+		if (!(t[0] > -4096.f && t[0] < 4096.f) || !(t[1] > -4096.f && t[1] < 4096.f)) {
+			s_dcBadSt++;
+			bad = 1;
+			break;
+		}
+	}
+	if (bad && s_dcNumNames < 4) {
+		Q_strncpyz(s_dcNames[s_dcNumNames++], tess.shader->name, sizeof(s_dcNames[0]));
+	}
+}
+
+void RB_VitaDrawCheckFrame(void)
+{
+	static int n;
+	if (++n < 60) {
+		return;
+	}
+	n = 0;
+	if (s_dcDraws) {
+		ri.Printf(PRINT_ALL, "DRAW-CHECK: %d draws, bad index %d, bad pos %d, bad st %d | %s %s %s %s\n",
+			s_dcDraws, s_dcBadIdx, s_dcBadPos, s_dcBadSt,
+			s_dcNumNames > 0 ? s_dcNames[0] : "", s_dcNumNames > 1 ? s_dcNames[1] : "",
+			s_dcNumNames > 2 ? s_dcNames[2] : "", s_dcNumNames > 3 ? s_dcNames[3] : "");
+	}
+	s_dcDraws = s_dcBadIdx = s_dcBadPos = s_dcBadSt = s_dcNumNames = 0;
+}
+#endif
+
+#ifdef __vita__
+// RT-PROF: time each batch's shading + draw, attributed to its surface type.
+extern int vp_curType;
+static void RB_EndSurface_Real( void );
+
 void RB_EndSurface( void ) {
+	VP_FBEGIN( vpT );
+	const int type = vp_curType;
+
+	R_VitaGpuSkin_Unbind();
+
+	if ( tess.numIndexes ) {
+		vp_rt[VPR_BATCHES]++;
+		if ( type == SF_TIKI_STATIC ) vp_rt[VPR_STATIC_BATCHES]++;
+		vp_rt[VPR_VERTS] += tess.numVertexes;
+	}
+	RB_EndSurface_Real();
+	/* The batch is drawn: a VBO flag left set would send the next draw that fills tess
+	 * without RB_BeginSurface (sky, sprites, effects) through the VBO path. */
+	tess.useVitaWorldVBO   = qfalse;
+	tess.vitaVboChunk      = 0;
+	tess.vitaVboRangeCount = 0;
+	vp_rt[VPR_DRAW + ( type >= 0 && type <= VPR_NSURF ? type : VPR_NSURF )] += VP_FNow() - vpT;
+}
+
+static void RB_EndSurface_Real( void ) {
+#else
+void RB_EndSurface( void ) {
+#endif
 	shaderCommands_t *input;
+#ifdef __vita__
+	int _vp_es_t0 = (r_vita_perflog && r_vita_perflog->integer) ? Sys_Milliseconds() : 0;
+#endif
 
 	input = &tess;
 
@@ -1841,6 +2079,14 @@ void RB_EndSurface( void ) {
 		return;
 	}
 
+#ifdef __vita__
+	RB_VitaDrawCheck();
+	// GPU TEST (Vita settings > debug): hide everything drawn after the opaque pass
+	if ( vita_skip_mask && ( vita_skip_mask->integer & 2048 ) && tess.shader->sort > SS_OPAQUE ) {
+		return;
+	}
+#endif
+
 	// for debugging of sort order issues, stop rendering after a given sort value
 	if ( r_debugSort->integer && r_debugSort->integer < tess.shader->sort ) {
 		return;
@@ -1859,7 +2105,7 @@ void RB_EndSurface( void ) {
 	//
 	tess.currentStageIteratorFunc();
 
-	if (!(tr.refdef.rdflags & RDF_NOWORLDMODEL) && !backEnd.in2D)
+	if (!(backEnd.refdef.rdflags & RDF_NOWORLDMODEL) && !backEnd.in2D)
 	{
 		//
 		// draw debugging stuff
@@ -1874,6 +2120,19 @@ void RB_EndSurface( void ) {
 
 	// clear shader so we can tell we don't have any unclosed surfaces
 	tess.numIndexes = 0;
+
+	/* (Removed Vita-only vertex-state reset attempt. Per-surface reset
+	 * broke the "press fire to continue" prompt at level start and
+	 * didn't reliably stop the m1l1 vertex artefacts either. The real
+	 * fix likely lives at the TIKI→world transition specifically;
+	 * needs further investigation with a GL frame capture.) */
+
+#ifdef __vita__
+	if (r_vita_perflog && r_vita_perflog->integer) {
+		g_vitaPerf.us_endSurface += (Sys_Milliseconds() - _vp_es_t0);
+		g_vitaPerf.endSurface_calls++;
+	}
+#endif
 
 	GLimp_LogComment( "----------\n" );
 }
