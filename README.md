@@ -135,4 +135,6 @@ The following third party tools and libraries are used by the project
 
 OpenMOHTech exists thanks to the [OpenMoHAA](https://github.com/openmoh/openmohaa) team and contributors, [ioquake3](https://github.com/ioquake/ioq3), id Software's Quake III Arena source release, and Ritual Entertainment's F.A.K.K SDK.
 
+The PS Vita port is the work of [HenryKun55](https://github.com/HenryKun55), brought in from his [openmohaa Vita port](https://github.com/HenryKun55/openmohaa/tree/vita-port) with its full commit history and authorship intact. Thank you, Henry!
+
 OpenMOHTech is licensed under the GNU General Public License v2.0, the same as OpenMoHAA. See [COPYING.txt](COPYING.txt).

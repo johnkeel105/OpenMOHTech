@@ -1,3 +1,5 @@
+> **Credit:** This PS Vita port was created by [HenryKun55](https://github.com/HenryKun55). It was merged into OpenMOHTech from [HenryKun55/openmohaa (vita-port)](https://github.com/HenryKun55/openmohaa/tree/vita-port) with its full commit history. The download link below points to his releases.
+
 # OpenMoHAA for PlayStation Vita
 
 **Medal of Honor: Allied Assault** single-player, running natively on the PS Vita:
