@@ -1,4 +1,4 @@
-![OpenMOHTech logo](misc/openmohtech-banner.png)
+![OpenMOHTech logo](misc/openmohtech-logo-banner.png)
 
 # OpenMOHTech
 
