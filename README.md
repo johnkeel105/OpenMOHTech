@@ -22,6 +22,26 @@ Powered by [ioquake3](https://github.com/ioquake/ioq3) and the [F.A.K.K SDK](htt
 
 *OpenMoHAA is an independent project and is not affiliated with or endorsed by Electronic Arts.*
 
+## OpenMOHTech Goal
+
+OpenMOHTech is a fork of OpenMoHAA. The goal is one unified, open-source engine that runs **Medal of Honor: Allied Assault**, its expansions (Spearhead and Breakthrough), and **Medal of Honor: Pacific Assault**.
+
+### MOH Tech: Promises vs. Reality vs. Open-Source Fixes
+
+| System / Area | What MOH Tech Promised (2003–2004 PR) | How It Failed / Bottlenecked | How Open Source (OpenMOHTech) Fixes It |
+|---|---|---|---|
+| **Core Architecture** | A "brand-new" next-gen engine built from the ground up for large-scale WWII battles. | Remained tethered to a single-threaded id Tech 3 core, choking modern and 2004 CPUs alike during massive set pieces like Pearl Harbor. | OpenMoHAA / ioquake3 foundation with decoupled multithreading for rendering, audio, and game logic. |
+| **Graphics & Shaders** | Cutting-edge DirectX 9 water, dynamic shadows, per-pixel lighting, and dense jungle foliage. | Heavy shader overhead caused severe framerate drops at launch and now suffers from broken fog, shadow bugs, and stuttering on modern GPUs. | Vulkan / OpenGL 4.6 renderer (or DXVK translation layer) with native widescreen FOV and crisp HUD scaling. |
+| **Physics & Destruction** | Realistic Havok ragdolls, destructible cover, weight-based objects, and vehicle physics. | Proprietary havok.dll tied simulation ticks to framerate, causing physics glitches above 60 FPS and blocking community engine ports. | Jolt Physics or Bullet Physics wrapped in a clean-room abstraction layer matching original collision and ragdoll behavior. |
+| **Scale & Level Streaming** | Massive island maps (like Tarawa) up to 5x larger than Allied Assault with seamless terrain. | Brutally long load times, memory fragmentation, and aggressive pop-in caused by legacy asset streaming. | Modern 64-bit memory addressing, asynchronous background asset streaming, and native .rez archive caching. |
+| **Squad AI & Scripting** | Ground-up tactical squad AI, corpsman healing mechanics, and cinematic Morpheus scripting. | Scripted triggers frequently soft-locked when frame times spiked, and EA never released the C++ game-logic SDK. | OpenMoHAA's Morpheus VM paired with Ghidra-reconstructed gamex86 / cgamex86 logic and fixed tick-rate timers. |
+| **Audio** | Immersive EAX 3.0 7.1 surround sound for chaotic Pacific combat. | Hardware EAX died with Windows Vista, leaving modern players with flat stereo or missing directional audio. | OpenAL Soft with built-in HRTF binaural 3D audio and EAX environmental reverb emulation. |
+
+### Why This Blueprint Works
+
+- **No Proprietary Dead Ends:** Every closed-source middleware component EA relied on in 2004 (DirectX 8.1/9.0, Havok, EAX 3.0) now has a mature, permissively licensed or GPL-compatible open-source replacement.
+- **Preserves the Art & Design:** By keeping the retail .rez data files untouched and replacing only the engine executable and DLL layers, Pacific Assault's campaign, voice acting, and atmosphere remain 100% intact while running smoothly on modern hardware.
+
 ## Getting started
 
 - 📦 [Installing OpenMoHAA](docs/markdown/01-intro/01-installation.md)
