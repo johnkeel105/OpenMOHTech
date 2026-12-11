@@ -1,31 +1,34 @@
 ![OpenMOHTech logo](misc/openmohtech-banner.png)
 
+# OpenMOHTech
 
-# OpenMoHAA
+[![Build](https://github.com/johnkeel105/OpenMOHTech/actions/workflows/branches-build.yml/badge.svg?branch=main)](https://github.com/johnkeel105/OpenMOHTech/actions/workflows/branches-build.yml) ![License](https://img.shields.io/github/license/johnkeel105/OpenMOHTech) ![Commits](https://img.shields.io/github/commit-activity/t/johnkeel105/OpenMOHTech)
 
-[![Build](https://github.com/openmoh/openmohaa/actions/workflows/branches-build.yml/badge.svg?branch=main)](https://github.com/openmoh/openmohaa/actions/workflows/branches-build.yml) [![Release](https://img.shields.io/github/v/release/openmoh/openmohaa)](https://github.com/openmoh/openmohaa/releases) [![Downloads](https://img.shields.io/github/downloads/openmoh/openmohaa/total)](https://github.com/openmoh/openmohaa/releases)
+## What is OpenMOHTech?
 
-![License](https://img.shields.io/github/license/openmoh/openmohaa) ![Commits](https://img.shields.io/github/commit-activity/t/openmoh/openmohaa)
+OpenMOHTech is an open-source engine project that aims to run every game built on EA's "MOH Tech" lineage from one codebase:
 
-![Discord](https://img.shields.io/discord/596049712579215361?logo=discord&logoColor=white&color=5865F2)
+- **Medal of Honor: Allied Assault** (2002)
+- **Spearhead** and **Breakthrough** expansions
+- **Medal of Honor: Pacific Assault** (2004)
 
-## What is OpenMoHAA?
+It is a fork of [OpenMoHAA](https://github.com/openmoh/openmohaa), which already runs Allied Assault and its expansions on modern systems, powered by [ioquake3](https://github.com/ioquake/ioq3) and the [F.A.K.K SDK](https://code.idtech.space/ritual/fakk2-sdk). OpenMOHTech builds on that foundation and extends it toward Pacific Assault, with a PS Vita build planned later.
 
-OpenMoHAA is an open-source project aimed at preserving and enhancing **Medal of Honor: Allied Assault** (including Spearhead and Breakthrough expansions) by providing more features and bugfixes, across modern platforms and architectures.
+You still need your own copy of the original games. OpenMOHTech replaces only the engine executable and DLL layers, never the retail game data.
 
-Powered by [ioquake3](https://github.com/ioquake/ioq3) and the [F.A.K.K SDK](https://code.idtech.space/ritual/fakk2-sdk), OpenMoHAA provides:
-- Full compatibility with the original game: assets, scripts and multiplayer
-- Better support for modern systems
-- Cross-platform support (Linux, Windows, macOS)
-- Support for both single-player and multiplayer modes
-- Includes all fixes from Spearhead 2.15 and Breakthrough 2.40b
-- More fixes and features, such as bots and a ban system
+*OpenMOHTech is an independent project and is not affiliated with or endorsed by Electronic Arts.*
 
-*OpenMoHAA is an independent project and is not affiliated with or endorsed by Electronic Arts.*
+## Status
 
-## OpenMOHTech Goal
+| Game | Status |
+|---|---|
+| Allied Assault | Playable (inherited from OpenMoHAA) |
+| Spearhead | Playable (inherited from OpenMoHAA) |
+| Breakthrough | Playable (inherited from OpenMoHAA) |
+| Pacific Assault | Not yet supported. This is the main goal of the project |
+| PS Vita build | Planned |
 
-OpenMOHTech is a fork of OpenMoHAA. The goal is one unified, open-source engine that runs **Medal of Honor: Allied Assault**, its expansions (Spearhead and Breakthrough), and **Medal of Honor: Pacific Assault**.
+## Project Goal
 
 ### MOH Tech: Promises vs. Reality vs. Open-Source Fixes
 
@@ -45,7 +48,7 @@ OpenMOHTech is a fork of OpenMoHAA. The goal is one unified, open-source engine 
 
 ## Getting started
 
-- 📦 [Installing OpenMoHAA](docs/markdown/01-intro/01-installation.md)
+- 📦 [Installing (OpenMoHAA guide)](docs/markdown/01-intro/01-installation.md)
 - ▶️ [How to play: Launching the game, expansions & file locations](docs/markdown/02-running/01-running.md)
 - ❓ [FAQ & Troubleshooting](docs/markdown/02-running/03-faq.md)
 - 🌐 [Setting up a game server](docs/markdown/02-running/02-running-server.md)
@@ -53,17 +56,15 @@ OpenMOHTech is a fork of OpenMoHAA. The goal is one unified, open-source engine 
 ## Reporting Issues
 
 > [!NOTE]
-> OpenMoHAA hasn't hit version 1.0.0 yet. Think of it like a beta build from the golden age of LAN parties. Features are being added, bugs are getting squashed, and more things are being tweaked. Things might change, break, or get even better over time.
-> 
-> If that sounds like your kind of mission, gear up, frag some bots, and help level up OpenMoHAA!
+> OpenMOHTech is early in development. Allied Assault support comes from OpenMoHAA, and Pacific Assault support is still being built, so expect things to change and break along the way.
 
 If you encounter a bug or a problem, you can do one of the following:
-- Submit an [issue](https://github.com/openmoh/openmohaa/issues) on GitHub (use the template).
-- Join the [OpenMoHAA Discord](https://discord.gg/NYtH58R) for a quick help.
+- Submit an [issue](https://github.com/johnkeel105/OpenMOHTech/issues) on GitHub (use the template).
+- For bugs that also happen in upstream OpenMoHAA, report them to [OpenMoHAA](https://github.com/openmoh/openmohaa/issues) as well.
 
 ## Additional documentation
 
-- 📖 [Documentation](https://openmoh.github.io/openmohaa)
+- 📖 [OpenMoHAA documentation](https://openmoh.github.io/openmohaa)
 - ⚙️ [Game settings & configuration](docs/markdown/03-configuration/01-configuration.md)
 - 📝 [Code & Scripting reference](docs/markdown/04-coding/02-coding.md)
 - 📜 [Contributing guidelines](CONTRIBUTING.md)
@@ -72,9 +73,9 @@ If you encounter a bug or a problem, you can do one of the following:
 
 - 🧰 [List of differences](docs/markdown/01-intro/04-differences.md)
 
-### Single-player
+### Single-player (Allied Assault, Spearhead, Breakthrough)
 
-The entire single-player campaign should work (Allied Assault, Spearhead and Breakthrough). If you encounter any bug, please create a new [GitHub issue](https://github.com/openmoh/openmohaa/issues) describing them.
+The entire single-player campaign should work (Allied Assault, Spearhead and Breakthrough). If you encounter any bug, please create a new [GitHub issue](https://github.com/johnkeel105/OpenMOHTech/issues) describing them.
 
 ### Multiplayer
 
@@ -90,7 +91,7 @@ The entire single-player campaign should work (Allied Assault, Spearhead and Bre
 - Built-in bots for offline practice and for testing
   - 🔧 [Setting up bots](docs/markdown/02-running/01-running.md#Playing-with-bots)
 
-You can host your own [OpenMoHAA server](docs/markdown/02-running/02-running-server.md#) or join others using OpenMoHAA.
+You can host your own [server](docs/markdown/02-running/02-running-server.md#) or join others using OpenMoHAA.
 
 ## Screenshots
 
@@ -106,7 +107,7 @@ You can host your own [OpenMoHAA server](docs/markdown/02-running/02-running-ser
 
 - 💻 [Building from source](docs/markdown/04-coding/01-compiling.md)
 
-## Third party librairies
+## Third party libraries
 
 The following third party tools and libraries are used by the project
 
@@ -122,9 +123,16 @@ The following third party tools and libraries are used by the project
 
 ## Resources
 
-- 🔗 [GitHub Repository](https://github.com/openmoh/openmohaa/)
+- 🔗 [OpenMOHTech on GitHub](https://github.com/johnkeel105/OpenMOHTech)
+- 🔗 [OpenMoHAA (upstream)](https://github.com/openmoh/openmohaa/)
 - 🌐 [MOH-DB](https://www.moh-db.com/)
 - 🕹️ [333networks](https://333networks.com/)
 - 📂 [ModDB](https://www.moddb.com/games/medal-of-honor-allied-assault)
 - 📂 [GameBanana](https://gamebanana.com/games/720)
-- 💬 [Join us on Discord](https://discord.gg/NYtH58R)
+- 💬 [OpenMoHAA Discord](https://discord.gg/NYtH58R)
+
+## Credits & License
+
+OpenMOHTech exists thanks to the [OpenMoHAA](https://github.com/openmoh/openmohaa) team and contributors, [ioquake3](https://github.com/ioquake/ioq3), id Software's Quake III Arena source release, and Ritual Entertainment's F.A.K.K SDK.
+
+OpenMOHTech is licensed under the GNU General Public License v2.0, the same as OpenMoHAA. See [COPYING.txt](COPYING.txt).
