@@ -1,6 +1,5 @@
 ![OpenMOHTech logo](misc/openmohtech-banner.png)
 
-## What is OpenMoHAA?
 
 # OpenMoHAA
 
@@ -9,6 +8,8 @@
 ![License](https://img.shields.io/github/license/openmoh/openmohaa) ![Commits](https://img.shields.io/github/commit-activity/t/openmoh/openmohaa)
 
 ![Discord](https://img.shields.io/discord/596049712579215361?logo=discord&logoColor=white&color=5865F2)
+
+## What is OpenMoHAA?
 
 OpenMoHAA is an open-source project aimed at preserving and enhancing **Medal of Honor: Allied Assault** (including Spearhead and Breakthrough expansions) by providing more features and bugfixes, across modern platforms and architectures.
 
