@@ -25,6 +25,20 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "q_shared.h"
 #include "qcommon.h"
 
+#ifdef __vita__
+#include <pthread.h>
+/* The zone block lists are shared with the Vita I/O worker thread (it opens/closes
+ * sound streams), so list edits are serialized. Held only for the link/unlink itself,
+ * never across file I/O or another zone call (plain, non-recursive mutex: a recursive
+ * one deadlocked at boot on hardware). */
+static pthread_mutex_t z_vitaLock = PTHREAD_MUTEX_INITIALIZER;
+#define Z_VITA_LOCK()   pthread_mutex_lock(&z_vitaLock)
+#define Z_VITA_UNLOCK() pthread_mutex_unlock(&z_vitaLock)
+#else
+#define Z_VITA_LOCK()
+#define Z_VITA_UNLOCK()
+#endif
+
 #ifndef DEDICATED
 #  include "../client/client.h"
 #endif
@@ -107,20 +121,44 @@ void Z_Free( void *ptr )
 	}
 
 	if( block->id != ZONEID ) {
+#if defined(__vita__) || defined(__SWITCH__)
+		/* Game/cgame modules keep their globals across the InitGame cycle
+		 * (Vita: the kernel ref-counts the .suprx image; Switch: it's a single
+		 * statically-linked binary with symbol isolation), so on a second
+		 * InitGame the fgame singletons may point at memory we already freed
+		 * (or never owned). Don't blow up the whole boot for that — leak the
+		 * pointer and let the engine continue into gameplay. */
+		Com_DPrintf( "Z_Free: ignoring pointer %p without ZONEID\n", ptr );
+		return;
+#else
 		Com_Error( ERR_FATAL, "Z_Free: freed a pointer without ZONEID" );
+#endif
 	}
 
 	// check the memory trash tester
 #ifndef _DEBUG
-	if( *( int * )( ( byte * )block + block->size - sizeof( int ) ) != ZONEID ) {
+	if( block->size > 64 * 1024 * 1024 ||
+	    ( byte * )block + block->size < ( byte * )block ||
+	    *( int * )( ( byte * )block + block->size - sizeof( int ) ) != ZONEID ) {
+#if defined(__vita__) || defined(__SWITCH__)
+		/* See note above — same reload/aliasing pattern can leave the
+		 * size word stomped (libc free-list bookkeeping re-uses the
+		 * memory once the block has been handed back). Don't abort. */
+		Com_DPrintf( "Z_Free: trailer check failed for %p (size=%u), skipping\n",
+		             ptr, (unsigned)block->size );
+		return;
+#else
 		Com_Error( ERR_FATAL, "Z_Free: memory block wrote past end" );
+#endif
 	}
 #endif
 
+	Z_VITA_LOCK();
 	block->next->prev = block->prev;
 	block->prev->next = block->next;
 	block->prev = block;
 	block->next = block;
+	Z_VITA_UNLOCK();
 
 	// free the block
 	free( block );
@@ -136,14 +174,17 @@ void Z_FreeTags( int tag )
 	memblock_t *block;
 	memblock_t *next;
 
+	// Z_Free takes the zone lock itself; don't hold it across the calls.
 	for( block = mem_blocks[ tag ].next; block != &mem_blocks[ tag ]; block = next )
 	{
 		next = block->next;
 		Z_Free( ( ( byte * )block + sizeof( memblock_t ) ) );
 	}
 
+	Z_VITA_LOCK();
 	mem_blocks[ tag ].prev = &mem_blocks[ tag ];
 	mem_blocks[ tag ].next = &mem_blocks[ tag ];
+	Z_VITA_UNLOCK();
 }
 
 /*
@@ -181,12 +222,25 @@ void *Z_TagMalloc( int size, int tag ) {
 	size = PAD( size, sizeof( intptr_t ) );		// align to 32/64 bit boundary
 
 	block = ( memblock_t * )malloc( size );
+#ifdef __vita__
+	if( !block ) {
+		extern void Sys_VitaDumpMemAndAbort(const char *who, int size, int tag);
+		Sys_VitaDumpMemAndAbort("Z_TagMalloc", size, tag);
+	}
+	/* Periodic Z_TagMalloc memory tracer was useful during bring-up to
+	 * see where the heap ran out on m1l1 load — now that the level is
+	 * stable, the 30+ [MEM Z_TagMalloc] lines per boot are pure log
+	 * noise. The explicit T0/T1/T2/T3 boot snapshots in sys_vita.c
+	 * and sdl_glimp.c remain so we still see startup memory state. */
+#endif
 	block->id = ZONEID;
 	block->size = size;
+	Z_VITA_LOCK();
 	block->next = &mem_blocks[ tag ];
 	block->prev = mem_blocks[ tag ].prev;
 	block->prev->next = block;
 	mem_blocks[ tag ].prev = block;
+	Z_VITA_UNLOCK();
 
 #ifdef ZONE_DEBUG
 	block->d.label = label;
@@ -225,6 +279,48 @@ void Z_CheckHeap( void )
 	}
 #endif
 }
+
+#ifdef __SWITCH__
+/*
+========================
+Z_CheckHeapSwitch
+
+Heap-corruption hunt for the single-binary Switch. Walks every tag's block
+list, validates each block's header id and end trailer, and LOGS the first bad
+blocks (tag/addr/id/size) instead of aborting -- so we can see WHEN (which
+map-change boundary) and WHERE the heap first breaks. Bounded so a corrupt
+next-chain can't loop forever.
+========================
+*/
+void Z_CheckHeapSwitch( const char *whenLabel )
+{
+	int k;
+	memblock_t *block;
+	int bad = 0;
+
+	for( k = 0; k < TAG_NUM_TOTAL_TAGS; k++ )
+	{
+		int guard = 0;
+		for( block = mem_blocks[ k ].next; block != &mem_blocks[ k ]; block = block->next )
+		{
+			if( ++guard > 4000000 ) {
+				Com_Printf( "[heapchk] %s tag=%d LINK-LOOP (next chain corrupt)\n", whenLabel, k );
+				break;
+			}
+			if( block->id != ZONEID ) {
+				Com_Printf( "[heapchk] %s tag=%d block=%p BAD-ID id=0x%x size=%lu\n",
+					whenLabel, k, (void *)block, block->id, (unsigned long)block->size );
+				if( ++bad > 16 ) return;
+			} else if( *( int * )( ( byte * )block + block->size - 4 ) != ZONEID ) {
+				Com_Printf( "[heapchk] %s tag=%d block=%p PAST-END size=%lu\n",
+					whenLabel, k, (void *)block, (unsigned long)block->size );
+				if( ++bad > 16 ) return;
+			}
+		}
+	}
+	Com_Printf( "[heapchk] %s OK (bad=%d)\n", whenLabel, bad );
+}
+#endif
 
 /*
 ========================

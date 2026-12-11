@@ -48,6 +48,20 @@ static qboolean mouseActive = qfalse;
 static cvar_t *in_mouse             = NULL;
 static cvar_t *in_nograb;
 
+#ifdef __vita__
+static cvar_t *vita_touch_aim;
+static cvar_t *vita_touch_sens;
+static cvar_t *vita_touch_ads_sens;
+static cvar_t *vita_touch_fullscreen;
+static cvar_t *vita_touch_accel;
+static cvar_t *vita_touch_accel_strength;
+static cvar_t *vita_touch_smoothing;
+static cvar_t *vita_touch_debug;
+static int vita_touch_contact = -1;
+void CL_VitaAimDebugPadSample( int x, int y );
+void CL_VitaAimDebugTouchSample( int dx, int dy, int mouseX, int mouseY );
+#endif
+
 static cvar_t *in_joystick          = NULL;
 static cvar_t *in_joystickThreshold = NULL;
 static cvar_t *in_joystickNo        = NULL;
@@ -358,8 +372,16 @@ static void IN_ActivateMouse( qboolean isFullscreen )
 
 	if( !mouseActive )
 	{
+#if defined(__vita__) || defined(__SWITCH__)
+		/* The Vita/Switch have no real mouse — input is the right stick
+		 * used for the menu cursor. SDL_SetRelativeMouseMode(TRUE)
+		 * hides the cursor and gives only deltas; keep absolute mode so the
+		 * synthesised motion translates to an on-screen cursor position. */
+		SDL_SetRelativeMouseMode( SDL_FALSE );
+#else
 		SDL_SetRelativeMouseMode( SDL_TRUE );
 		SDL_SetWindowGrab( SDL_window, SDL_TRUE );
+#endif
 
 		IN_GobbleMotionEvents( );
 	}
@@ -529,24 +551,34 @@ static void IN_InitJoystick( void )
 	stick = SDL_JoystickOpen( in_joystickNo->integer );
 
 	if (stick == NULL) {
-		Com_DPrintf( "No joystick opened: %s\n", SDL_GetError() );
+		Com_Printf( "[joy] No joystick opened: %s\n", SDL_GetError() );
 		return;
 	}
 
-	if (SDL_IsGameController(in_joystickNo->integer))
+	if (SDL_IsGameController(in_joystickNo->integer)) {
 		gamepad = SDL_GameControllerOpen(in_joystickNo->integer);
+	} else {
+		Com_Printf( "[joy] Index %d is NOT a recognised game controller — "
+		            "buttons/axes will come through the raw joystick path.\n",
+		            in_joystickNo->integer );
+	}
 
-	Com_DPrintf( "Joystick %d opened\n", in_joystickNo->integer );
-	Com_DPrintf( "Name:       %s\n", SDL_JoystickNameForIndex(in_joystickNo->integer) );
-	Com_DPrintf( "Axes:       %d\n", SDL_JoystickNumAxes(stick) );
-	Com_DPrintf( "Hats:       %d\n", SDL_JoystickNumHats(stick) );
-	Com_DPrintf( "Buttons:    %d\n", SDL_JoystickNumButtons(stick) );
-	Com_DPrintf( "Balls:      %d\n", SDL_JoystickNumBalls(stick) );
-	Com_DPrintf( "Use Analog: %s\n", in_joystickUseAnalog->integer ? "Yes" : "No" );
-	Com_DPrintf( "Is gamepad: %s\n", gamepad ? "Yes" : "No" );
+	Com_Printf( "[joy] Joystick %d opened\n", in_joystickNo->integer );
+	Com_Printf( "[joy] Name:       %s\n", SDL_JoystickNameForIndex(in_joystickNo->integer) );
+	Com_Printf( "[joy] Axes:       %d\n", SDL_JoystickNumAxes(stick) );
+	Com_Printf( "[joy] Hats:       %d\n", SDL_JoystickNumHats(stick) );
+	Com_Printf( "[joy] Buttons:    %d\n", SDL_JoystickNumButtons(stick) );
+	Com_Printf( "[joy] Balls:      %d\n", SDL_JoystickNumBalls(stick) );
+	Com_Printf( "[joy] Use Analog: %s\n", in_joystickUseAnalog->integer ? "Yes" : "No" );
+	Com_Printf( "[joy] Is gamepad: %s\n", gamepad ? "Yes" : "No" );
 
-	SDL_JoystickEventState(SDL_QUERY);
-	SDL_GameControllerEventState(SDL_QUERY);
+	/* SDL_QUERY only READS the state — it doesn't change anything. On
+	 * Vita (and any platform that doesn't auto-enable joystick events
+	 * after subsystem init) this leaves the event queue silent, so
+	 * IN_GamepadMove never fires and PAD0_* binds never trigger. Use
+	 * SDL_ENABLE to actually turn the event flow on. */
+	SDL_JoystickEventState(SDL_ENABLE);
+	SDL_GameControllerEventState(SDL_ENABLE);
 }
 
 /*
@@ -688,6 +720,23 @@ static keyNum_t IN_KeyFor( SDL_GameControllerButton sdlButton )
 	return 0;
 }
 
+#ifdef __SWITCH__
+// SDL2-switch's SDL_GameController state stays dead under Ryujinx (the controller
+// opens but Get*/events never update). Read the libnx HID directly instead
+// (implemented in sys_switch.c). Only stable SDL enum ints cross the boundary,
+// so switch.h never has to meet SDL.h here.
+extern void Switch_PadUpdate(void);
+extern int  Switch_PadButtonPressed(int sdlBtn);
+extern int  Switch_PadAxis(int sdlAxis);
+#    define GP_UPDATE()  Switch_PadUpdate()
+#    define GP_BUTTON(b) Switch_PadButtonPressed(b)
+#    define GP_AXIS(a)   Switch_PadAxis(a)
+#else
+#    define GP_UPDATE()  SDL_GameControllerUpdate()
+#    define GP_BUTTON(b) SDL_GameControllerGetButton(gamepad, b)
+#    define GP_AXIS(a)   SDL_GameControllerGetAxis(gamepad, a)
+#endif
+
 /*
 ===============
 IN_GamepadMove
@@ -699,13 +748,25 @@ static void IN_GamepadMove( void )
 	int translatedAxes[MAX_JOYSTICK_AXIS];
 	qboolean translatedAxesSet[MAX_JOYSTICK_AXIS];
 
-	SDL_GameControllerUpdate();
+	GP_UPDATE();
+
+#ifdef __SWITCH__
+	{
+		/* When the on-screen dev menu is open, the pad drives the menu only;
+		 * feed nothing to the game so the player doesn't move/shoot. The pad
+		 * was already polled by GP_UPDATE() above, so the menu still sees it. */
+		extern int cl_devmenu_active;
+		if (cl_devmenu_active) {
+			return;
+		}
+	}
+#endif
 
 	// check buttons
 	for (i = 0; i < SDL_CONTROLLER_BUTTON_MAX; i++)
 	{
 		SDL_GameControllerButton sdlButton = SDL_CONTROLLER_BUTTON_A + i;
-		qboolean pressed = SDL_GameControllerGetButton(gamepad, sdlButton);
+		qboolean pressed = GP_BUTTON(sdlButton);
 		if (pressed != stick_state.buttons[i])
 		{
 			Com_QueueEvent(in_eventTime, SE_KEY, IN_KeyFor(sdlButton), pressed, 0, NULL);
@@ -727,7 +788,7 @@ static void IN_GamepadMove( void )
 	// check axes
 	for (i = 0; i < SDL_CONTROLLER_AXIS_MAX; i++)
 	{
-		int axis = SDL_GameControllerGetAxis(gamepad, SDL_CONTROLLER_AXIS_LEFTX + i);
+		int axis = GP_AXIS(SDL_CONTROLLER_AXIS_LEFTX + i);
 		int oldAxis = stick_state.oldaaxes[i];
 
 		// Smoothly ramp from dead zone to maximum value
@@ -807,6 +868,10 @@ static void IN_GamepadMove( void )
 	}
 
 	// set translated axes
+#ifdef __vita__
+	CL_VitaAimDebugPadSample( stick_state.oldaaxes[SDL_CONTROLLER_AXIS_RIGHTX],
+	                         stick_state.oldaaxes[SDL_CONTROLLER_AXIS_RIGHTY] );
+#endif
 	if (in_joystickUseAnalog->integer)
 	{
 		for (i = 0; i < MAX_JOYSTICK_AXIS; i++)
@@ -1028,6 +1093,273 @@ static void IN_JoyMove( void )
 	stick_state.oldaxes = axes;
 }
 
+#if defined(__vita__) || defined(__SWITCH__)
+#ifdef __vita__
+#include <psp2/touch.h>
+// Private SDL mouse device ID for front-panel look events.
+#define VITA_FRONT_TOUCH_MOUSE_ID (SDL_TOUCH_MOUSEID - 1u)
+#endif
+/* Relative mouse motion for Vita touch aim and the console menu cursor. */
+static int IN_PushMotion( int xrel, int yrel, qboolean frontTouch )
+{
+	SDL_Event ev;
+	SDL_memset( &ev, 0, sizeof(ev) );
+	ev.type = SDL_MOUSEMOTION;
+#ifdef __vita__
+	if ( frontTouch )
+		ev.motion.which = VITA_FRONT_TOUCH_MOUSE_ID;
+#else
+	(void)frontTouch;
+#endif
+	ev.motion.xrel = xrel;
+	ev.motion.yrel = yrel;
+	return SDL_PushEvent( &ev );
+}
+
+#ifdef __vita__
+/* Use the front panel's latest sample and feed the existing mouse path. */
+static void IN_VitaTouchDebug( const char *status, int reports, int dx, int dy, int outX, int outY )
+{
+	static int nextLog[2];
+	const int motion = outX || outY;
+	int now;
+
+	CL_VitaAimDebugTouchSample( dx, dy, outX, outY );
+	if ( !vita_touch_debug->integer )
+		return;
+
+	now = Sys_Milliseconds();
+	if ( now < nextLog[motion] )
+		return;
+	nextLog[motion] = now + 1000;
+	Com_Printf( "vita touch: %s reports=%d contact=%d raw=(%d,%d) mouse=(%d,%d) view=(%.2f,%.2f) "
+		"aim=%d mouseActive=%d state=%d snap=%d demo=%d catcher=%x gui=%d paused=%d cinematic=%d\n",
+		status, reports, vita_touch_contact, dx, dy, outX, outY, cl.viewangles[YAW], cl.viewangles[PITCH],
+		vita_touch_aim->integer, mouseActive, clc.state, cl.snap.valid, clc.demoplaying,
+		(unsigned int)Key_GetCatcher(), in_guimouse, paused->integer, cl.snap.ps.stats[STAT_CINEMATIC] );
+}
+
+static float IN_VitaSmoothDelta( float delta, float previousDelta, float weight )
+{
+	// Blend only same-direction motion so the filter cannot produce a tail.
+	if ( delta * previousDelta > 0.0f )
+		return delta * ( 1.0f + weight * ( Com_Clamp( 0.5f, 1.5f, previousDelta / delta ) - 1.0f ) );
+	return delta;
+}
+
+static float IN_VitaTouchSetting( const cvar_t *setting, float maxValue )
+{
+	const float value = setting->value;
+	return value >= 0.0f ? Com_Clamp( 0.0f, maxValue, value ) : 0.0f;
+}
+
+/*
+vita_touch_test (temporary, Vita3K test runs: tools/vita-bench/aimtest.py): front panel
+swipes replacing the hardware reports, since Vita3K only turns a mouse drag into touch
+while its window has the focus. "start x0 y0 x1 y1 ms|start ..." in raw panel units
+(0..1920 x 0..1088), each start in ms from the first gameplay frame that reads it.
+*/
+static qboolean IN_VitaTouchTestReports( SceTouchData *data )
+{
+	static cvar_t *test;
+	static int origin;
+	char buf[MAX_CVAR_VALUE_STRING];
+	char *gesture, *next;
+	int elapsed;
+
+	if ( !test )
+		test = Cvar_Get( "vita_touch_test", "", CVAR_TEMP );
+	if ( !test->string[0] )
+	{
+		origin = 0;
+		return qfalse;
+	}
+	if ( !origin )
+		origin = Sys_Milliseconds();
+	elapsed = Sys_Milliseconds() - origin;
+
+	data->reportNum = 0;
+	Q_strncpyz( buf, test->string, sizeof( buf ) );
+	for ( gesture = buf; gesture; gesture = next )
+	{
+		int start, x0, y0, x1, y1, ms;
+
+		next = strchr( gesture, '|' );
+		if ( next )
+			*next++ = 0;
+		if ( sscanf( gesture, "%d %d %d %d %d %d", &start, &x0, &y0, &x1, &y1, &ms ) == 6 &&
+			 elapsed >= start && elapsed <= start + ms && ms > 0 )
+		{
+			const float t = (float)( elapsed - start ) / ms;
+			data->reportNum = 1;
+			data->report[0].id = (uint8_t)( 100 + ( start & 0x1f ) );
+			data->report[0].x = (uint16_t)( x0 + ( x1 - x0 ) * t );
+			data->report[0].y = (uint16_t)( y0 + ( y1 - y0 ) * t );
+			break;
+		}
+	}
+	return qtrue;
+}
+
+static void IN_VitaTouchAim( void )
+{
+	static int lastX, lastY, lastPoll, lastElapsed;
+	static int lastDX, lastDY;
+	static float remainderX, remainderY;
+	SceTouchData data;
+	const SceTouchReport *touch = NULL;
+	unsigned int i;
+	int dx, dy, outX, outY, now, elapsed, count;
+	float scale, motionX, motionY, smoothing;
+
+	if ( !vita_touch_aim->integer || !mouseActive || clc.state != CA_ACTIVE ||
+		 !cl.snap.valid || clc.demoplaying || Key_GetCatcher() || in_guimouse ||
+		 paused->integer || ( cl.snap.ps.stats[STAT_CINEMATIC] & 1 ) )
+	{
+		vita_touch_contact = -1;
+		IN_VitaTouchDebug( "blocked", 0, 0, 0, 0, 0 );
+		return;
+	}
+
+	count = sceTouchPeek( SCE_TOUCH_PORT_FRONT, &data, 1 );
+	if ( IN_VitaTouchTestReports( &data ) )
+		count = 1;
+	if ( count <= 0 )
+	{
+		vita_touch_contact = -1;
+		IN_VitaTouchDebug( "peek", count, 0, 0, 0, 0 );
+		return;
+	}
+
+	for ( i = 0; i < data.reportNum && i < SCE_TOUCH_MAX_REPORT; i++ )
+	{
+		if ( vita_touch_contact >= 0 ? data.report[i].id == vita_touch_contact :
+			 ( vita_touch_fullscreen->integer || data.report[i].x >= 960 ) )
+		{
+			touch = &data.report[i];
+			break;
+		}
+	}
+	if ( !touch )
+	{
+		vita_touch_contact = -1;
+		IN_VitaTouchDebug( "no eligible contact", data.reportNum, 0, 0, 0, 0 );
+		return;
+	}
+	now = Sys_Milliseconds();
+	if ( vita_touch_contact < 0 )
+	{
+		vita_touch_contact = touch->id;
+		lastX = touch->x;
+		lastY = touch->y;
+		lastPoll = now;
+		lastElapsed = 0;
+		lastDX = lastDY = 0;
+		remainderX = remainderY = 0.0f;
+		IN_VitaTouchDebug( "gesture start", data.reportNum, 0, 0, 0, 0 );
+		return;
+	}
+
+	dx = touch->x - lastX;
+	dy = touch->y - lastY;
+	elapsed = now - lastPoll;
+	lastX = touch->x;
+	lastY = touch->y;
+	lastPoll = now;
+
+	// Five times the original 0.5 mouse counts per raw coordinate unit.
+	// The engine still applies mouse sensitivity and its native FOV scale.
+	scale = 2.5f * IN_VitaTouchSetting( vita_touch_sens, 20.0f );
+	if ( cl.snap.ps.stats[STAT_INZOOM] )
+		scale *= IN_VitaTouchSetting( vita_touch_ads_sens, 4.0f );
+
+	if ( vita_touch_accel->integer && elapsed > 0 )
+	{
+		const float distanceSquared = (float)dx * dx + (float)dy * dy;
+		// Half boost at 1000 display pixels/second (2 raw units/ms).
+		const float halfBoostDistance = 2.0f * elapsed;
+		const float strength = IN_VitaTouchSetting( vita_touch_accel_strength, 2.0f );
+		scale *= 1.0f + strength * distanceSquared /
+			( distanceSquared + halfBoostDistance * halfBoostDistance );
+	}
+
+	motionX = dx;
+	motionY = dy;
+	smoothing = IN_VitaTouchSetting( vita_touch_smoothing, 1.0f );
+	if ( smoothing > 0.0f && elapsed > 0 && lastElapsed > 0 )
+	{
+		const float timeRatio = (float)elapsed / lastElapsed;
+		const float weight = smoothing * 8.0f / ( elapsed + 8.0f );
+		motionX = IN_VitaSmoothDelta( motionX, lastDX * timeRatio, weight );
+		motionY = IN_VitaSmoothDelta( motionY, lastDY * timeRatio, weight );
+	}
+	lastDX = dx;
+	lastDY = dy;
+	lastElapsed = elapsed;
+
+	remainderX += motionX * scale;
+	remainderY += motionY * scale * 0.75f;
+	outX = (int)remainderX;
+	outY = (int)remainderY;
+	remainderX -= outX;
+	remainderY -= outY;
+
+	if ( outX || outY )
+	{
+		const int pushed = IN_PushMotion( outX, outY, qtrue );
+		IN_VitaTouchDebug( pushed == 1 ? "SDL motion queued" : "SDL motion dropped",
+			data.reportNum, dx, dy, outX, outY );
+	}
+}
+#endif
+
+static void IN_VitaPollTouch( void )
+{
+	/* Right analog stick → UI cursor. Sensibility kept at the value the
+	 * user already liked (*10). No local clamp/tracking: the engine
+	 * (CL_MouseEvent) clamps cl.mousex/y to 0..vidWidth / 0..vidHeight
+	 * itself; tracking our own clamp here caused the cursor to "stick"
+	 * one pixel short of the real edge because our local copy stayed
+	 * frozen while the engine kept absorbing further deltas, desyncing
+	 * the two cursors. */
+#ifdef __SWITCH__
+	/* SDL2-switch's controller state is dead under Ryujinx, so refresh the libnx
+	 * HID directly before reading the right stick for the cursor. */
+	GP_UPDATE();
+#endif
+	if ( gamepad == NULL || !( Key_GetCatcher() & KEYCATCH_UI ) )
+		return;
+
+	int rx = GP_AXIS( SDL_CONTROLLER_AXIS_RIGHTX );
+	int ry = GP_AXIS( SDL_CONTROLLER_AXIS_RIGHTY );
+	const int dead = 32767 * 15 / 100;
+	int dx = 0, dy = 0;
+	if ( rx > dead )       dx = ( rx - dead ) * 10 / 32768;
+	else if ( rx < -dead ) dx = ( rx + dead ) * 10 / 32768;
+	if ( ry > dead )       dy = ( ry - dead ) * 10 / 32768;
+	else if ( ry < -dead ) dy = ( ry + dead ) * 10 / 32768;
+
+#ifdef __SWITCH__
+	/* D-pad cursor fallback. Ryujinx does not forward analog-stick values to
+	 * homebrew (both the GameController and raw-Joystick axis APIs read 0),
+	 * but BUTTONS work. Let the D-pad nudge the cursor so menus are usable
+	 * regardless of analog support — this also works on the real Switch. */
+	{
+		const int step = 9;
+		if ( SDL_GameControllerGetButton( gamepad, SDL_CONTROLLER_BUTTON_DPAD_LEFT ) )  dx -= step;
+		if ( SDL_GameControllerGetButton( gamepad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT ) ) dx += step;
+		if ( SDL_GameControllerGetButton( gamepad, SDL_CONTROLLER_BUTTON_DPAD_UP ) )    dy -= step;
+		if ( SDL_GameControllerGetButton( gamepad, SDL_CONTROLLER_BUTTON_DPAD_DOWN ) )  dy += step;
+	}
+#endif
+
+	if ( !dx && !dy )
+		return;
+
+	IN_PushMotion( dx, dy, qfalse );
+}
+#endif /* __vita__ || __SWITCH__ */
+
 /*
 ===============
 IN_ProcessEvents
@@ -1042,8 +1374,22 @@ static void IN_ProcessEvents( void )
 	if( !SDL_WasInit( SDL_INIT_VIDEO ) )
 			return;
 
+#ifdef __vita__
+	IN_VitaTouchAim();
+#endif
+#if defined(__vita__) || defined(__SWITCH__)
+	IN_VitaPollTouch();
+#endif
+
 	while( SDL_PollEvent( &e ) )
 	{
+#ifdef __SWITCH__
+		if ( e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP
+			|| e.type == SDL_CONTROLLERAXISMOTION || e.type == SDL_JOYBUTTONDOWN
+			|| e.type == SDL_JOYAXISMOTION || e.type == SDL_JOYHATMOTION
+			|| e.type == SDL_KEYDOWN || e.type == SDL_FINGERDOWN ) {
+		}
+#endif
 		switch( e.type )
 		{
 			case SDL_KEYDOWN:
@@ -1125,6 +1471,12 @@ static void IN_ProcessEvents( void )
 				{
 					if( !e.motion.xrel && !e.motion.yrel )
 						break;
+#ifdef __vita__
+					if ( e.motion.which == VITA_FRONT_TOUCH_MOUSE_ID ) {
+						Com_QueueEvent( in_eventTime, SE_VITA_TOUCH_MOUSE, e.motion.xrel, e.motion.yrel, 0, NULL );
+						break;
+					}
+#endif
 					Com_QueueEvent( in_eventTime, SE_MOUSE, e.motion.xrel, e.motion.yrel, 0, NULL );
 				}
 				break;
@@ -1255,6 +1607,13 @@ void IN_Frame( void )
 
 	// update isFullscreen since it might of changed since the last vid_restart
 	cls.glconfig.isFullscreen = Cvar_VariableIntegerValue( "r_fullscreen" ) != 0;
+#if defined(__vita__) || defined(__SWITCH__)
+	/* The Vita/Switch have no window manager — there is always only one app
+	 * on screen, and SDL reports r_fullscreen=0 because the "window" doesn't
+	 * go through a fullscreen toggle. Pin isFullscreen=true so IN_Frame
+	 * doesn't deactivate the mouse the moment a menu opens. */
+	cls.glconfig.isFullscreen = qtrue;
+#endif
 
 	if( !cls.glconfig.isFullscreen && ( Key_GetCatcher( ) & (KEYCATCH_CONSOLE|KEYCATCH_UI) ) )
 	{
@@ -1266,14 +1625,24 @@ void IN_Frame( void )
 		// Loading in windowed mode
 		IN_DeactivateMouse( cls.glconfig.isFullscreen );
 	}
+#if !defined(__vita__) && !defined(__SWITCH__)
 	else if( !( SDL_GetWindowFlags( SDL_window ) & SDL_WINDOW_INPUT_FOCUS ) )
 	{
 		// Window not got focus
 		IN_DeactivateMouse( cls.glconfig.isFullscreen );
 	}
+#endif
 	else
 		IN_ActivateMouse( cls.glconfig.isFullscreen );
 
+#ifdef __vita__
+	if ( Sys_VitaIme_Active( ) ) {
+		// the on-screen keyboard has the buttons and the touch screen: drop what the game
+		// would read (sys/vita_ime.c)
+		SDL_PumpEvents( );
+		SDL_FlushEvents( SDL_FIRSTEVENT, SDL_LASTEVENT );
+	} else
+#endif
 	IN_ProcessEvents( );
 
 	// Set event time for next frame to earliest possible time an event could happen
@@ -1311,6 +1680,17 @@ void IN_Init( void *windowData )
 	// mouse variables
 	in_mouse = Cvar_Get( "in_mouse", "1", CVAR_ARCHIVE );
 	in_nograb = Cvar_Get( "in_nograb", "0", CVAR_ARCHIVE );
+#ifdef __vita__
+	vita_touch_contact = -1;
+	vita_touch_aim = Cvar_Get( "vita_touch_aim", "1", CVAR_ARCHIVE );
+	vita_touch_sens = Cvar_Get( "vita_touch_sens", "1.0", CVAR_ARCHIVE );
+	vita_touch_ads_sens = Cvar_Get( "vita_touch_ads_sens", "0.8", CVAR_ARCHIVE );
+	vita_touch_fullscreen = Cvar_Get( "vita_touch_fullscreen", "0", CVAR_ARCHIVE );
+	vita_touch_accel = Cvar_Get( "vita_touch_accel", "0", CVAR_ARCHIVE );
+	vita_touch_accel_strength = Cvar_Get( "vita_touch_accel_strength", "0.65", CVAR_ARCHIVE );
+	vita_touch_smoothing = Cvar_Get( "vita_touch_smoothing", "0", CVAR_ARCHIVE );
+	vita_touch_debug = Cvar_Get( "vita_touch_debug", "0", 0 );
+#endif
 
 	in_joystick = Cvar_Get( "in_joystick", "0", CVAR_ARCHIVE|CVAR_LATCH );
 	in_joystickThreshold = Cvar_Get( "joy_threshold", "0.15", CVAR_ARCHIVE );
@@ -1319,7 +1699,17 @@ void IN_Init( void *windowData )
 	SDL_EventState( SDL_DROPFILE, SDL_ENABLE );
 #endif
 
+#ifndef __SWITCH__
 	SDL_StartTextInput( );
+#else
+	/* On the Switch SDL_StartTextInput() pops the system on-screen keyboard
+	 * (swkbd applet) the moment input initialises -- so the player saw a
+	 * keyboard at boot, and the phantom key event it queued was eaten by the
+	 * intro stage (UI_StartStageKeyEvent), skipping the EA logo. The Switch is
+	 * controller-driven, so don't start text input until something actually
+	 * needs it. */
+	SDL_StopTextInput( );
+#endif
 
 	mouseAvailable = ( in_mouse->value != 0 );
 	IN_DeactivateMouse( Cvar_VariableIntegerValue( "r_fullscreen" ) != 0 );

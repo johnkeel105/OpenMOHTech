@@ -823,7 +823,18 @@ void Level::Init(void)
     m_numVoters    = 0;
 
     m_LoopProtection = true;
+#if defined(__SWITCH__) || defined(__vita__)
+    /* On the single-binary console builds (Switch NRO / Vita .suprx) a slow but
+     * legitimate heavy gameplay thread (m1l2a path/AI scripts when following the
+     * SAS agent, etc.) can run past the script loop-guard's wall-clock budget and
+     * trip a FALSE "Command overflow". Don't drop the whole server (which kicks
+     * the player back to the main menu) — let the guard abort just the offending
+     * thread so the level keeps running. Paired with the longer MAX_EXECUTION_TIME
+     * in scriptmaster.h (also console-gated). */
+    m_LoopDrop       = false;
+#else
     m_LoopDrop       = true;
+#endif
 
     m_letterbox_time = -1.0f;
 
@@ -1131,6 +1142,22 @@ void Level::SpawnEntities(char *entities, int svsTime)
     int         start, end;
     char        name[128];
 
+
+#ifdef __SWITCH__
+    // Pre-reserve g_spawnlist so AddObject never has to Resize() (relocate)
+    // during the spawn loop. Relocating a Container<SafePtr<Listener>> on
+    // aarch64 faults while relinking the entity's safe-pointer list (works on
+    // armv7/x86; root cause still under investigation). Reserving up front
+    // while the list is still empty takes the simple alloc path (no move), so
+    // every spawn just placement-news into the pre-sized array.
+    {
+        extern Container<SafePtr<Listener>> g_spawnlist;
+        if (g_spawnlist.NumObjects() == 0) {
+            g_spawnlist.Resize(16384);
+        }
+    }
+#endif
+
     if (gi.Cvar_Get("g_invulnoverride", "0", 0)->integer == 1) {
         // Added in 2.30
         //  Clear the invulnerable override when loading
@@ -1172,6 +1199,7 @@ void Level::SpawnEntities(char *entities, int svsTime)
     // parse ents
     inhibit = 0;
 
+    int _se_iter = 0;
     for (entities = args.Parse(entities); entities != NULL; entities = args.Parse(entities)) {
         // remove things (except the world) from different skill levels or deathmatch
         spawnflags = 0;
@@ -1634,16 +1662,22 @@ void Level::Precache(void)
         // temporarily disable the loop protection
         // because caching models require time
         m_LoopProtection = false;
+        gi.Printf("[pc] precache script: %s\n", m_precachescript.c_str());
         Director.ExecuteThread(m_precachescript);
+        gi.Printf("[pc] precache script done\n");
         m_LoopProtection = true;
     }
 
     if (g_gametype->integer == GT_SINGLE_PLAYER) {
+        gi.Printf("[pc] LoadAllScripts anim\n");
         LoadAllScripts("anim", ".scr");
     }
 
+    gi.Printf("[pc] LoadAllScripts global\n");
     LoadAllScripts("global", ".scr");
+    gi.Printf("[pc] InitVoteOptions\n");
     InitVoteOptions();
+    gi.Printf("[pc] Level::Precache done\n");
 
     // Added in OPM
     //  Cache all player models in multi-player

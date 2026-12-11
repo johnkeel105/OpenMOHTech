@@ -595,7 +595,7 @@ void ReadEncodedFramesEx(msg_t *msg, skelAnimDataGameHeader_t *enAnim)
     }
 }
 
-skelAnimDataGameHeader_t *skeletor_c::LoadProcessedAnim(const char *path, void *buffer, int len, const char *name)
+skelAnimDataGameHeader_t *skeletor_c::LoadProcessedAnim(const char *path, void *buffer, int len, const char *name, qboolean plain)
 {
     skelAnimDataGameHeader_t *enAnim;
     int                       i, j;
@@ -606,7 +606,11 @@ skelAnimDataGameHeader_t *skeletor_c::LoadProcessedAnim(const char *path, void *
 
     MSG_Init(&msg, (byte *)buffer, len);
     msg.cursize = len;
-    MSG_BeginReading(&msg);
+    if (plain) {
+        MSG_BeginReadingOOB(&msg);
+    } else {
+        MSG_BeginReading(&msg);
+    }
 
     numChannels             = MSG_ReadLong(&msg);
     enAnim                  = skelAnimDataGameHeader_t::AllocRLEChannelData(numChannels);
@@ -657,6 +661,12 @@ skelAnimDataGameHeader_t *skeletor_c::LoadProcessedAnim(const char *path, void *
         int    frameCnt = MSG_ReadShort(&msgForAnim);
         vec4_t channelData;
 
+        if (plain && frameCnt > 0 && msgForAnim.readcount + frameCnt * 20 <= msgForAnim.cursize) {
+            // plain bytes: skip the frames (2 shorts + a vec4 each) without reading them
+            msgForAnim.readcount += frameCnt * 20;
+            msgForAnim.bit += frameCnt * 20 * 8;
+            continue;
+        }
         for (j = 0; j < frameCnt; j++) {
             MSG_ReadShort(&msgForAnim);
             MSG_ReadShort(&msgForAnim);
@@ -673,7 +683,9 @@ skelAnimDataGameHeader_t *skeletor_c::LoadProcessedAnim(const char *path, void *
         const char *name = MSG_ReadString(&msgForAnim);
 
         if (enAnim->channelList.AddChannel(m_channelNames.RegisterChannel(name)) != i) {
-            Com_Printf("^~^~^ Animation '%s' has duplicate channel '%s'\n", path, name);
+            /* Was Com_Printf spam (100+ lines per level load on Vita).
+             * Duplicate channels are a content quirk, not a runtime fault. */
+            Com_DPrintf("Animation '%s' has duplicate channel '%s'\n", path, name);
         }
     }
 
@@ -681,7 +693,7 @@ skelAnimDataGameHeader_t *skeletor_c::LoadProcessedAnim(const char *path, void *
     return enAnim;
 }
 
-skelAnimDataGameHeader_t *skeletor_c::LoadProcessedAnimEx(const char *path, void *buffer, int len, const char *name)
+skelAnimDataGameHeader_t *skeletor_c::LoadProcessedAnimEx(const char *path, void *buffer, int len, const char *name, qboolean plain)
 {
     skelAnimDataGameHeader_t *enAnim;
     int                       i;
@@ -691,7 +703,11 @@ skelAnimDataGameHeader_t *skeletor_c::LoadProcessedAnimEx(const char *path, void
 
     MSG_Init(&msg, (byte *)buffer, len);
     msg.cursize = len;
-    MSG_BeginReading(&msg);
+    if (plain) {
+        MSG_BeginReadingOOB(&msg);
+    } else {
+        MSG_BeginReading(&msg);
+    }
 
     numChannels = MSG_ReadShort(&msg);
     enAnim      = skelAnimDataGameHeader_t::AllocRLEChannelData(numChannels);

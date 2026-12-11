@@ -278,7 +278,11 @@ but not on every player enter or exit.
 ================
 */
 void SV_MasterHeartbeat( void ) {
-	if (!sv_gamespy->integer) {
+	/* sv_gamespy is registered by SV_GameSpy_Init in gamespy/sv_gamespy.c,
+	 * which Vita stubs out (no BSD sockets, masters offline). Treat the
+	 * NULL cvar pointer as gamespy-disabled rather than crashing in
+	 * SV_Frame's master-heartbeat tick. */
+	if (!sv_gamespy || !sv_gamespy->integer) {
 		return;
 	}
 
@@ -1037,6 +1041,156 @@ Player movement occurs as a result of packet events, which
 happen before SV_Frame is called
 ==================
 */
+#ifdef __vita__
+/*
+ * Server game thread (Vita). The game simulation (ge->RunFrame: AI, scripts, physics,
+ * 13-25 ms a server frame on hardware) runs on its own thread on core 2.
+ * sv_vita_thread 1: the main thread hands the frames over and waits for them (no
+ * overlap, validates the thread itself).
+ * sv_vita_thread 2: the frames run while the main thread goes on with the client frame
+ * (cgame, the renderer's front end), on the core that was idle. The main thread waits
+ * for them (SV_VitaJoinGame) at the start of the next frame, before it reads the
+ * player's commands (ClientThink is game code), and before anything else that touches
+ * the game: commands, map changes, shutdown, errors. The snapshot of those frames goes
+ * out then, one client frame later than without the thread. While they run, the game's
+ * console commands are kept aside (Cbuf, cmd.c) and its bone poses use skeletors of
+ * their own (TIKI_GetSkeletor), so they never meet the renderer's.
+ * Errors raised on the thread come back through com_vitaSv* (Com_Error) and are raised
+ * again on the main thread.
+ */
+#include <psp2/kernel/threadmgr.h>
+#include <setjmp.h>
+
+extern int     com_vitaSvThreadId;
+extern jmp_buf com_vitaSvAbort;
+extern int     com_vitaSvErrorCode;
+extern char    com_vitaSvErrorMsg[];
+
+static cvar_t  *sv_vita_thread;
+static SceUID   s_svThread = -1, s_svWork = -1, s_svDone = -1;
+static int      s_svNumFrames, s_svFrameMsec;
+static qboolean s_svError;
+static qboolean s_svPending;	/* frames handed over and not waited for yet (mode 2) */
+static int      SV_VitaThreadMode( void );
+
+static void SV_VitaRunGameFrames( int numFrames, int frameMsec ) {
+	while ( numFrames-- > 0 ) {
+		svs.time += frameMsec;
+
+		if( sv.state == SS_GAME )
+		{
+			const char *err;
+
+			// let everything in the world think and move
+			ge->RunFrame( svs.time, frameMsec );
+
+			err = ge->errorMessage;
+			if( err )
+			{
+				ge->errorMessage = NULL;
+				Com_Error(ERR_DROP, "%s", err);
+			}
+		}
+	}
+}
+
+static int SV_VitaThread( SceSize args, void *argp ) {
+	(void)args;
+	(void)argp;
+
+	com_vitaSvThreadId = sceKernelGetThreadId();
+	for ( ;; ) {
+		sceKernelWaitSema( s_svWork, 1, NULL );
+		s_svError = qfalse;
+		if ( !setjmp( com_vitaSvAbort ) ) {
+			SV_VitaRunGameFrames( s_svNumFrames, s_svFrameMsec );
+		} else {
+			s_svError = qtrue;
+		}
+		sceKernelSignalSema( s_svDone, 1 );
+	}
+	return 0;
+}
+
+static qboolean SV_VitaStartThread( void ) {
+	if ( s_svThread >= 0 ) {
+		return qtrue;
+	}
+	s_svWork = sceKernelCreateSema( "sv_game_work", 0, 0, 1, NULL );
+	s_svDone = sceKernelCreateSema( "sv_game_done", 0, 0, 1, NULL );
+	// Same stack as the main thread (sceUserMainThreadStackSize): script execution
+	// recurses deeply. Core 2: the main thread is on core 0, the render thread on core 1.
+	s_svThread = sceKernelCreateThread( "OpenMoHAA server", SV_VitaThread, 0x10000100, 8 * 1024 * 1024, 0,
+		SCE_KERNEL_CPU_MASK_USER_2, NULL );
+	if ( s_svThread < 0 || s_svWork < 0 || s_svDone < 0 ) {
+		Com_Printf( "SV_VitaStartThread: failed (0x%08X), game frames stay on the main thread\n", s_svThread );
+		s_svThread = -1;
+		return qfalse;
+	}
+	sceKernelStartThread( s_svThread, 0, NULL );
+	Com_Printf( "SV_VitaStartThread: server game thread started (core 2)\n" );
+	return qtrue;
+}
+
+// Runs numFrames game frames, on the server thread when sv_vita_thread is set.
+static void SV_VitaGameFrames( int numFrames, int frameMsec ) {
+	if ( !numFrames ) {
+		return;
+	}
+	if ( !sv_vita_thread ) {
+		sv_vita_thread = Cvar_Get( "sv_vita_thread", "0", CVAR_ARCHIVE );
+	}
+	if ( !SV_VitaThreadMode() || !SV_VitaStartThread() ) {
+		SV_VitaRunGameFrames( numFrames, frameMsec );
+		return;
+	}
+	s_svNumFrames = numFrames;
+	s_svFrameMsec = frameMsec;
+	s_svPending   = qtrue;
+	sceKernelSignalSema( s_svWork, 1 );
+	if ( SV_VitaThreadMode() < 2 ) {
+		SV_VitaJoinGame();
+	}
+}
+
+/* Waits for the game frames running on the server thread, if any (main thread only). */
+void SV_VitaJoinGame( void ) {
+	extern void Cbuf_VitaFlushDeferred( void );
+
+	if ( !s_svPending ) {
+		return;
+	}
+	if ( com_vitaSvThreadId >= 0 && sceKernelGetThreadId() == com_vitaSvThreadId ) {
+		return;
+	}
+	sceKernelWaitSema( s_svDone, 1, NULL );
+	s_svPending = qfalse;
+	Cbuf_VitaFlushDeferred();
+	if ( s_svError ) {
+		s_svError = qfalse;
+		Com_Error( com_vitaSvErrorCode, "%s", com_vitaSvErrorMsg );
+	}
+}
+
+/* Mode 2: the game frames go to the server thread at the end of SV_Frame.
+ * sv_vita_thread_test (not saved) overrides sv_vita_thread for test runs. */
+static cvar_t *sv_vita_thread_test;
+
+static int SV_VitaThreadMode( void ) {
+	if ( !sv_vita_thread ) {
+		sv_vita_thread = Cvar_Get( "sv_vita_thread", "0", CVAR_ARCHIVE );
+	}
+	if ( !sv_vita_thread_test ) {
+		sv_vita_thread_test = Cvar_Get( "sv_vita_thread_test", "-1", CVAR_TEMP );
+	}
+	return sv_vita_thread_test->integer >= 0 ? sv_vita_thread_test->integer : sv_vita_thread->integer;
+}
+
+static qboolean SV_VitaOverlap( void ) {
+	return SV_VitaThreadMode() >= 2;
+}
+#endif
+
 void SV_Frame( int msec ) {
 	int		frameMsec;
 	int		startTime;
@@ -1123,7 +1277,38 @@ void SV_Frame( int msec ) {
 	SV_CalcPings();
 
 	// run the game simulation in chunks
+#ifdef __vita__
+	if ( SV_VitaOverlap() ) {
+		/* the frames handed over last time are done (SV_VitaJoinGame, Com_Frame):
+		 * their snapshot goes out now, then the next frames start on the thread */
+		int numFrames = 0;
+
+		SV_CheckTimeouts();
+		SV_SendClientMessages();
+		SV_MasterHeartbeat();
+		SV_ProcessGamespyQueries();
+		SV_HandleNonPVSSound();
+		svs.lastTime = svs.time;
+
+		while ( sv.timeResidual >= frameMsec ) {
+			sv.timeResidual -= frameMsec;
+			numFrames++;
+		}
+		SV_VitaGameFrames( numFrames, frameMsec );
+		return;
+	}
+	{
+		int numFrames = 0;
+		while ( sv.timeResidual >= frameMsec ) {
+			sv.timeResidual -= frameMsec;
+			numFrames++;
+		}
+		SV_VitaGameFrames( numFrames, frameMsec );
+	}
+	while ( 0 ) {
+#else
 	while ( sv.timeResidual >= frameMsec ) {
+#endif
 		sv.timeResidual -= frameMsec;
 		svs.time += frameMsec;
 
@@ -1258,6 +1443,11 @@ SV_SoundCallback
 */
 void SV_SoundCallback( int entnum, int channel_number, const char *name )
 {
+#ifdef __vita__
+	// The sound system calls this from the client frame, while the game frames may be
+	// running on the server thread (sv_vita_thread 2): the callback wakes game scripts.
+	SV_VitaJoinGame();
+#endif
 	if( ge ) {
 		ge->SoundCallback( entnum, channel_number, name );
 	} else {

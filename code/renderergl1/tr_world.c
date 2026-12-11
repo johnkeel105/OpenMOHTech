@@ -887,6 +887,7 @@ void R_AddWorldSurfaces (void) {
 		R_TerrainPrepareFrame();
 	}
 
+	VP_FBEGIN( vpWorld );
 	// determine which leaves are in the PVS / areamask
 	R_MarkLeaves();
 
@@ -899,12 +900,17 @@ void R_AddWorldSurfaces (void) {
 	}
 	R_TransformDlights(tr.refdef.num_dlights, tr.refdef.dlights, &tr.viewParms.world);
 	R_RecursiveWorldNode(tr.world->nodes, tr.viewParms.fog.extrafrustums ? 31 : 15, (1 << tr.refdef.num_dlights) - 1);
+	VP_END( VP_WORLD, vpWorld );
 
 	if (r_drawterrain->integer && tr.refdef.render_terrain && !tr.viewParms.isPortalSky) {
+		VP_FBEGIN( vpTerrain );
 		R_AddTerrainSurfaces();
+		VP_END( VP_TERRAIN, vpTerrain );
 	}
 	if (r_drawstaticmodels->integer) {
+		VP_FBEGIN( vpStatic );
 		R_AddStaticModelSurfaces();
+		VP_END( VP_STATIC, vpStatic );
 	}
 
 	if (g_bInfostaticmodels) {

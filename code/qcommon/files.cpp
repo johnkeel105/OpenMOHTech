@@ -29,6 +29,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  *****************************************************************************/
 
 
+#include "vita_prof.h"
 #include "q_shared.h"
 #include "qcommon.h"
 #include "unzip.h"
@@ -296,6 +297,15 @@ typedef struct {
 	int			zipFileLen;
 	qboolean	zipFile;
 	char		name[MAX_ZPATH];
+#ifdef __vita__
+	// FS_VitaFOpenFileWriteDeferred: FS_Write appends here, FS_FCloseFile hands the
+	// buffer to the I/O worker thread, which writes it to vitaDeferPath.
+	qboolean	vitaDeferred;
+	byte		*vitaDeferBuf;
+	int			vitaDeferLen;
+	int			vitaDeferCap;
+	char		vitaDeferPath[MAX_OSPATH];
+#endif
 } fileHandleData_t;
 
 static fileHandleData_t	fsh[MAX_FILE_HANDLES];
@@ -434,7 +444,16 @@ static long FS_HashFileName( const char *fname, int hashSize ) {
 static fileHandle_t	FS_HandleForFile(void) {
 	int		i;
 
+#ifdef __vita__
+	/* A handle is only marked used once its fopen/unzOpen returns, so the I/O worker
+	 * and the main thread could pick the same free slot. Give them disjoint ranges. */
+	const qboolean onIo = Com_VitaOnIoThread();
+	const int      first = onIo ? MAX_FILE_HANDLES - VITA_IO_FILE_HANDLES : 1;
+	const int      last  = onIo ? MAX_FILE_HANDLES : MAX_FILE_HANDLES - VITA_IO_FILE_HANDLES;
+	for ( i = first ; i < last ; i++ ) {
+#else
 	for ( i = 1 ; i < MAX_FILE_HANDLES ; i++ ) {
+#endif
 		if ( fsh[i].handleFiles.file.o == NULL ) {
 			return i;
 		}
@@ -591,6 +610,13 @@ void FS_CorrectCase( char *path ) {
 	int		getOut;
 	char	*ptr;
 
+#ifdef __vita__
+	// The Vita's filesystems are case-insensitive, and every access() below is a
+	// memory card stat (one for the file plus one per missing folder, on every
+	// FS_BuildOSPath). Nothing to correct.
+	return;
+#endif
+
 	if( !access( path, 0 ) ) {
 		return;
 	}
@@ -636,7 +662,20 @@ char *FS_BuildOSPath( const char *base, const char *game, const char *qpath ) {
 	static char ospath[2][MAX_OSPATH];
 	static int toggle;
 
-	toggle ^= 1;		// flip-flop to allow two returns without clash
+	char	*out;
+#ifdef __vita__
+	// The Vita I/O worker opens files too: give it its own buffer so it never
+	// flips or overwrites the main thread's pair.
+	static char ioOspath[MAX_OSPATH];
+
+	if ( Com_VitaOnIoThread() ) {
+		out = ioOspath;
+	} else
+#endif
+	{
+		toggle ^= 1;		// flip-flop to allow two returns without clash
+		out = ospath[toggle];
+	}
 
 	if( !game || !game[ 0 ] ) {
 		game = fs_gamedir;
@@ -644,10 +683,10 @@ char *FS_BuildOSPath( const char *base, const char *game, const char *qpath ) {
 
 	Com_sprintf( temp, sizeof( temp ), "/%s/%s", game, qpath );
 	FS_ReplaceSeparators( temp );
-	Com_sprintf( ospath[toggle], sizeof( ospath[0] ), "%s%s", base, temp );
-	FS_CorrectCase( ospath[ toggle ] );
+	Com_sprintf( out, sizeof( ospath[0] ), "%s%s", base, temp );
+	FS_CorrectCase( out );
 
-	return ospath[ toggle ];
+	return out;
 }
 
 /*
@@ -672,6 +711,10 @@ FS_CreatePath
 Creates any directories needed to store the given filename
 ============
 */
+#ifdef __vita__
+static void FS_VitaDirCache_NoteCreated(const char *ospath);
+#endif
+
 qboolean FS_CreatePath (const char *OSPath) {
 	char	*ofs;
 	char	path[MAX_OSPATH];
@@ -689,6 +732,32 @@ qboolean FS_CreatePath (const char *OSPath) {
 
 	Q_strncpyz( path, OSPath, sizeof( path ) );
 	FS_ReplaceSeparators( path );
+
+#ifdef __vita__
+	{
+		// Every file write lands here, and the loop below mkdir()s each component of the
+		// path (ux0:, data, openmohaa, main, save, ...): one failing card call each, on
+		// every checkpoint save. Remember the directories already ensured.
+		static char ensured[8][MAX_OSPATH];
+		static int  ensuredNext;
+		char        dirOnly[MAX_OSPATH];
+		char       *lastSep;
+		int         i;
+
+		Q_strncpyz( dirOnly, path, sizeof( dirOnly ) );
+		lastSep = strrchr( dirOnly, PATH_SEP );
+		if ( lastSep ) {
+			lastSep[1] = 0;
+			for ( i = 0; i < 8; i++ ) {
+				if ( !Q_stricmp( ensured[i], dirOnly ) ) {
+					return qfalse;
+				}
+			}
+			Q_strncpyz( ensured[ensuredNext], dirOnly, sizeof( ensured[0] ) );
+			ensuredNext = ( ensuredNext + 1 ) % 8;
+		}
+	}
+#endif
 
 	// Skip creation of the root directory as it will always be there
 	ofs = strchr( path, PATH_SEP );
@@ -708,6 +777,9 @@ qboolean FS_CreatePath (const char *OSPath) {
 		}
 	}
 
+#ifdef __vita__
+	FS_VitaDirCache_NoteCreated(path);
+#endif
 	return qfalse;
 }
 
@@ -783,9 +855,37 @@ qboolean FS_FileInPathExists(const char *testpath)
 FS_FileExists_HomeConfig
 ================
 */
+#ifdef __vita__
+/* On the Vita the three campaigns share one configuration by default: controls, Vita
+ * settings and the Text Language are kept in main/configs whichever campaign runs (on the
+ * PC each game has its own, as each has its own shortcut). Vita settings > System >
+ * Settings per campaign (ux0:data/openmohaa/vita_config.txt = 1, read once at start-up,
+ * as it decides which configuration is read) keeps one in each campaign's folder, the
+ * first one copied from Allied Assault's. */
+qboolean FS_VitaConfigPerCampaign( void ) {
+	static int perCampaign = -1;
+	if ( perCampaign < 0 ) {
+		FILE *f = fopen( "ux0:data/openmohaa/vita_config.txt", "r" );
+		perCampaign = 0;
+		if ( f ) {
+			perCampaign = fgetc( f ) == '1';
+			fclose( f );
+		}
+	}
+	return perCampaign ? qtrue : qfalse;
+}
+
+static const char *FS_VitaConfigDir( void ) {
+	return FS_VitaConfigPerCampaign() ? fs_gamedir : com_basegame->string;
+}
+#define FS_CONFIG_DIR FS_VitaConfigDir()
+#else
+#define FS_CONFIG_DIR fs_gamedir
+#endif
+
 qboolean FS_FileExists_HomeConfig(const char *file)
 {
-	return FS_FileInPathExists(FS_BuildOSPath(fs_homeconfigpath->string, fs_gamedir, file));
+	return FS_FileInPathExists(FS_BuildOSPath(fs_homeconfigpath->string, FS_CONFIG_DIR, file));
 }
 
 /*
@@ -988,10 +1088,88 @@ For some reason, other dll's can't just cal fclose()
 on files returned by FS_FOpenFile...
 ==============
 */
+#ifdef __vita__
+#include <psp2/io/fcntl.h>
+
+typedef struct {
+	char	path[MAX_OSPATH];
+	byte	*buf;
+	int		len;
+} vitaDeferredWrite_t;
+
+// Runs on the I/O worker thread: plain sceIo calls only, no engine code.
+static void FS_VitaDeferredWriteJob( void *arg ) {
+	vitaDeferredWrite_t *job = (vitaDeferredWrite_t *)arg;
+	SceUID fd = sceIoOpen( job->path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777 );
+
+	if ( fd >= 0 ) {
+		sceIoWrite( fd, job->buf, job->len );
+		sceIoClose( fd );
+	}
+	free( job->buf );
+	free( job );
+}
+
+/*
+===========
+FS_VitaFOpenFileWriteDeferred_HomeData
+
+Like FS_FOpenFileWrite_HomeData, but nothing touches the memory card until the handle
+is closed, and then the write happens on the I/O worker thread. Creating a file on the
+Vita's card costs ~120 ms (SAVE-PROF on hardware) -- a hitch at every checkpoint save.
+Only FS_Write and FS_FCloseFile are supported on the handle.
+===========
+*/
+fileHandle_t FS_VitaFOpenFileWriteDeferred_HomeData( const char *filename ) {
+	const char		*ospath;
+	fileHandle_t	f;
+
+	if ( !fs_searchpaths ) {
+		Com_Error( ERR_FATAL, "Filesystem call made without initialization" );
+	}
+
+	ospath = FS_BuildOSPath( fs_homedatapath->string, fs_gamedir, filename );
+	FS_CheckFilenameIsMutable( ospath, __func__ );
+	if ( FS_CreatePath( ospath ) ) {
+		return 0;
+	}
+
+	f = FS_HandleForFile();
+	fsh[f].zipFile = qfalse;
+	// Marks the slot as used (FS_HandleForFile looks for file.o == NULL); never a real FILE.
+	fsh[f].handleFiles.file.o = (FILE *)&fsh[f];
+	fsh[f].handleSync = qfalse;
+	Q_strncpyz( fsh[f].name, filename, sizeof( fsh[f].name ) );
+	fsh[f].vitaDeferred = qtrue;
+	fsh[f].vitaDeferBuf = NULL;
+	fsh[f].vitaDeferLen = 0;
+	fsh[f].vitaDeferCap = 0;
+	Q_strncpyz( fsh[f].vitaDeferPath, ospath, sizeof( fsh[f].vitaDeferPath ) );
+	return f;
+}
+#endif
+
 void FS_FCloseFile( fileHandle_t f ) {
 	if ( !fs_searchpaths ) {
 		Com_Error( ERR_FATAL, "Filesystem call made without initialization" );
 	}
+
+#ifdef __vita__
+	if ( fsh[f].vitaDeferred ) {
+		vitaDeferredWrite_t *job = (vitaDeferredWrite_t *)malloc( sizeof( *job ) );
+
+		if ( job ) {
+			Q_strncpyz( job->path, fsh[f].vitaDeferPath, sizeof( job->path ) );
+			job->buf = fsh[f].vitaDeferBuf;
+			job->len = fsh[f].vitaDeferLen;
+			S_VitaIoSubmit( FS_VitaDeferredWriteJob, job );
+		} else {
+			free( fsh[f].vitaDeferBuf );
+		}
+		Com_Memset( &fsh[f], 0, sizeof( fsh[f] ) );
+		return;
+	}
+#endif
 
 	if (fsh[f].zipFile == qtrue) {
 		unzCloseCurrentFile( fsh[f].handleFiles.file.z );
@@ -1016,7 +1194,7 @@ FS_FOpenFileWrite_HomeConfig
 */
 fileHandle_t FS_FOpenFileWrite_HomeConfig( const char *filename ) {
 	return FS_OSPath_FOpenFileWrite(
-		FS_BuildOSPath(fs_homeconfigpath->string, fs_gamedir, filename), filename);
+		FS_BuildOSPath(fs_homeconfigpath->string, FS_CONFIG_DIR, filename), filename);
 }
 
 /*
@@ -1292,6 +1470,156 @@ qboolean FS_IsDemoExt(const char *filename, int namelen)
 	return qfalse;
 }
 
+#ifdef __vita__
+/*
+=================
+Vita loose-file top-level directory cache
+
+Almost every asset lives in a pk3, but FS_FOpenFileReadDir still probes each loose
+search directory first, and on the Vita a probe is a stat + stat + stat + open on the
+memory card (Sys_FOpen / newlib), repeated per directory and per extension (.jpg then
+.tga): ~12 failed card calls for every texture, also mid-game (decals, faces). Most
+misses are for top-level folders that don't exist at all there (textures/, gfx/,
+models/...), so each loose directory's top-level entries are listed once and paths
+under a missing folder are rejected without touching the card.
+=================
+*/
+#include <psp2/io/dirent.h>
+#include <pthread.h>
+
+#define VITA_DIRCACHE_ROOTS   8
+#define VITA_DIRCACHE_ENTRIES 128
+
+typedef struct {
+	char         root[MAX_OSPATH];
+	char         names[VITA_DIRCACHE_ENTRIES][MAX_QPATH];
+	volatile int count;
+	qboolean     overflow;		// too many entries to trust: never reject
+} vitaDirCache_t;
+
+static vitaDirCache_t  fs_vitaDirCache[VITA_DIRCACHE_ROOTS];
+static volatile int    fs_vitaDirCacheCount;
+static pthread_mutex_t fs_vitaDirCacheLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void FS_VitaDirCache_Add(vitaDirCache_t *c, const char *name, int len)
+{
+	int i;
+
+	if (len <= 0 || len >= MAX_QPATH) {
+		return;
+	}
+	for (i = 0; i < c->count; i++) {
+		if (!Q_stricmpn(c->names[i], name, len) && !c->names[i][len]) {
+			return;
+		}
+	}
+	if (c->count >= VITA_DIRCACHE_ENTRIES) {
+		c->overflow = qtrue;
+		return;
+	}
+	Q_strncpyz(c->names[c->count], name, len + 1);
+	__sync_synchronize();	// readers on the other thread only look below count
+	c->count++;
+}
+
+// Returns the cache for a loose search directory, listing it on first use.
+static vitaDirCache_t *FS_VitaDirCache_Get(const directory_t *dir)
+{
+	char            root[MAX_OSPATH];
+	vitaDirCache_t *c;
+	SceUID          d;
+	SceIoDirent     ent;
+	int             i;
+
+	Com_sprintf(root, sizeof(root), "%s/%s", dir->path, dir->gamedir);
+
+	for (i = 0; i < fs_vitaDirCacheCount; i++) {
+		if (!Q_stricmp(fs_vitaDirCache[i].root, root)) {
+			return &fs_vitaDirCache[i];
+		}
+	}
+
+	pthread_mutex_lock(&fs_vitaDirCacheLock);
+	for (i = 0; i < fs_vitaDirCacheCount; i++) {
+		if (!Q_stricmp(fs_vitaDirCache[i].root, root)) {
+			pthread_mutex_unlock(&fs_vitaDirCacheLock);
+			return &fs_vitaDirCache[i];
+		}
+	}
+	if (fs_vitaDirCacheCount >= VITA_DIRCACHE_ROOTS) {
+		pthread_mutex_unlock(&fs_vitaDirCacheLock);
+		return NULL;
+	}
+
+	c = &fs_vitaDirCache[fs_vitaDirCacheCount];
+	memset(c, 0, sizeof(*c));
+	Q_strncpyz(c->root, root, sizeof(c->root));
+
+	d = sceIoDopen(root);
+	if (d >= 0) {
+		memset(&ent, 0, sizeof(ent));
+		while (sceIoDread(d, &ent) > 0) {
+			if (SCE_S_ISDIR(ent.d_stat.st_mode) && ent.d_name[0] != '.') {
+				FS_VitaDirCache_Add(c, ent.d_name, strlen(ent.d_name));
+			}
+			memset(&ent, 0, sizeof(ent));
+		}
+		sceIoDclose(d);
+	}
+	// A root that can't be listed (missing) simply has no folders.
+
+	__sync_synchronize();
+	fs_vitaDirCacheCount++;
+	pthread_mutex_unlock(&fs_vitaDirCacheLock);
+	return c;
+}
+
+// qfalse only when the file's top-level folder is known not to exist in this directory.
+static qboolean FS_VitaDirMayHave(const directory_t *dir, const char *filename)
+{
+	vitaDirCache_t *c;
+	const char     *sep;
+	int             len, i;
+
+	sep = strpbrk(filename, "/\\");
+	if (!sep) {
+		return qtrue;	// file at the root of the game dir: not cached
+	}
+	len = sep - filename;
+
+	c = FS_VitaDirCache_Get(dir);
+	if (!c || c->overflow) {
+		return qtrue;
+	}
+	for (i = 0; i < c->count; i++) {
+		if (!Q_stricmpn(c->names[i], filename, len) && !c->names[i][len]) {
+			return qtrue;
+		}
+	}
+	return qfalse;
+}
+
+// FS_CreatePath made a directory: record a new top-level folder in the matching cache.
+static void FS_VitaDirCache_NoteCreated(const char *ospath)
+{
+	int i, rootLen, len;
+	const char *rest, *sep;
+
+	pthread_mutex_lock(&fs_vitaDirCacheLock);
+	for (i = 0; i < fs_vitaDirCacheCount; i++) {
+		rootLen = strlen(fs_vitaDirCache[i].root);
+		if (Q_stricmpn(fs_vitaDirCache[i].root, ospath, rootLen) || (ospath[rootLen] != '/' && ospath[rootLen] != '\\')) {
+			continue;
+		}
+		rest = ospath + rootLen + 1;
+		sep  = strpbrk(rest, "/\\");
+		len  = sep ? (int)(sep - rest) : (int)strlen(rest);
+		FS_VitaDirCache_Add(&fs_vitaDirCache[i], rest, len);
+	}
+	pthread_mutex_unlock(&fs_vitaDirCacheLock);
+}
+#endif
+
 /*
 ===========
 FS_FOpenFileReadDir
@@ -1382,6 +1710,11 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 		{
 			dir = search->dir;
 
+#ifdef __vita__
+			if (!FS_VitaDirMayHave(dir, filename)) {
+				return 0;
+			}
+#endif
 			netpath = FS_BuildOSPath(dir->path, dir->gamedir, filename);
 			filep = Sys_FOpen(netpath, "rb");
 
@@ -1521,6 +1854,12 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 
 		dir = search->dir;
 
+#ifdef __vita__
+		if (!FS_VitaDirMayHave(dir, filename)) {
+			*file = 0;
+			return -1;
+		}
+#endif
 		netpath = FS_BuildOSPath(dir->path, dir->gamedir, filename);
 		filep = Sys_FOpen(netpath, "rb");
 
@@ -1587,7 +1926,22 @@ long FS_FOpenFileRead(const char *filename, fileHandle_t *file, qboolean uniqueF
 			FS_FCloseFile(*file);
 		}
 	}
-	
+
+#if defined(__vita__) || defined(__SWITCH__)
+	// The PC install leaves some loose sounds flat in sound/ (e.g. sound/Amb_RainInt_01.wav)
+	// while the game asks for them in a sub-folder (sound/amb/amb_rainint_01.wav). Look for
+	// the bare name in sound/ so players can copy the folder as it is; the card's file
+	// system ignores case. A looping ambient that is never found stalls the level.
+	if (!Q_stricmpn(filename, "sound/", 6) && strchr(filename + 6, '/')) {
+		const char *base = strrchr(filename, '/') + 1;
+
+		len = FS_FOpenFileRead(va("sound/%s", base), file, uniqueFILE, qtrue);
+		if (file == NULL ? len > 0 : *file != 0) {
+			return len;
+		}
+	}
+#endif
+
 #ifdef FS_MISSING
 	if(missingFiles)
 		fprintf(missingFiles, "%s\n", filename);
@@ -1677,6 +2031,28 @@ size_t FS_Write( const void *buffer, size_t len, fileHandle_t h ) {
 	if ( !h ) {
 		return 0;
 	}
+
+#ifdef __vita__
+	if ( fsh[h].vitaDeferred ) {
+		if ( fsh[h].vitaDeferLen + (int)len > fsh[h].vitaDeferCap ) {
+			int		newCap = fsh[h].vitaDeferCap ? fsh[h].vitaDeferCap : 16384;
+			byte	*newBuf;
+
+			while ( newCap < fsh[h].vitaDeferLen + (int)len ) {
+				newCap *= 2;
+			}
+			newBuf = (byte *)realloc( fsh[h].vitaDeferBuf, newCap );
+			if ( !newBuf ) {
+				return 0;
+			}
+			fsh[h].vitaDeferBuf = newBuf;
+			fsh[h].vitaDeferCap = newCap;
+		}
+		memcpy( fsh[h].vitaDeferBuf + fsh[h].vitaDeferLen, buffer, len );
+		fsh[h].vitaDeferLen += (int)len;
+		return len;
+	}
+#endif
 
 	f = FS_FileForHandle(h);
 	buf = (byte *)buffer;
@@ -1825,6 +2201,35 @@ CONVENIENCE FUNCTIONS FOR ENTIRE FILES
 ======================================================================================
 */
 
+#ifdef __vita__
+/*
+The game folder (main, mainta, maintt) of the pak a file comes from, or NULL when no pak
+has it: the renderer uses it to pick the translated menu picture made for that game
+(tr_image.c), as the expansions repaint some of Allied Assault's menu pictures.
+*/
+const char *FS_VitaFileGameDir( const char *filename ) {
+	searchpath_t	*search;
+	fileInPack_t	*pakFile;
+	long			hash;
+
+	if ( !fs_searchpaths || !filename ) {
+		return NULL;
+	}
+	for ( search = fs_searchpaths ; search ; search = search->next ) {
+		if ( !search->pack ) {
+			continue;
+		}
+		hash = FS_HashFileName( filename, search->pack->hashSize );
+		for ( pakFile = search->pack->hashTable[hash]; pakFile; pakFile = pakFile->next ) {
+			if ( !FS_FilenameCompare( pakFile->name, filename ) ) {
+				return search->pack->pakGamename;
+			}
+		}
+	}
+	return NULL;
+}
+#endif
+
 int	FS_FileIsInPAK(const char *filename, int *pChecksum ) {
 	searchpath_t	*search;
 	pack_t			*pak;
@@ -1893,7 +2298,27 @@ Filename are relative to the quake search path
 a null buffer will just return the file length without loading
 ============
 */
+#ifdef __vita__
+static long FS_ReadFileEx_Real( const char *qpath, void **buffer, qboolean quiet );
+
 long FS_ReadFileEx( const char *qpath, void **buffer, qboolean quiet ) {
+	VP_BEGIN( lpT );
+	long len = FS_ReadFileEx_Real( qpath, buffer, quiet );
+	lp_acc[LP_FS] += VP_Now() - lpT;
+	lp_acc[LP_FS_N]++;
+	if ( len > 0 ) {
+		lp_acc[LP_FS_KB] += len / 1024;
+		if ( buffer ) {
+			Com_VitaLoadNoteFile( qpath, len );
+		}
+	}
+	return len;
+}
+
+static long FS_ReadFileEx_Real( const char *qpath, void **buffer, qboolean quiet ) {
+#else
+long FS_ReadFileEx( const char *qpath, void **buffer, qboolean quiet ) {
+#endif
 	fileHandle_t	h;
 	byte*			buf;
 	qboolean		isConfig;
@@ -2090,6 +2515,13 @@ int FS_WriteFile( const char *qpath, const void *buffer, int size ) {
 		Com_Error( ERR_FATAL, "FS_WriteFile: NULL parameter" );
 	}
 
+#ifdef __vita__
+	// Save files (the level .sav built in memory by the game's Archiver): write them on
+	// the I/O worker thread, creating a file on the memory card costs ~120 ms.
+	if ( !Q_stricmpn( qpath, "save/", 5 ) ) {
+		f = FS_VitaFOpenFileWriteDeferred_HomeData( qpath );
+	} else
+#endif
 	f = FS_FOpenFileWrite_HomeData( qpath );
 	if ( !f ) {
 		Com_Printf( "Failed to open %s\n", qpath );
@@ -3445,6 +3877,11 @@ void FS_Shutdown( qboolean closemfp ) {
 	searchpath_t	*p, *next;
 	int	i;
 
+#ifdef __vita__
+	// Let deferred writes (checkpoint saves) reach the memory card first.
+	S_VitaIoWaitIdle();
+#endif
+
 	for(i = 0; i < MAX_FILE_HANDLES; i++) {
 		if (fsh[i].fileSize) {
 			FS_FCloseFile(i);
@@ -3595,6 +4032,20 @@ static void FS_Startup(const char* gameName)
 	Com_Printf( "----- FS_Startup -----\n" );
 
 	fs_debug = Cvar_Get( "fs_debug", "0", 0 );
+#ifdef __vita__
+	/* Vita pk3 read-buffer size in KB. DEFAULT 0 (off): measured 2026-05-28
+	 * that buffering the pak FILE handle HURTS — reads within a pak are seeky
+	 * (jump between entry offsets), so a big stdio buffer refills the whole
+	 * buffer to serve a few KB. Server init went 82s -> 155s at 256 KB. Kept
+	 * as a cvar for experiments (small values may help sequential reads), but
+	 * off by default. ubersound's ~20s is WAV decode (CPU), not I/O, so
+	 * buffering never helped it anyway. */
+	{
+		extern int fs_vita_io_buf_bytes;
+		fs_vita_io_buf_bytes = Cvar_Get( "r_vita_io_buffer", "0", CVAR_ARCHIVE )->integer * 1024;
+		Com_Printf( "[VITA load-opt] pk3 read buffer = %d KB\n", fs_vita_io_buf_bytes / 1024 );
+	}
+#endif
 	fs_basepath = Cvar_Get("fs_basepath", Sys_DefaultInstallPath(), CVAR_INIT | CVAR_PROTECTED);
 	fs_basegame = Cvar_Get ("fs_basegame", "", CVAR_INIT );
 	fs_homeconfigpath = Cvar_Get ("fs_homeconfigpath", configPath, CVAR_INIT|CVAR_PROTECTED );

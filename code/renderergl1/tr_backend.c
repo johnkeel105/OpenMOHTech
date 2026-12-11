@@ -20,8 +20,12 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "tr_local.h"
+#ifdef __vita__
+#include "tr_vita_perflog.h"
+#endif
 
-backEndData_t	*backEndData;
+backEndData_t	*backEndData;	// the frame the front end is filling
+backEndData_t	*backEndDataFrames[SMP_FRAMES];
 backEndState_t	backEnd;
 
 
@@ -69,6 +73,10 @@ void GL_Bind( image_t *image ) {
 		}
 		glState.currenttextures[glState.currenttmu] = texnum;
 		qglBindTexture (GL_TEXTURE_2D, texnum);
+		backEnd.pc.c_glBinds++;
+#ifdef __vita__
+		if (r_vita_perflog && r_vita_perflog->integer) g_vitaPerf.glBinds++;
+#endif
 	}
 }
 
@@ -100,6 +108,9 @@ void GL_SelectTexture( int unit )
 	}
 
 	glState.currenttmu = unit;
+#ifdef __vita__
+	if (r_vita_perflog && r_vita_perflog->integer) g_vitaPerf.glSelectTextures++;
+#endif
 }
 
 
@@ -121,12 +132,14 @@ void GL_BindMultitexture( image_t *image0, GLuint env0, image_t *image1, GLuint 
 		image1->frameUsed = tr.frameCount;
 		glState.currenttextures[1] = texnum1;
 		qglBindTexture( GL_TEXTURE_2D, texnum1 );
+		backEnd.pc.c_glBinds++;
 	}
 	if ( glState.currenttextures[0] != texnum0 ) {
 		GL_SelectTexture( 0 );
 		image0->frameUsed = tr.frameCount;
 		glState.currenttextures[0] = texnum0;
 		qglBindTexture( GL_TEXTURE_2D, texnum0 );
+		backEnd.pc.c_glBinds++;
 	}
 }
 
@@ -225,6 +238,11 @@ void GL_State( unsigned long stateBits )
 	{
 		return;
 	}
+
+	backEnd.pc.c_glStateChanges++;
+#ifdef __vita__
+	if (r_vita_perflog && r_vita_perflog->integer) g_vitaPerf.glStateChanges++;
+#endif
 
 	//
 	// check depthFunc bits
@@ -618,7 +636,9 @@ void RB_BeginDrawingView (void) {
 	//
 	SetViewportAndScissor();
 
-	R_UploadDlights();
+#ifndef R_QUEUE_2D
+	R_UploadDlights();	// queued by the front end instead (R_AddDrawSurfCmd)
+#endif
 
 	// ensures that depth writes are enabled for the depth clear
 	GL_State( GLS_DEFAULT );
@@ -632,7 +652,7 @@ void RB_BeginDrawingView (void) {
 
 	if (!( backEnd.refdef.rdflags & RDF_NOWORLDMODEL))
 	{
-		if ((backEnd.viewParms.farplane_distance && !tr.skyRendered && !tr.portalRendered) || tr.farclip)
+		if (backEnd.viewParms.clearToFog)
 		{
 			clearBits |= GL_COLOR_BUFFER_BIT;
 			qglClearColor(glState.fFogColor[0], glState.fFogColor[1], glState.fFogColor[2], glState.fFogColor[3]);
@@ -686,11 +706,75 @@ void RB_BeginDrawingView (void) {
 	}
 }
 
+#ifdef __vita__
+// Which surface type the current tess batch holds (RT-PROF attributes RB_EndSurface to it).
+int vp_curType = VPR_NSURF;
+
+#define RB_VP_TESS( surf ) do { \
+		const int _vpType = *( surf ); \
+		VP_FBEGIN( _vpT ); \
+		vp_curType = _vpType; \
+		rb_surfaceTable[ _vpType ]( ( surf ) ); \
+		vp_rt[VPR_TESS + _vpType] += VP_FNow() - _vpT; \
+	} while ( 0 )
+#else
+#define RB_VP_TESS( surf ) rb_surfaceTable[ *( surf ) ]( ( surf ) )
+#endif
+
 /*
 ==================
 RB_RenderDrawSurfList
 ==================
 */
+#ifdef __vita__
+/* A tess batch in world-VBO mode draws only its VBO index ranges. If a surface that is
+ * NOT in the VBO (a patch, an excluded shader variant...) with the same shader followed,
+ * its triangles were appended to tess and silently dropped (missing corners/edges on
+ * hardware). Flush the VBO batch first so it goes through the normal path. */
+static void RB_VitaFlushVboBatchIfNeeded(const surfaceType_t *surface)
+{
+	if (tess.useVitaWorldVBO
+		&& (tess.vitaVboChunk ? *surface != SF_TIKI_STATIC : !R_VitaWorldVBO_IsVboSurface(surface))) {
+		shader_t *shader = tess.shader;
+		RB_EndSurface();
+		RB_BeginSurface(shader);
+	}
+}
+#endif
+
+#ifdef __vita__
+qboolean g_vitaStaticWorld = qfalse;
+
+/*
+Static models (the beach's hedgehogs, wire posts...) are one draw per instance: each has
+its own modelview, so every instance ends the batch, and each draw costs ~100 us through
+vitaGL. Their lighting is baked in their vertex colors, so for a shader that does not look
+at the model (light grid, spherical lights, deforms), the instances can share one batch:
+RB_StaticMesh puts their vertices in world space and the modelview stays the world's.
+Fog, environment mapping and distance fades are computed in the space of backEnd.ori, so
+they stay right with world-space vertices and the world's ori.
+*/
+qboolean RB_VitaStaticMergeable(const shader_t *shader)
+{
+	const qboolean ok = r_vita_staticmerge && r_vita_staticmerge->integer && shader
+		&& !shader->needsLGrid && !shader->needsLSpherical && !shader->numDeforms;
+	/* each static model shader once, with why it cannot be merged (perf log) */
+	if (shader && r_vita_perflog && r_vita_perflog->integer) {
+		static const shader_t *seen[256];
+		static int numSeen;
+		int k;
+		for (k = 0; k < numSeen && seen[k] != shader; k++) {
+		}
+		if (k == numSeen && numSeen < 256) {
+			seen[numSeen++] = shader;
+			ri.Printf(PRINT_ALL, "[VITA-STATIC] shader '%s' merge=%d lgrid=%d lspherical=%d deforms=%d\n", shader->name,
+				ok, shader->needsLGrid, shader->needsLSpherical, shader->numDeforms);
+		}
+	}
+	return ok;
+}
+#endif
+
 void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	shader_t		*shader, *oldShader;
 	int				entityNum, oldEntityNum;
@@ -701,6 +785,10 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	drawSurf_t		*drawSurf;
 	int				oldSort;
 	float			originalTime;
+
+#ifdef __vita__
+	int _vp_dsl_t0 = (r_vita_perflog && r_vita_perflog->integer) ? Sys_Milliseconds() : 0;
+#endif
 
 	// save original time for entity shader offsets
 	originalTime = backEnd.refdef.floatTime;
@@ -724,7 +812,10 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	for (i = 0, drawSurf = drawSurfs ; i < numDrawSurfs ; i++, drawSurf++) {
 		if ( drawSurf->sort == (unsigned)oldSort && *drawSurf->surface != SF_SPRITE ) {
 			// fast path, same as previous sort
-			rb_surfaceTable[ *drawSurf->surface ]( drawSurf->surface );
+#ifdef __vita__
+			RB_VitaFlushVboBatchIfNeeded(drawSurf->surface);
+#endif
+			RB_VP_TESS( drawSurf->surface );
 			continue;
 		}
 		oldSort = (int)drawSurf->sort;
@@ -741,8 +832,16 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		// change the tess parameters if needed
 		// a "entityMergable" shader is a shader that can have surfaces from seperate
 		// entities merged into a single batch, like smoke and blood puff sprites
+#ifdef __vita__
+		/* another instance of a static model, merged into the running batch */
+		/* bStaticModel is the sort's bit (1 << QSORT_STATICMODEL_SHIFT), not qtrue; -1 = none yet */
+		const qboolean vitaMerge = bStaticModel && oldbStaticModel > 0 && g_vitaStaticWorld
+			&& RB_VitaStaticMergeable(shader);
+#else
+		const qboolean vitaMerge = qfalse;
+#endif
 		if (shader != oldShader || dlightMap != oldDlightMap || (oldShader->flags & 1)
-			|| ( entityNum != oldEntityNum && !shader->entityMergable )
+			|| ( entityNum != oldEntityNum && !shader->entityMergable && !vitaMerge )
 			|| ( bStaticModel != oldbStaticModel && !shader->entityMergable )) {
 			if (oldShader != NULL) {
 				RB_EndSurface();
@@ -764,9 +863,18 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 				backEnd.currentEntity = 0;
 				backEnd.spareSphere.TessFunction = 0;
 				backEnd.currentStaticModel = &backEnd.refdef.staticModels[entityNum];
+#ifdef __vita__
+				g_vitaStaticWorld = RB_VitaStaticMergeable(shader);
+				if (g_vitaStaticWorld) {
+					backEnd.ori = backEnd.viewParms.world;
+				} else
+#endif
 				R_RotateForStaticModel(backEnd.currentStaticModel, &backEnd.viewParms, &backEnd.ori );
 			}
 			else {
+#ifdef __vita__
+				g_vitaStaticWorld = qfalse;
+#endif
 				backEnd.currentStaticModel = NULL;
 				if (entityNum != ENTITYNUM_WORLD) {
 					backEnd.currentEntity = &backEnd.refdef.entities[entityNum];
@@ -837,7 +945,7 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 			}
 			else if (shader->needsLSpherical)
 			{
-				if (tr.refdef.rdflags & RDF_HUD)
+				if (backEnd.refdef.rdflags & RDF_HUD)
 				{
 					backEnd.currentSphere = &backEnd.hudSphere;
 					backEnd.hudSphere.TessFunction = 0;
@@ -872,13 +980,19 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		}
 
 		// add the triangles for this surface
-		rb_surfaceTable[ *drawSurf->surface ]( drawSurf->surface );
+#ifdef __vita__
+		RB_VitaFlushVboBatchIfNeeded(drawSurf->surface);
+#endif
+		RB_VP_TESS( drawSurf->surface );
 	}
 
 	// draw the contents of the last shader batch
 	if (oldShader != NULL) {
 		RB_EndSurface();
 	}
+#ifdef __vita__
+	R_VitaGpuSkin_Unbind();
+#endif
 
 	// go back to the world modelview matrix
 	qglLoadMatrixf( backEnd.viewParms.world.modelMatrix );
@@ -889,6 +1003,9 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	RB_ShadowFinish();
 	if (!(backEnd.refdef.rdflags & RDF_HUD)) {
 		RB_RenderFlares();
+#ifdef __vita__
+		if (r_flares->integer)	// perf menu "Lens Flares" turns the sun blend off too
+#endif
 		R_DrawLensFlares();
 	}
 
@@ -902,10 +1019,19 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	RB_DrawSun();
 #endif
 	// darken down any stencil shadows
-	RB_ShadowFinish();		
+	RB_ShadowFinish();
 
 	// add light flares on lights that aren't obscured
 	RB_RenderFlares();
+
+#ifdef __vita__
+	if (r_vita_perflog && r_vita_perflog->integer) {
+		int _vp_dsl_t1 = Sys_Milliseconds();
+		g_vitaPerf.us_drawSurfList   += (_vp_dsl_t1 - _vp_dsl_t0);
+		g_vitaPerf.drawSurfList_calls++;
+		g_vitaPerf.drawSurfList_surfs += numDrawSurfs;
+	}
+#endif
 }
 
 /*
@@ -913,6 +1039,164 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 RB_RenderSpriteSurfList
 ==================
 */
+#ifdef __vita__
+/* SPRITE-PROF (perf log): sprites, the draws they took, and the shaders that start the
+ * most draws. Sprites are drawn back to front, so different shaders interleave. */
+#define VITA_SPRITE_TOP 64
+static const shader_t *s_vspShader[VITA_SPRITE_TOP];
+static int             s_vspDraws[VITA_SPRITE_TOP], s_vspSprites[VITA_SPRITE_TOP];
+static int             s_vspNumShaders, s_vspTotal, s_vspTotalDraws, s_vspFrames;
+
+static void RB_VitaSpriteCount(const shader_t *shader, qboolean newDraw)
+{
+	int k;
+	for (k = 0; k < s_vspNumShaders && s_vspShader[k] != shader; k++) {
+	}
+	if (k == s_vspNumShaders) {
+		if (k == VITA_SPRITE_TOP) return;
+		s_vspShader[s_vspNumShaders++] = shader;
+		s_vspDraws[k] = s_vspSprites[k] = 0;
+	}
+	s_vspSprites[k]++;
+	s_vspTotal++;
+	if (newDraw) {
+		s_vspDraws[k]++;
+		s_vspTotalDraws++;
+	}
+}
+
+static void RB_VitaSpriteReport(void)
+{
+	char line[512];
+	int  n, j, k, best;
+
+	if (++s_vspFrames < 60) return;
+	n = Com_sprintf(line, sizeof(line), "SPRITE-PROF (per frame): sprites=%d draws=%d shaders=%d |",
+		s_vspTotal / s_vspFrames, s_vspTotalDraws / s_vspFrames, s_vspNumShaders);
+	for (j = 0; j < 5; j++) {
+		best = -1;
+		for (k = 0; k < s_vspNumShaders; k++) {
+			if (s_vspDraws[k] > 0 && (best < 0 || s_vspDraws[k] > s_vspDraws[best])) best = k;
+		}
+		if (best < 0) break;
+		n += Com_sprintf(line + n, sizeof(line) - n, " %s=%d/%d", s_vspShader[best]->name,
+			s_vspDraws[best] / s_vspFrames, s_vspSprites[best] / s_vspFrames);
+		s_vspDraws[best] = 0;
+	}
+	ri.Printf(PRINT_ALL, "%s\n", line);
+	s_vspNumShaders = s_vspTotal = s_vspTotalDraws = s_vspFrames = 0;
+}
+#endif
+
+#ifdef __vita__
+/*
+The volumetric smoke (vsssource, vsssource2) is "noMerge": each sprite turns its textures
+with its own clock (tcMod rotate, shaderTime = now - the sprite's start), so every sprite
+was its own draw, ~90 a frame in the landing craft. When that rotation is all that differs
+between sprites (vertex colors, plain texture coordinates, no animMap, waves or deforms),
+it is applied here to each sprite's 4 vertices, the same way RB_CalcRotateTexCoords does,
+and the sprites of a shader share the batch.
+*/
+static qboolean RB_VitaSpriteBakeable(const shader_t *shader)
+{
+	int s, b, t;
+
+	if (!r_vita_staticmerge || !r_vita_staticmerge->integer || !(shader->flags & 1) || shader->numDeforms
+		|| shader->entityMergable || !shader->numUnfoggedPasses) {
+		return qfalse;
+	}
+	for (s = 0; s < shader->numUnfoggedPasses; s++) {
+		const shaderStage_t *st = shader->unfoggedStages[s];
+		if (!st) return qfalse;
+		if (st->rgbGen != CGEN_VERTEX && st->rgbGen != CGEN_EXACT_VERTEX && st->rgbGen != CGEN_IDENTITY
+			&& st->rgbGen != CGEN_IDENTITY_LIGHTING) {
+			return qfalse;
+		}
+		if (st->alphaGen != AGEN_VERTEX && st->alphaGen != AGEN_IDENTITY && st->alphaGen != AGEN_SKIP) {
+			return qfalse;
+		}
+		for (b = 0; b < NUM_TEXTURE_BUNDLES && st->bundle[b].image[0]; b++) {
+			if (st->bundle[b].tcGen != TCGEN_TEXTURE || st->bundle[b].numImageAnimations > 1) return qfalse;
+			for (t = 0; t < st->bundle[b].numTexMods; t++) {
+				const texModInfo_t *tm = &st->bundle[b].texMods[t];
+				if (tm->type == TMOD_NONE) break;
+				if (tm->type != TMOD_ROTATE || tm->rotateSpeed == 1234567) return qfalse;
+			}
+		}
+	}
+	/* one stage: the bundles' rotations go to texCoords[v][0] and [1] */
+	return shader->numUnfoggedPasses == 1;
+}
+
+/* Two bakeable sprite shaders that draw alike but for their tcMod rotates (vsssource and
+ * vsssource2 turn the same textures in opposite directions): with the rotations baked
+ * per sprite, their sprites can share a batch. */
+static qboolean RB_VitaSpritesCompatible(const shader_t *a, const shader_t *b)
+{
+	const shaderStage_t *sa, *sb;
+	int                  k;
+
+	if (a == b) return qtrue;
+	if (!a || !b || a->cullType != b->cullType || a->sort != b->sort || a->polygonOffset != b->polygonOffset) {
+		return qfalse;
+	}
+	sa = a->unfoggedStages[0];
+	sb = b->unfoggedStages[0];
+	if (sa->stateBits != sb->stateBits || sa->rgbGen != sb->rgbGen || sa->alphaGen != sb->alphaGen
+		|| sa->multitextureEnv != sb->multitextureEnv) {
+		return qfalse;
+	}
+	for (k = 0; k < NUM_TEXTURE_BUNDLES; k++) {
+		if (sa->bundle[k].image[0] != sb->bundle[k].image[0]) return qfalse;
+	}
+	return qtrue;
+}
+
+/* The tcMod rotates of bundle b, at the sprite's time, on vertices first..tess.numVertexes. */
+static void RB_VitaBakeSpriteTexCoords(const shader_t *shader, int first, float shaderTime)
+{
+	const shaderStage_t *st = shader->unfoggedStages[0];
+	vec2_t               orig[4];
+	int                  b, t, v, n = tess.numVertexes - first;
+
+	if (n <= 0 || n > 4) return;
+	for (v = 0; v < n; v++) {
+		orig[v][0] = tess.texCoords[first + v][0][0];
+		orig[v][1] = tess.texCoords[first + v][0][1];
+	}
+	for (b = NUM_TEXTURE_BUNDLES - 1; b >= 0; b--) {
+		vec2_t stc[4];
+		for (v = 0; v < n; v++) {
+			stc[v][0] = orig[v][0];
+			stc[v][1] = orig[v][1];
+		}
+		if (st->bundle[b].image[0]) {
+			for (t = 0; t < st->bundle[b].numTexMods; t++) {
+				const texModInfo_t *tm = &st->bundle[b].texMods[t];
+				float degs, sinValue, cosValue, m00, m10, m01, m11, tx, ty;
+				int   index;
+				if (tm->type == TMOD_NONE) break;
+				degs     = -tm->rotateSpeed * tm->rotateCoef * shaderTime - tm->rotateStart;
+				index    = degs * (FUNCTABLE_SIZE / 360.0f);
+				sinValue = tr.sinTable[index & FUNCTABLE_MASK];
+				cosValue = tr.sinTable[(index + FUNCTABLE_SIZE / 4) & FUNCTABLE_MASK];
+				m00 = cosValue; m10 = -sinValue; tx = 0.5 - 0.5 * cosValue + 0.5 * sinValue;
+				m01 = sinValue; m11 = cosValue;  ty = 0.5 - 0.5 * sinValue - 0.5 * cosValue;
+				for (v = 0; v < n; v++) {
+					const float s0 = stc[v][0], t0 = stc[v][1];
+					stc[v][0] = s0 * m00 + t0 * m10 + tx;
+					stc[v][1] = s0 * m01 + t0 * m11 + ty;
+				}
+			}
+		}
+		for (v = 0; v < n; v++) {
+			tess.texCoords[first + v][b][0] = stc[v][0];
+			tess.texCoords[first + v][b][1] = stc[v][1];
+		}
+	}
+}
+#endif
+
 void RB_RenderSpriteSurfList(drawSurf_t* drawSurfs, int numDrawSurfs) {
 	shader_t	*shader;
 	shader_t	*oldShader;
@@ -935,11 +1219,24 @@ void RB_RenderSpriteSurfList(drawSurf_t* drawSurfs, int numDrawSurfs) {
 		shader = tr.sortedShaders[((refSprite_t*)drawSurf->surface)->shaderNum];
 		depthRange = (((refSprite_t*)drawSurf->surface)->renderfx & RF_DEPTHHACK) != 0;
 
+#ifdef __vita__
+		const qboolean vitaBake = RB_VitaSpriteBakeable(shader);
+		const qboolean newDraw  = vitaBake ? !g_vitaBakedTexCoords || !RB_VitaSpritesCompatible(oldShader, shader)
+			: (shader != oldShader || (oldShader->flags & RF_THIRD_PERSON) != 0) && !shader->entityMergable;
+		if (r_vita_perflog && r_vita_perflog->integer) {
+			RB_VitaSpriteCount(shader, newDraw);
+		}
+        if (newDraw)
+#else
         if ((shader != oldShader || (oldShader->flags & RF_THIRD_PERSON) != 0) && !shader->entityMergable)
+#endif
         {
 			if (oldShader) {
 				RB_EndSurface();
 			}
+#ifdef __vita__
+			g_vitaBakedTexCoords = vitaBake;
+#endif
 
             RB_BeginSurface(shader);
             oldShader = shader;
@@ -961,13 +1258,30 @@ void RB_RenderSpriteSurfList(drawSurf_t* drawSurfs, int numDrawSurfs) {
         backEnd.shaderStartTime = ((refSprite_t*)drawSurf->surface)->shaderTime;
 
         // add the triangles for this surface
+#ifdef __vita__
+		{
+			const int first = tess.numVertexes;
+			rb_surfaceTable[*drawSurf->surface](drawSurf->surface);
+			if (g_vitaBakedTexCoords) {
+				RB_VitaBakeSpriteTexCoords(shader, tess.numVertexes < first ? 0 : first,
+					backEnd.refdef.floatTime - backEnd.shaderStartTime);
+			}
+		}
+#else
         rb_surfaceTable[*drawSurf->surface](drawSurf->surface);
+#endif
 	}
 
 	if (oldShader) {
 		RB_EndSurface();
 	}
+#ifdef __vita__
+	g_vitaBakedTexCoords = qfalse;
+#endif
 
+#ifdef __vita__
+	if (r_vita_perflog && r_vita_perflog->integer) RB_VitaSpriteReport();
+#endif
     // go back to the world modelview matrix
     qglLoadMatrixf(backEnd.viewParms.world.modelMatrix);
 	// go back to the previous depth range
@@ -1070,6 +1384,9 @@ void RE_StretchRaw (int x, int y, int w, int h, int cols, int rows, int componen
 }
 
 void RE_UploadCinematic (int w, int h, int cols, int rows, const byte *data, int client, qboolean dirty) {
+	// GL upload on this thread.
+	R_SyncRenderThread();
+
 
 	GL_Bind( &tr.scratchImage[client] );
 
@@ -1231,7 +1548,15 @@ const void	*RB_DrawSurfs( const void *data ) {
 	backEnd.viewParms = cmd->viewParms;
 
 	RB_SetupFog();
+#ifdef __vita__
+	{
+		VP_FBEGIN( vpList );
+		RB_RenderDrawSurfList( cmd->drawSurfs, cmd->numDrawSurfs );
+		vp_rt[VPR_LIST] += VP_FNow() - vpList;
+	}
+#else
 	RB_RenderDrawSurfList( cmd->drawSurfs, cmd->numDrawSurfs );
+#endif
 
 	return (const void *)(cmd + 1);
 }
@@ -1425,15 +1750,81 @@ const void	*RB_SwapBuffers( const void *data ) {
 	}
 
 
+#ifndef __vita__
+	// On the Vita this ran on every frame with no 3D view (menus, loading screens): a
+	// glFinish ends vitaGL's GXM scene and waits for the GPU to drain. vglSwapBuffers
+	// already paces the frames (r_vita_finish 1 brings a wait back, after the swap).
 	if ( !glState.finishCalled ) {
 		qglFinish();
 	}
+#endif
 
 	GLimp_LogComment( "***************** RB_SwapBuffers *****************\n\n\n" );
 
+#ifdef __vita__
+	{
+		extern void RB_VitaDrawCheckFrame(void);
+		RB_VitaDrawCheckFrame();
+	}
+	{
+		// VGL-POOL: vitaGL's per-frame circular vertex/uniform pool (this build
+		// rotates circular_data_pool[vgl_circular_idx] on every vglSwapBuffers).
+		// Log which slot each frame used, how much it filled and its capacity.
+		extern unsigned char *circular_data_pool[5], *circular_data_pool_ptr[5], *circular_data_pool_limit[5];
+		extern int vgl_circular_idx;
+		static int n, maxUsed, overflows, seq[8], seqN, maxImm, immCap;
+		int idx  = vgl_circular_idx;
+		int used = 0, cap = 0;
+		if (idx >= 0 && idx < 5 && circular_data_pool[idx]) {
+			used = (int)(circular_data_pool_ptr[idx] - circular_data_pool[idx]);
+			cap  = (int)(circular_data_pool_limit[idx] - circular_data_pool[idx]);
+		}
+		if (used > maxUsed) maxUsed = used;
+		{
+			// Immediate-mode (glBegin/glEnd) data: glVertex* writes at legacy_pool_ptr with
+			// no bounds check into a legacy_pool_size block reserved per frame.
+			extern unsigned char *legacy_pool, *legacy_pool_ptr;
+			extern unsigned int legacy_pool_size;
+			int imm = (int)(legacy_pool_ptr - legacy_pool);
+			if (imm > maxImm) maxImm = imm;
+			immCap = (int)legacy_pool_size;
+		}
+		if (used > cap) overflows++;
+		if (seqN < 8) seq[seqN++] = idx;
+		if (++n >= 60 && vp_on) {
+			ri.Printf(PRINT_ALL, "VGL-POOL: slots %d%d%d%d%d%d%d%d | max used %d KB / cap %d KB | overflow frames %d/60 | immediate max %d KB / %d KB\n",
+				seq[0], seq[1], seq[2], seq[3], seq[4], seq[5], seq[6], seq[7],
+				maxUsed / 1024, cap / 1024, overflows, maxImm / 1024, immCap / 1024);
+			n = maxUsed = overflows = seqN = maxImm = 0;
+		}
+	}
+#endif
 	GLimp_EndFrame();
+#ifdef __vita__
+	{
+		// Diagnostic: wait for the GPU to finish the frame just submitted, so no
+		// vitaGL per-frame pool can be reused while the GPU still reads it.
+		static cvar_t *r_vita_finish;
+		if (!r_vita_finish) {
+			r_vita_finish = ri.Cvar_Get("r_vita_finish", "0", 0);
+		}
+		if (r_vita_finish->integer) {
+			qglFinish();
+		}
+	}
+	// glState belongs to the backend: RE_BeginFrame used to reset this from the front
+	// end, i.e. while the render thread was still drawing the previous frame, so the
+	// check above usually saw qfalse and called glFinish, stalling ~14 ms a frame
+	// waiting for the GPU to drain. Reset it here for the next frame instead.
+	glState.finishCalled = qfalse;
+#endif
 
 	backEnd.in2D = qfalse;
+
+#ifdef __vita__
+	R_VitaGpuSkin_EndFrame();
+	R_VitaQgl_Frame();
+#endif
 
 	return (const void *)(cmd + 1);
 }
@@ -1454,6 +1845,10 @@ void RB_ExecuteRenderCommands( const void *data ) {
 	while ( 1 ) {
 		data = PADP(data, sizeof(void *));
 
+#ifdef __vita__
+		const int vpCmd = *(const int *)data;
+		VP_FBEGIN( vpCmdT );
+#endif
 		switch ( *(const int *)data ) {
 		case RC_SET_COLOR:
 			data = RB_SetColor( data );
@@ -1485,6 +1880,14 @@ void RB_ExecuteRenderCommands( const void *data ) {
 		case RC_CLEARDEPTH:
 			data = RB_ClearDepth(data);
 			break;
+#ifdef R_QUEUE_2D
+		case RC_DRAW_2D:
+			data = RB_Draw2D(data);
+			break;
+		case RC_UPLOAD_DLIGHTS:
+			data = RB_UploadDlightsCmd(data);
+			break;
+#endif
 		case RC_END_OF_LIST:
 		default:
 			// stop rendering
@@ -1492,6 +1895,24 @@ void RB_ExecuteRenderCommands( const void *data ) {
 			backEnd.pc.msec = t2 - t1;
 			return;
 		}
+#ifdef __vita__
+		{
+			int vpSlot;
+			switch ( vpCmd ) {
+			case RC_DRAW_SURFS:		vpSlot = VPR_SURFS; break;
+			case RC_SPRITE_SURFS:	vpSlot = VPR_SPRITES; break;
+			case RC_SET_COLOR:
+			case RC_STRETCH_PIC:
+			case RC_DRAW_2D:		vpSlot = VPR_2D; break;
+			case RC_SWAP_BUFFERS:	vpSlot = VPR_SWAP; break;
+			case RC_UPLOAD_DLIGHTS:	vpSlot = VPR_DLIGHTS; break;
+			default:				vpSlot = VPR_OTHER; break;
+			}
+			vp_rt[vpSlot] += VP_FNow() - vpCmdT;
+			vp_curType = VPR_NSURF;
+			R_VitaGpuSkin_Unbind();
+		}
+#endif
 	}
 
 }

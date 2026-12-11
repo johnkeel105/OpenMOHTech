@@ -53,6 +53,8 @@ R_ToggleSmpFrame
 */
 void R_InitNextFrame( void ) {
 	backEndData->commands.used = 0;
+	backEndData->numSkelBones = 0;
+	backEndData->numMorphs = 0;
 
 	r_firstSceneDrawSurf = 0;
 	r_firstSceneSpriteSurf = 0;
@@ -164,6 +166,13 @@ void R_AddTerrainMarkSurfaces(void) {
     for (j = 0; j < tr.refdef.numTerMarks; j++)
     {
         terMark = &tr.refdef.terMarks[j];
+
+        // Fit the mark to the terrain here, on the front end that owns the terrain's
+        // vertex pools, rather than in RB_SurfaceMarkFragment.
+        if (terMark->iIndex > 0
+            && !R_TerrainHeightForPoly(&tr.world->terraPatches[terMark->iIndex - 1], terMark->verts, terMark->numVerts)) {
+            continue;
+        }
 
         shader = R_GetShaderByHandle(terMark->surfaceType);
         terMark->surfaceType = SF_MARK_FRAG;
@@ -304,6 +313,7 @@ RE_AddDynamicLightToScene
 */
 void RE_AddDynamicLightToScene( const vec3_t org, float intensity, float r, float g, float b, int type ) {
 	dlight_t	*dl;
+
 
 	if ( !tr.registered ) {
 		return;
@@ -453,6 +463,7 @@ void RE_RenderScene( const refdef_t *fd ) {
 	}
 
 	startTime = ri.Milliseconds();
+	VP_FBEGIN( vpScene );
 
 	if (!tr.world && !( fd->rdflags & RDF_NOWORLDMODEL ) ) {
 		ri.Error (ERR_DROP, "R_RenderScene: NULL worldmodel");
@@ -463,9 +474,12 @@ void RE_RenderScene( const refdef_t *fd ) {
 	}
 
 	R_VisDebug();
-	TIKI_Reset_Caches();
-
-	backEnd.in2D = qfalse;
+	// The skeleton caches are reset per frame (R_InitNextFrame), not per scene: with
+	// queued rendering several scenes share one frame's command list, and a reset here
+	// overwrote the bones of scenes still waiting to be drawn.
+#ifndef R_QUEUE_2D
+	backEnd.in2D = qfalse;	// the backend does this itself in RB_BeginDrawingView
+#endif
 	tr.refdef.x = fd->x;
 	tr.refdef.y = fd->y;
 	tr.refdef.width = fd->width;
@@ -542,6 +556,18 @@ void RE_RenderScene( const refdef_t *fd ) {
 	if (r_vertexLight->integer == 1 ) {
 		tr.refdef.num_dlights = 0;
 	}
+#ifdef __vita__
+	{
+		// The perf menu's "Dynamic Lights" (r_dynamiclight) was only read by the UI.
+		static cvar_t *r_dynamiclight_vita;
+		if (!r_dynamiclight_vita) {
+			r_dynamiclight_vita = ri.Cvar_Get("r_dynamiclight", "1", CVAR_ARCHIVE);
+		}
+		if (!r_dynamiclight_vita->integer) {
+			tr.refdef.num_dlights = 0;
+		}
+	}
+#endif
 
 	// a single frame may have multiple scenes draw inside it --
 	// a 3D game view, 3D status bar renderings, 3D menus, etc.
@@ -646,4 +672,5 @@ void RE_RenderScene( const refdef_t *fd ) {
 	r_firstScenePoly = r_numpolys;
 
 	tr.frontEndMsec += ri.Milliseconds() - startTime;
+	VP_END( VP_SCENE, vpScene );
 }

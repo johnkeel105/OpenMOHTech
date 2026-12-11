@@ -29,7 +29,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define MAX_DISTINCT_STATIC_MODELS 1000
 
 int             g_nStaticSurfaces;
-staticSurface_t g_staticSurfaces[MAX_STATIC_MODELS_SURFS];
+// One set per frame slot (tr.smpFrame): the queued draw surfaces point into it, and with
+// the render thread the backend still draws the previous frame's static models while the
+// front end refills this array for the next one (it is reset in RE_BeginFrame).
+staticSurface_t g_staticSurfaces[2][MAX_STATIC_MODELS_SURFS];
 qboolean        g_bInfostaticmodels = qfalse;
 
 /*
@@ -220,6 +223,9 @@ void R_InitStaticModels(void)
     tr.refdef.staticModels       = tr.world->staticModels;
     tr.refdef.numStaticModelData = tr.world->numStaticModelData;
     tr.refdef.staticModelData    = tr.world->staticModelData;
+#ifdef __vita__
+    R_VitaStaticVBO_Build();
+#endif
 }
 
 /*
@@ -325,16 +331,35 @@ void R_AddStaticModelSurfaces(void)
         tr.currentEntityNum = i;
         tr.shiftedEntityNum = i << QSORT_ENTITYNUM_SHIFT;
 
+#ifndef __vita__
         R_RotateForStaticModel(SM, &tr.viewParms, &tr.ori);
+#endif
 
         ofsStaticData = 0;
 
         // get the world position
         tiki_scale = tiki->load_scale * SM->scale;
         VectorScale(tiki->load_origin, tiki_scale, tiki_localorigin);
+#ifdef __vita__
+        // Most static models are off screen: the world position is cached and the
+        // model matrix is built only for the ones that pass the sphere cull.
+        if (!SM->vitaHasWorldOrigin) {
+            R_RotateForStaticModel(SM, &tr.viewParms, &tr.ori);
+            R_LocalPointToWorld(tiki_localorigin, SM->vitaWorldOrigin);
+            SM->vitaHasWorldOrigin = qtrue;
+        }
+        VectorCopy(SM->vitaWorldOrigin, tiki_worldorigin);
+#else
         R_LocalPointToWorld(tiki_localorigin, tiki_worldorigin);
+#endif
 
         iRadiusCull = R_CullPointAndRadius(tiki_worldorigin, SM->cull_radius);
+#ifdef __vita__
+        if (iRadiusCull == CULL_OUT && !(r_showcull->integer & 8)) {
+            continue;
+        }
+        R_RotateForStaticModel(SM, &tr.viewParms, &tr.ori);
+#endif
 
         if (r_showcull->integer & 8) {
             switch (iRadiusCull) {
@@ -350,6 +375,11 @@ void R_AddStaticModelSurfaces(void)
         if (iRadiusCull != CULL_OUT
             && (iRadiusCull != CULL_CLIP || R_CullStaticModel(SM->tiki, tiki_scale, tiki_localorigin) != CULL_OUT)) {
             dtikisurface_t *dsurf;
+#ifdef __vita__
+            int vboEntry = R_VitaStaticVBO_FirstEntry(i);
+#else
+            int vboEntry = -1;
+#endif
 
             if (tr.viewParms.isPortal) {
                 SM->lodpercentage[1] = R_CalcLod(tiki_worldorigin, SM->cull_radius / SM->scale);
@@ -388,11 +418,13 @@ void R_AddStaticModelSurfaces(void)
                         continue;
                     }
 
-                    s_surface                = &g_staticSurfaces[g_nStaticSurfaces++];
+                    s_surface                = &g_staticSurfaces[tr.smpFrame][g_nStaticSurfaces++];
                     s_surface->ident         = SF_TIKI_STATIC;
                     s_surface->ofsStaticData = ofsStaticData;
                     s_surface->surface       = surface;
                     s_surface->meshNum       = mesh;
+                    s_surface->lodpercentage = SM->lodpercentage[0];
+                    s_surface->vitaVboEntry  = vboEntry >= 0 ? vboEntry + (int)(dsurf - tiki->surfaces) : -1;
 
                     shader = tr.shaders[dsurf->hShader[0]];
 

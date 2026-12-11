@@ -26,6 +26,183 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../server/server.h"
 #include "snd_codec.h"
 
+#ifdef __vita__
+#    include <psp2/kernel/threadmgr.h>
+#    include <pthread.h>
+#    include <atomic>
+#    include <deque>
+
+/*
+ * Async stream decoding (Vita).
+ *
+ * update_stream() used to decode a whole MAX_BUFFER_SAMPLES chunk of MP3 on the main
+ * thread whenever a streamed channel (music, amb_stereo) needed a refill: ~29 ms per chunk
+ * on the Cortex-A9, i.e. the 0/29/58 ms "snd" spikes in CL-PROF. The main thread is the
+ * only busy core, so hand the decode to a worker and just queue the finished PCM.
+ *
+ * Only S_CodecReadStream runs on the worker. The owning channel never touches the stream
+ * while its job is pending (see S_StreamJob_Wait), and the MP3 codec's pcm buffer is
+ * pre-sized at open so the read path doesn't Z_Malloc.
+ */
+enum {
+    STREAM_JOB_IDLE,
+    STREAM_JOB_PENDING,
+    STREAM_JOB_DONE
+};
+
+enum {
+    STREAM_JOB_DECODE,  // decode the next chunk of an open stream
+    STREAM_JOB_OPEN     // open a stream (S_CodecLoad) and decode its first chunk
+};
+
+struct stream_decode_job_t {
+    std::atomic<int> state;
+    int              kind;
+    char             name[MAX_QPATH];
+    snd_stream_t    *stream;
+    int              bytesToRead;
+    int              bytesRead;
+    char             data[MAX_BUFFER_SAMPLES * 2 * 2];
+};
+
+static pthread_mutex_t                   s_streamJobMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t                    s_streamJobCond  = PTHREAD_COND_INITIALIZER;
+static std::deque<stream_decode_job_t *> s_streamJobs;
+static bool                              s_streamWorkerStarted;
+
+// Generic jobs (S_VitaIoSubmit): e.g. deferred save-file writes from files.cpp.
+struct io_func_job_t {
+    void (*fn)(void *);
+    void *arg;
+};
+static std::deque<io_func_job_t> s_ioFuncJobs;
+static std::atomic<int>          s_ioFuncJobsInFlight;
+
+static void *S_StreamWorker(void *)
+{
+    // Engine code run here (S_CodecLoad -> FS/Z_Malloc/Com_Printf) checks this to use
+    // its I/O-thread paths (own file handle range, locked zone lists, boot.log prints).
+    Com_VitaSetIoThread();
+
+    for (;;) {
+        stream_decode_job_t *job;
+
+        pthread_mutex_lock(&s_streamJobMutex);
+        while (s_streamJobs.empty() && s_ioFuncJobs.empty()) {
+            pthread_cond_wait(&s_streamJobCond, &s_streamJobMutex);
+        }
+        if (!s_ioFuncJobs.empty()) {
+            io_func_job_t fj = s_ioFuncJobs.front();
+            s_ioFuncJobs.pop_front();
+            pthread_mutex_unlock(&s_streamJobMutex);
+
+            fj.fn(fj.arg);
+            s_ioFuncJobsInFlight.fetch_sub(1, std::memory_order_release);
+            continue;
+        }
+        job = s_streamJobs.front();
+        s_streamJobs.pop_front();
+        pthread_mutex_unlock(&s_streamJobMutex);
+
+        if (job->kind == STREAM_JOB_OPEN) {
+            // Opening a file costs 10-30 ms per sound on the memory card (hardware
+            // SND-SLOW), and several dialogue lines often start in the same frame.
+            job->stream    = (snd_stream_t *)S_CodecLoad(job->name, NULL);
+            job->bytesRead = 0;
+            if (job->stream) {
+                job->bytesToRead = Q_min(MAX_BUFFER_SAMPLES * job->stream->info.width * job->stream->info.channels,
+                                         (int)sizeof(job->data));
+                job->bytesRead   = S_CodecReadStream(job->stream, job->bytesToRead, job->data);
+            }
+        } else {
+            job->bytesRead = S_CodecReadStream(job->stream, job->bytesToRead, job->data);
+        }
+        job->state.store(STREAM_JOB_DONE, std::memory_order_release);
+    }
+    return NULL;
+}
+
+static void S_StreamJob_Enqueue(stream_decode_job_t *job);
+
+static void S_StreamJob_Submit(stream_decode_job_t *job, snd_stream_t *stream, int bytesToRead)
+{
+    job->kind        = STREAM_JOB_DECODE;
+    job->stream      = stream;
+    job->bytesToRead = bytesToRead;
+    job->bytesRead   = 0;
+    S_StreamJob_Enqueue(job);
+}
+
+static void S_StreamJob_SubmitOpen(stream_decode_job_t *job, const char *name)
+{
+    job->kind = STREAM_JOB_OPEN;
+    Q_strncpyz(job->name, name, sizeof(job->name));
+    job->stream      = NULL;
+    job->bytesToRead = 0;
+    job->bytesRead   = 0;
+    S_StreamJob_Enqueue(job);
+}
+
+static void S_StreamWorker_Start()
+{
+    if (!s_streamWorkerStarted) {
+        pthread_t      thread;
+        pthread_attr_t attr;
+
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 256 * 1024);
+        pthread_create(&thread, &attr, S_StreamWorker, NULL);
+        pthread_attr_destroy(&attr);
+        s_streamWorkerStarted = true;
+    }
+}
+
+void S_VitaIoSubmit(void (*fn)(void *), void *arg)
+{
+    S_StreamWorker_Start();
+
+    s_ioFuncJobsInFlight.fetch_add(1, std::memory_order_relaxed);
+    pthread_mutex_lock(&s_streamJobMutex);
+    s_ioFuncJobs.push_back({fn, arg});
+    pthread_cond_signal(&s_streamJobCond);
+    pthread_mutex_unlock(&s_streamJobMutex);
+}
+
+void S_VitaIoWaitIdle(void)
+{
+    // Bounded: never hang shutdown on a stuck memory card.
+    for (int i = 0; i < 3000 && s_ioFuncJobsInFlight.load(std::memory_order_acquire) > 0; i++) {
+        sceKernelDelayThread(1000);
+    }
+}
+
+static void S_StreamJob_Enqueue(stream_decode_job_t *job)
+{
+    S_StreamWorker_Start();
+
+    job->state.store(STREAM_JOB_PENDING, std::memory_order_relaxed);
+
+    pthread_mutex_lock(&s_streamJobMutex);
+    s_streamJobs.push_back(job);
+    pthread_cond_signal(&s_streamJobCond);
+    pthread_mutex_unlock(&s_streamJobMutex);
+}
+
+// Block until the job's stream is no longer in use by the worker, then drop any result.
+static void S_StreamJob_Wait(stream_decode_job_t *job)
+{
+    if (!job) {
+        return;
+    }
+    while (job->state.load(std::memory_order_acquire) == STREAM_JOB_PENDING) {
+        // A real sleep, not sched_yield(): a higher-priority main thread spinning on
+        // yield may never let the worker run on the Vita's scheduler.
+        sceKernelDelayThread(100);
+    }
+    job->state.store(STREAM_JOB_IDLE, std::memory_order_relaxed);
+}
+#endif
+
 typedef struct {
     const char *funcname;
     void      **funcptr;
@@ -548,6 +725,11 @@ static bool S_OPENAL_InitChannel(int idx, openal_channel *chan)
     chan->fade_time       = 0;
     chan->fade_start_time = 0;
     chan->song_number     = 0;
+#ifdef __vita__
+    chan->pendingOpen     = false;
+    chan->pendingPlay     = false;
+    chan->pendingPaused   = false;
+#endif
 
     qalGenSources(1, &chan->source);
     alDieIfError();
@@ -2972,6 +3154,14 @@ openal_channel::play
 */
 void openal_channel::play()
 {
+#ifdef __vita__
+    if (pendingOpen) {
+        // Nothing is queued yet: applied when the I/O worker's open finishes.
+        pendingPlay   = true;
+        pendingPaused = false;
+        return;
+    }
+#endif
     qalSourcePlay(source);
     alDieIfError();
 }
@@ -3012,6 +3202,12 @@ openal_channel::pause
 */
 void openal_channel::pause()
 {
+#ifdef __vita__
+    if (pendingOpen) {
+        pendingPaused = true;
+        return;
+    }
+#endif
     qalSourcePause(source);
     alDieIfError();
 }
@@ -3411,6 +3607,18 @@ openal_channel::sample_status
 U32 openal_channel::sample_status()
 {
     ALint retval;
+
+#ifdef __vita__
+    if (pendingOpen) {
+        // A 2D stream still opening on the I/O worker: its AL source is empty, so report
+        // the state the caller asked for. Never "stopped": the channel must not be
+        // treated as finished and recycled (see two_d_stream::set_sfx / queue_stream).
+        if (pendingPaused) {
+            return AL_PAUSED;
+        }
+        return pendingPlay ? AL_PLAYING : AL_INITIAL;
+    }
+#endif
 
     qalGetSourcei(source, AL_SOURCE_STATE, &retval);
     alDieIfError();
@@ -3983,7 +4191,11 @@ qboolean MUSIC_PlaySong(const char *alias)
         MUSIC_StopChannel(channel_to_play_on);
     }
 
+#ifdef __vita__
+    if (!song_channel->queue_stream(song->path, true)) {
+#else
     if (!song_channel->queue_stream(song->path)) {
+#endif
         Com_DPrintf("Could not start music file '%s'!", song->path);
         return false;
     }
@@ -4160,7 +4372,11 @@ void S_TriggeredMusic_SetupHandle(const char *pszName, int iLoopCount, int iOffs
 
     pszFilename = FS_BuildOSPath(Cvar_VariableString("fs_basepath"), FS_Gamedir(), pszRealName);
 
+#ifdef __vita__
+    if (!openal.chan_trig_music.queue_stream(pszRealName, true)) {
+#else
     if (!openal.chan_trig_music.queue_stream(pszRealName)) {
+#endif
         S_OPENAL_InitChannel(SOUNDSYSTEM_CHANNEL_TRIGGER_MUSIC_ID, &openal.chan_trig_music);
         Com_DPrintf("Could not start triggered music '%s'\n", pszName);
         return;
@@ -4452,10 +4668,11 @@ openal_channel_two_d_stream::set_sfx
 */
 bool openal_channel_two_d_stream::set_sfx(sfx_t *pSfx)
 {
+#ifndef __vita__
     snd_stream_t *stream;
     unsigned int  bytesToRead, bytesRead;
-    ALint         freq = 0;
     char          rawData[MAX_BUFFER_SAMPLES * 2 * 2];
+#endif
 
     stop();
 
@@ -4464,13 +4681,86 @@ bool openal_channel_two_d_stream::set_sfx(sfx_t *pSfx)
     this->pSfx = pSfx;
     Q_strncpyz(this->fileName, pSfx->name, sizeof(this->fileName));
 
+#if defined(__SWITCH__) || defined(__vita__)
+    /* Negative cache: a prior load of this sfx already failed (missing file —
+     * e.g. m5l1's rain ambients, which simply aren't in the game data). The
+     * looping ambient re-calls set_sfx every frame; without this guard the
+     * failed disk-open + codec-init repeats forever and freezes the level.
+     * Bail fast once the sfx is known-bad. */
+    if (pSfx->iFlags & SFX_FLAG_DEFAULT_SOUND) {
+        return false;
+    }
+#endif
+
+    /* PERF (2026-05-18): if a previous play of this sfx finished
+     * within one chunk (short sound: pain, hit, weapon), the entire
+     * decoded PCM lives in pSfx->cachedStreamBuffer. Reuse it and
+     * skip the disk-open + codec-init that sample profile showed
+     * eats ~7-8 ms per call. Damage events fire 2-3 sounds back-to-
+     * back so this turns a 25 ms lag spike into ~0. */
+    if (pSfx->cachedStreamBuffer && qalIsBuffer(pSfx->cachedStreamBuffer)) {
+        qalSourceStop(source);
+        alDieIfError();
+        // Detach whatever the previous sound left queued: a cached (non-streaming) sound
+        // is never unqueued by clear_stream, so without this the new buffer queues BEHIND
+        // it and the old sound replays first (repeated pain/hit sounds).
+        qalSourcei(source, AL_BUFFER, 0);
+        alDieIfError();
+        qalSourceQueueBuffers(source, 1, &pSfx->cachedStreamBuffer);
+        alDieIfError();
+        iBaseRate  = pSfx->cachedStreamRate;
+        streaming  = false;
+        streamNextOffset = 0;
+        /* Mark these slot AL buffers as not-yet-allocated so update_()
+         * won't try to refill them via S_CodecReadStream. */
+        return true;
+    }
+
+#ifdef __vita__
+    /* Open on the I/O worker: the channel reports itself playing (sample_status) until
+     * update() finishes the open on the main thread. The caller's play() on the still
+     * empty source is re-issued then. */
+    if (!decodeJob) {
+        decodeJob = new stream_decode_job_t();
+        decodeJob->state.store(STREAM_JOB_IDLE, std::memory_order_relaxed);
+    }
+    pendingOpen      = true;
+    pendingPlay      = true; // callers play() right away; finish_open plays it
+    pendingPaused    = false;
+    pendingQueue     = false;
+    pendingHasOffset = false;
+    S_StreamJob_SubmitOpen(decodeJob, pSfx->name);
+    return true;
+#else
     streamHandle = S_CodecLoad(pSfx->name, NULL);
     if (!streamHandle) {
         Com_DPrintf("OpenAL: Failed to load sound file.\n");
+#if defined(__SWITCH__)
+        /* Mark known-bad so the looping ambient stops retrying the missing
+         * file every frame (see negative-cache guard at the top). */
+        pSfx->iFlags |= SFX_FLAG_DEFAULT_SOUND;
+#endif
         return false;
     }
 
-    stream              = (snd_stream_t *)streamHandle;
+    stream      = (snd_stream_t *)streamHandle;
+    bytesToRead = Q_min(MAX_BUFFER_SAMPLES * stream->info.width * stream->info.channels, sizeof(rawData));
+    bytesRead   = S_CodecReadStream(stream, bytesToRead, rawData);
+    return finish_open(stream, rawData, bytesRead, bytesToRead);
+#endif
+}
+
+/*
+==============
+openal_channel_two_d_stream::finish_open
+
+Everything set_sfx does once the stream is open and its first chunk decoded
+(synchronously, or on Vita when the I/O worker's open job completes).
+==============
+*/
+bool openal_channel_two_d_stream::finish_open(snd_stream_t *stream, const char *pcm, unsigned int bytesRead, unsigned int bytesToRead)
+{
+    streamHandle        = stream;
     pSfx->info.channels = stream->info.channels;
     pSfx->info.dataofs  = stream->info.dataofs;
     pSfx->info.datasize = stream->info.size;
@@ -4488,22 +4778,24 @@ bool openal_channel_two_d_stream::set_sfx(sfx_t *pSfx)
         );
 
         S_CodecCloseStream(stream);
+        streamHandle = NULL;
         return false;
     }
 
     qalSourceStop(source);
     alDieIfError();
+    // Same as the cached path in set_sfx: drop buffers a previous sound left queued.
+    qalSourcei(source, AL_BUFFER, 0);
+    alDieIfError();
 
     qalGenBuffers(MAX_STREAM_BUFFERS, buffers);
     alDieIfError();
 
-    // Read a smaller sample
-    bytesToRead      = Q_min(MAX_BUFFER_SAMPLES * stream->info.width * stream->info.channels, sizeof(rawData));
-    bytesRead        = S_CodecReadStream(stream, bytesToRead, rawData);
     streamNextOffset = bytesRead;
     if (!bytesRead) {
         // Valid stream but no data?
         S_CodecCloseStream(stream);
+        streamHandle = NULL;
         return true;
     }
 
@@ -4514,13 +4806,36 @@ bool openal_channel_two_d_stream::set_sfx(sfx_t *pSfx)
     }
 #endif
 
-    qalBufferData(buffers[currentBuf], pSfx->info.format, rawData, bytesRead, stream->info.rate);
+    qalBufferData(buffers[currentBuf], pSfx->info.format, pcm, bytesRead, stream->info.rate);
     alDieIfError();
 
     qalSourceQueueBuffers(source, 1, &buffers[currentBuf]);
     alDieIfError();
 
     iBaseRate  = stream->info.rate;
+
+    /* PERF (2026-05-18): if first read returned LESS than asked,
+     * the entire sound fit in this one buffer. Clone the AL buffer
+     * to the sfx so the next play can reuse it without reopening.
+     * Don't try to cache long streams (music) — they'd waste VRAM
+     * and the codec would still be needed for continuation. */
+    if (bytesRead < bytesToRead) {
+        unsigned int newBuf = 0;
+        qalGenBuffers(1, &newBuf);
+        alDieIfError();
+        qalBufferData(newBuf, pSfx->info.format, pcm, bytesRead, stream->info.rate);
+        alDieIfError();
+        pSfx->cachedStreamBuffer = newBuf;
+        pSfx->cachedStreamRate   = stream->info.rate;
+        pSfx->cachedStreamALFormat = pSfx->info.format;
+        /* Close the codec stream — we don't need to read more. */
+        S_CodecCloseStream(stream);
+        streamHandle = NULL;
+        streaming    = false;
+        currentBuf   = (currentBuf + 1) % MAX_STREAM_BUFFERS;
+        return true;
+    }
+
     currentBuf = (currentBuf + 1) % MAX_STREAM_BUFFERS;
     streaming  = true;
 
@@ -4556,6 +4871,16 @@ openal_channel_two_d_stream::openal_channel_two_d_stream()
     sampleLooped     = 0;
     streamNextOffset = 0;
     streaming        = false;
+#ifdef __vita__
+    decodeJob         = NULL;
+    pendingOpen       = false;
+    pendingPlay       = false;
+    pendingPaused     = false;
+    pendingQueue      = false;
+    pendingHasOffset  = false;
+    pendingOffset     = 0;
+    loopReopenPending = false;
+#endif
 }
 
 /*
@@ -4566,6 +4891,11 @@ openal_channel_two_d_stream::openal_channel_two_d_stream
 openal_channel_two_d_stream::~openal_channel_two_d_stream()
 {
     clear_stream();
+#ifdef __vita__
+    S_StreamJob_Wait(decodeJob);
+    delete decodeJob;
+    decodeJob = NULL;
+#endif
 }
 
 /*
@@ -4575,6 +4905,95 @@ openal_channel_two_d_stream::update
 */
 void openal_channel_two_d_stream::update()
 {
+#ifdef __vita__
+    if (pendingOpen) {
+        if (!decodeJob || decodeJob->state.load(std::memory_order_acquire) != STREAM_JOB_DONE) {
+            return;
+        }
+        decodeJob->state.store(STREAM_JOB_IDLE, std::memory_order_relaxed);
+        pendingOpen = false;
+
+        snd_stream_t *opened = decodeJob->stream;
+        decodeJob->stream    = NULL;
+
+        if (pendingQueue) {
+            // Music (queue_stream): replay what the caller asked for meanwhile.
+            const bool wantPlay  = pendingPlay;
+            const bool wantPause = pendingPaused;
+
+            pendingQueue = false;
+            pendingPlay = pendingPaused = false;
+            if (!opened) {
+                Com_DPrintf("OpenAL: Could not open stream '%s'\n", fileName);
+                pendingHasOffset = false;
+                return;
+            }
+            finish_queue(opened, decodeJob->data, decodeJob->bytesRead);
+            if (pendingHasOffset) {
+                // Queued at the 22050 Hz placeholder rate (buffer_frequency while pending).
+                pendingHasOffset = false;
+                set_sample_offset((U32)((unsigned long long)pendingOffset * opened->info.rate / 22050));
+            }
+            if (wantPlay || wantPause) {
+                play();
+            }
+            if (wantPause) {
+                pause();
+            }
+            return;
+        }
+
+        pendingPlay = pendingPaused = false;
+        if (!opened) {
+            Com_DPrintf("OpenAL: Failed to load sound file.\n");
+            // Negative cache (see set_sfx): don't retry a missing file every frame.
+            pSfx->iFlags |= SFX_FLAG_DEFAULT_SOUND;
+            return;
+        }
+        if (finish_open(opened, decodeJob->data, decodeJob->bytesRead, decodeJob->bytesToRead)) {
+            play();
+        }
+        return;
+    }
+
+    if (loopReopenPending) {
+        // A looping stream reached its end and is re-opening on the worker.
+        if (decodeJob->state.load(std::memory_order_acquire) != STREAM_JOB_DONE) {
+            return;
+        }
+        decodeJob->state.store(STREAM_JOB_IDLE, std::memory_order_relaxed);
+        loopReopenPending = false;
+
+        snd_stream_t *opened = decodeJob->stream;
+        decodeJob->stream    = NULL;
+        if (!opened) {
+            clear_stream();
+            return;
+        }
+        streamHandle     = opened;
+        streamNextOffset = decodeJob->bytesRead;
+        if (!decodeJob->bytesRead) {
+            S_CodecCloseStream(opened);
+            streamHandle = NULL;
+            return;
+        }
+        qalBufferData(
+            buffers[currentBuf],
+            S_OPENAL_Format(opened->info.width, opened->info.channels),
+            decodeJob->data,
+            decodeJob->bytesRead,
+            opened->info.rate
+        );
+        alDieIfError();
+        qalSourceQueueBuffers(source, 1, &buffers[currentBuf]);
+        alDieIfError();
+        if (!is_playing()) {
+            play();
+        }
+        currentBuf = (currentBuf + 1) % MAX_STREAM_BUFFERS;
+        return;
+    }
+#endif
     snd_stream_t *stream = (snd_stream_t *)streamHandle;
     unsigned int  bytesToRead, bytesRead;
     ALuint        format;
@@ -4617,7 +5036,29 @@ void openal_channel_two_d_stream::update()
 
     format = S_OPENAL_Format(stream->info.width, stream->info.channels);
 
+#ifdef __vita__
+    const char *pcm = rawData;
+
+    if (!decodeJob) {
+        decodeJob = new stream_decode_job_t();
+        decodeJob->state.store(STREAM_JOB_IDLE, std::memory_order_relaxed);
+    }
+
+    switch (decodeJob->state.load(std::memory_order_acquire)) {
+    case STREAM_JOB_IDLE:
+        S_StreamJob_Submit(decodeJob, stream, bytesToRead);
+        return;
+    case STREAM_JOB_PENDING:
+        return;
+    default:
+        decodeJob->state.store(STREAM_JOB_IDLE, std::memory_order_relaxed);
+        bytesRead = decodeJob->bytesRead;
+        pcm       = decodeJob->data;
+        break;
+    }
+#else
     bytesRead = S_CodecReadStream(stream, bytesToRead, rawData);
+#endif
     streamNextOffset += bytesRead;
     if (!bytesRead) {
         S_CodecCloseStream(stream);
@@ -4632,6 +5073,14 @@ void openal_channel_two_d_stream::update()
         //
         // Looped, start again from the beginning
         //
+#ifdef __vita__
+        // Re-opening costs ~65 ms on the memory card: do it on the I/O worker. The
+        // buffers already queued keep playing meanwhile.
+        streamHandle      = NULL;
+        loopReopenPending = true;
+        S_StreamJob_SubmitOpen(decodeJob, this->fileName);
+        return;
+#endif
         streamHandle = S_CodecLoad(this->fileName, NULL);
         if (!streamHandle) {
             clear_stream();
@@ -4646,6 +5095,9 @@ void openal_channel_two_d_stream::update()
 
         bytesRead        = S_CodecReadStream(stream, bytesToRead, rawData);
         streamNextOffset = bytesRead;
+#ifdef __vita__
+        pcm = rawData;
+#endif
         if (!bytesRead) {
             S_CodecCloseStream(stream);
             streamHandle = NULL;
@@ -4660,7 +5112,11 @@ void openal_channel_two_d_stream::update()
     }
 #endif
 
+#ifdef __vita__
+    qalBufferData(buffers[currentBuf], format, pcm, bytesRead, stream->info.rate);
+#else
     qalBufferData(buffers[currentBuf], format, rawData, bytesRead, stream->info.rate);
+#endif
     alDieIfError();
 
     qalSourceQueueBuffers(source, 1, &buffers[currentBuf]);
@@ -4674,6 +5130,13 @@ void openal_channel_two_d_stream::update()
     }
 
     currentBuf = (currentBuf + 1) % MAX_STREAM_BUFFERS;
+
+#ifdef __vita__
+    // Prefetch the next chunk right away so it's ready before the queue drains.
+    if (numQueuedBuffers + 1 < MAX_STREAM_BUFFERS) {
+        S_StreamJob_Submit(decodeJob, stream, bytesToRead);
+    }
+#endif
 }
 
 /*
@@ -4733,6 +5196,7 @@ U32 openal_channel_two_d_stream::sample_offset()
     return offset * 8 / bitsPerSample;
 }
 
+
 /*
 ==============
 openal_channel_two_d_stream::buffer_frequency
@@ -4740,6 +5204,11 @@ openal_channel_two_d_stream::buffer_frequency
 */
 U32 openal_channel_two_d_stream::buffer_frequency() const
 {
+#ifdef __vita__
+    if (pendingOpen) {
+        return 22050; // no AL buffer yet; finish_open sets the real rate
+    }
+#endif
     unsigned int bufferId;
     ALint        freq = 0;
 
@@ -4767,9 +5236,31 @@ void openal_channel_two_d_stream::set_sample_offset(U32 offset)
     bool          bWasPlaying;
     char          rawData[MAX_BUFFER_SAMPLES * 2 * 2];
 
+#ifdef __vita__
+    if (pendingOpen) {
+        // Still opening on the I/O worker: applied by update() (see queue_stream).
+        pendingHasOffset = true;
+        pendingOffset    = offset;
+        return;
+    }
+#endif
+
     if (!streaming) {
         return;
     }
+
+#ifdef __vita__
+    // Any prefetched chunk is for the old position; drop it.
+    S_StreamJob_Wait(decodeJob);
+    if (loopReopenPending) {
+        // A loop re-open was in flight: seek from a fresh open instead.
+        if (decodeJob->stream) {
+            S_CodecCloseStream(decodeJob->stream);
+            decodeJob->stream = NULL;
+        }
+        loopReopenPending = false;
+    }
+#endif
 
     stream         = (snd_stream_t *)streamHandle;
     streamPosition = getCurrentStreamPosition();
@@ -4878,13 +5369,10 @@ void openal_channel_two_d_stream::set_sample_offset(U32 offset)
 openal_channel_two_d_stream::queue_stream
 ==============
 */
-bool openal_channel_two_d_stream::queue_stream(const char *fileName)
+bool openal_channel_two_d_stream::queue_stream(const char *fileName, bool async)
 {
     snd_stream_t *stream;
     unsigned int  bytesToRead, bytesRead;
-    ALint         freq   = 0;
-    ALuint        format = 0;
-    ALuint        old    = 0;
     char          rawData[MAX_BUFFER_SAMPLES * 2 * 2];
 
     // Store the filename so it can be looped later
@@ -4893,14 +5381,62 @@ bool openal_channel_two_d_stream::queue_stream(const char *fileName)
 
     sampleLoopCount = 1;
 
+#ifdef __vita__
+    if (async) {
+        // Opening a music MP3 costs ~65 ms on the memory card (SND-SLOW on hardware),
+        // a visible hitch whenever the music changes mid-level. The channel reports the
+        // state the caller asks for (play/pause/offset are deferred) until update()
+        // finishes the open.
+        if (!decodeJob) {
+            decodeJob = new stream_decode_job_t();
+            decodeJob->state.store(STREAM_JOB_IDLE, std::memory_order_relaxed);
+        }
+        pendingOpen      = true;
+        pendingQueue     = true;
+        pendingPlay      = false;
+        pendingPaused    = false;
+        pendingHasOffset = false;
+        S_StreamJob_SubmitOpen(decodeJob, this->fileName);
+        return true;
+    }
+#endif
+
     //
     // Load the file
     //
-    streamHandle = S_CodecLoad(this->fileName, NULL);
-    if (!streamHandle) {
+#ifdef __vita__
+    const int vitaQT0 = Sys_Milliseconds();
+#endif
+    stream = (snd_stream_t *)S_CodecLoad(this->fileName, NULL);
+#ifdef __vita__
+    if (Sys_Milliseconds() - vitaQT0 > 20) {
+        Com_Printf("SND-SLOW: queue_stream '%s' open=%d ms\n", this->fileName, Sys_Milliseconds() - vitaQT0);
+    }
+#endif
+    if (!stream) {
         return false;
     }
-    stream = (snd_stream_t *)streamHandle;
+
+    // Read a smaller sample
+    bytesToRead = Q_min(MAX_BUFFER_SAMPLES * stream->info.width * stream->info.channels, sizeof(rawData));
+    bytesRead   = S_CodecReadStream(stream, bytesToRead, rawData);
+
+    return finish_queue(stream, rawData, bytesRead);
+}
+
+/*
+==============
+openal_channel_two_d_stream::finish_queue
+
+The part of queue_stream after the stream is open and its first chunk decoded
+(synchronously, or on Vita when the I/O worker's open job completes).
+==============
+*/
+bool openal_channel_two_d_stream::finish_queue(snd_stream_t *stream, const char *pcm, unsigned int bytesRead)
+{
+    ALuint format;
+
+    streamHandle = stream;
 
     iStartTime = cl.serverTime;
     iEndTime   = (int)(cl.serverTime + (stream->info.samples / stream->info.rate * 1000.f));
@@ -4909,21 +5445,19 @@ bool openal_channel_two_d_stream::queue_stream(const char *fileName)
     if (!format) {
         Com_Printf(
             "OpenAL: Bad Wave file (%d channels, %d bits) [%s].\n",
-            pSfx->info.channels,
-            (int)(pSfx->info.width * 8.f),
-            pSfx->name
+            stream->info.channels,
+            stream->info.width * 8,
+            fileName
         );
 
         S_CodecCloseStream(stream);
+        streamHandle = NULL;
         return false;
     }
 
     qalGenBuffers(MAX_STREAM_BUFFERS, buffers);
     alDieIfError();
 
-    // Read a smaller sample
-    bytesToRead = Q_min(MAX_BUFFER_SAMPLES * stream->info.width * stream->info.channels, sizeof(rawData));
-    bytesRead   = S_CodecReadStream(stream, bytesToRead, rawData);
     if (!bytesRead) {
         // Valid stream but no data?
         return true;
@@ -4931,7 +5465,7 @@ bool openal_channel_two_d_stream::queue_stream(const char *fileName)
 
     streamNextOffset = bytesRead;
 
-    qalBufferData(buffers[currentBuf], format, rawData, bytesRead, stream->info.rate);
+    qalBufferData(buffers[currentBuf], format, pcm, bytesRead, stream->info.rate);
     alDieIfError();
 
     qalSourceQueueBuffers(source, 1, &buffers[currentBuf]);
@@ -4951,9 +5485,35 @@ openal_channel_two_d_stream::clear_stream
 */
 void openal_channel_two_d_stream::clear_stream()
 {
+#ifdef __vita__
+    if (pendingOpen) {
+        // Stopped before the I/O worker finished opening: wait for it, drop the result.
+        S_StreamJob_Wait(decodeJob);
+        if (decodeJob->stream) {
+            S_CodecCloseStream(decodeJob->stream);
+            decodeJob->stream = NULL;
+        }
+        pendingOpen      = false;
+        pendingPlay      = false;
+        pendingPaused    = false;
+        pendingQueue     = false;
+        pendingHasOffset = false;
+    }
+#endif
     if (!streaming) {
         return;
     }
+
+#ifdef __vita__
+    S_StreamJob_Wait(decodeJob);
+    if (loopReopenPending) {
+        if (decodeJob->stream) {
+            S_CodecCloseStream(decodeJob->stream);
+            decodeJob->stream = NULL;
+        }
+        loopReopenPending = false;
+    }
+#endif
 
     qalSourceStop(source);
     qalSourcei(source, AL_BUFFER, 0);

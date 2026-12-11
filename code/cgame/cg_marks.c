@@ -597,6 +597,75 @@ passed to the renderer.
 =================
 */
 
+#ifdef __vita__
+/*
+ * Shadow cache (Vita): entity shadows are temporary marks rebuilt every frame, i.e. the
+ * projected quad is clipped against the world's polygons for every shadowed entity every
+ * frame (14-29 ms of cgame time in m1l1 combat on hardware). An entity that doesn't move
+ * asks for the exact same mark as last frame, so reuse last frame's fragments. Only marks
+ * that land on the world or terrain (static) are cached; ones on inline models (doors,
+ * lifts) are rebuilt as before. Shadows are drawn without lighting, so nothing else in
+ * the result depends on the frame.
+ */
+#define SHADOW_CACHE_SIZE  256
+#define SHADOW_CACHE_FRAGS 8
+
+typedef struct {
+    qhandle_t markShader;
+    float     values[16];
+} shadowCacheKey_t;
+
+typedef struct {
+    shadowCacheKey_t key;
+    int              time;  // cg.time when last used; 0 = empty
+    int              numFragments;
+    int              iIndex[SHADOW_CACHE_FRAGS];
+    int              numPoints[SHADOW_CACHE_FRAGS];
+    polyVert_t       verts[SHADOW_CACHE_FRAGS][8];
+} shadowCacheEntry_t;
+
+static shadowCacheEntry_t s_shadowCache[SHADOW_CACHE_SIZE];
+
+static unsigned int CG_ShadowCacheHash(const shadowCacheKey_t *key)
+{
+    const unsigned char *p = (const unsigned char *)key;
+    unsigned int         h = 2166136261u;
+    size_t               i;
+
+    for (i = 0; i < sizeof(*key); i++) {
+        h = (h ^ p[i]) * 16777619u;
+    }
+    return h;
+}
+
+// Returns the entry for key: filled in (a hit) or claimed for the caller to fill.
+static shadowCacheEntry_t *CG_ShadowCacheLookup(const shadowCacheKey_t *key, qboolean *hit)
+{
+    unsigned int        h      = CG_ShadowCacheHash(key);
+    shadowCacheEntry_t *oldest = NULL;
+    int                 i;
+
+    for (i = 0; i < 4; i++) {
+        shadowCacheEntry_t *e = &s_shadowCache[(h + i) % SHADOW_CACHE_SIZE];
+
+        // stale: unused for a while, or from before a level restart
+        if (e->time && (e->time > cg.time || cg.time - e->time > 500)) {
+            e->time = 0;
+        }
+        if (e->time && !memcmp(&e->key, key, sizeof(*key))) {
+            e->time = cg.time;
+            *hit    = qtrue;
+            return e;
+        }
+        if (!oldest || e->time < oldest->time) {
+            oldest = e;
+        }
+    }
+    *hit = qfalse;
+    return oldest;
+}
+#endif
+
 void CG_ImpactMark(
     qhandle_t    markShader,
     const vec3_t origin,
@@ -656,6 +725,46 @@ void CG_ImpactMark(
         fTCenter = 0.5f;
     }
 
+#ifdef __vita__
+    shadowCacheEntry_t *cacheEntry = NULL;
+    shadowCacheKey_t    cacheKey;
+
+    if (temporary && !dolighting
+        && (markShader == cgs.media.shadowMarkShader || markShader == cgs.media.footShadowMarkShader)) {
+        qboolean hit;
+
+        memset(&cacheKey, 0, sizeof(cacheKey));
+        cacheKey.markShader = markShader;
+        VectorCopy(origin, cacheKey.values);
+        VectorCopy(dir, cacheKey.values + 3);
+        cacheKey.values[6]  = orientation;
+        cacheKey.values[7]  = fSScale;
+        cacheKey.values[8]  = fTScale;
+        cacheKey.values[9]  = red;
+        cacheKey.values[10] = green;
+        cacheKey.values[11] = blue;
+        cacheKey.values[12] = alpha;
+        cacheKey.values[13] = fSCenter;
+        cacheKey.values[14] = fTCenter;
+        cacheKey.values[15] = fadein ? 1.0f : 0.0f;
+
+        cacheEntry = CG_ShadowCacheLookup(&cacheKey, &hit);
+        if (hit) {
+            polyVert_t verts[8];
+
+            cgp_acc[CGP_SHADOW_HIT]++;
+            for (i = 0; i < cacheEntry->numFragments; i++) {
+                memcpy(verts, cacheEntry->verts[i], sizeof(verts));
+                CG_AddFragmentToScene(cacheEntry->iIndex[i], markShader, cacheEntry->numPoints[i], verts);
+            }
+            return;
+        }
+        cgp_acc[CGP_SHADOW_MISS]++;
+        cacheEntry->time         = 0;  // filled below only if cacheable
+        cacheEntry->numFragments = 0;
+    }
+#endif
+
     fSScale2 = (fSCenter + fSCenter) * fSScale;
     fTScale2 = (fTCenter + fTCenter) * fTScale;
     fSScale3 = (1.0 - fSCenter) * fSScale + (1.0 - fSCenter) * fSScale;
@@ -686,6 +795,44 @@ void CG_ImpactMark(
         originalPoints[2][i] = origin[i] + fSScale3 * info.axis[1][i] + fTScale3 * info.axis[2][i];
         originalPoints[3][i] = origin[i] - fSScale2 * info.axis[1][i] + fTScale3 * info.axis[2][i];
     }
+
+#ifdef __vita__
+    // Far from the viewer, a shadow is a small blob: draw it as one quad on the ground
+    // plane found by the entity's trace instead of clipping it against the world's
+    // polygons (the clip is most of the cgame's shadow cost on hardware). Up close the
+    // clipped mark still follows steps and edges exactly.
+    if (cacheEntry) {
+        // Foot shadows (precise mode) are small and flat on the ground: a quad is nearly
+        // indistinguishable from the clipped mark past a short distance.
+        static cvar_t *cg_vita_shadowclip, *cg_vita_footshadowclip;
+        float          clipDist;
+        if (!cg_vita_shadowclip) {
+            cg_vita_shadowclip     = cgi.Cvar_Get("cg_vita_shadowclip", "384", CVAR_ARCHIVE);
+            cg_vita_footshadowclip = cgi.Cvar_Get("cg_vita_footshadowclip", "128", CVAR_ARCHIVE);
+        }
+        clipDist = markShader == cgs.media.footShadowMarkShader ? cg_vita_footshadowclip->value
+                                                                : cg_vita_shadowclip->value;
+        if (clipDist > 0 && DistanceSquared(origin, cg.refdef.vieworg) > Square(clipDist)) {
+            polyVert_t quad[4];
+
+            for (i = 0; i < 4; i++) {
+                vec3_t delta;
+
+                VectorMA(originalPoints[i], 0.25f, dir, quad[i].xyz);
+                VectorSubtract(originalPoints[i], origin, delta);
+                quad[i].st[0]       = fSCenter + DotProduct(delta, info.axis[1]) * info.texCoordScaleS;
+                quad[i].st[1]       = fTCenter + DotProduct(delta, info.axis[2]) * info.texCoordScaleT;
+                quad[i].modulate[0] = (byte)(red * 255.0f);
+                quad[i].modulate[1] = (byte)(green * 255.0f);
+                quad[i].modulate[2] = (byte)(blue * 255.0f);
+                quad[i].modulate[3] = fadein ? 0 : (byte)(alpha * 255.0f);
+            }
+            cgi.R_AddPolyToScene(markShader, 4, quad, 0);
+            cacheEntry->time = 0;  // nothing cached for this key
+            return;
+        }
+    }
+#endif
 
     // get the fragments
     VectorScale(dir, -32, projection);
@@ -719,6 +866,9 @@ void CG_ImpactMark(
 
     if (temporary) {
         polyVert_t verts[8];
+#ifdef __vita__
+        qboolean cacheable = cacheEntry && numFragments <= SHADOW_CACHE_FRAGS;
+#endif
 
         for (i = 0, mf = markFragments; i < numFragments; i++, mf++) {
             if (mf->numPoints > 8) {
@@ -726,9 +876,27 @@ void CG_ImpactMark(
             }
 
             if (CG_ImpactMark_PerPolyCallback(markPoints, mf, verts, (void *)&info)) {
+#ifdef __vita__
+                if (cacheable) {
+                    if (mf->iIndex < 0) {
+                        cacheable = qfalse;  // on an inline model: moves, don't cache
+                    } else {
+                        int n = cacheEntry->numFragments++;
+                        cacheEntry->iIndex[n]    = mf->iIndex;
+                        cacheEntry->numPoints[n] = mf->numPoints;
+                        memcpy(cacheEntry->verts[n], verts, sizeof(verts));
+                    }
+                }
+#endif
                 CG_AddFragmentToScene(mf->iIndex, markShader, mf->numPoints, verts);
             }
         }
+#ifdef __vita__
+        if (cacheable) {
+            cacheEntry->key  = cacheKey;
+            cacheEntry->time = cg.time ? cg.time : 1;
+        }
+#endif
     } else {
         CG_AssembleFinalMarks(
             markPoints,

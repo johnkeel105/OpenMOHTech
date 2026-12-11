@@ -22,6 +22,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // tr_init.c -- functions that are not called every frame
 
 #include "tr_local.h"
+#include "../tiki/tiki_mesh.h"	// MAX_SKELBONES / MAX_SKELMORPH (per-frame skeleton caches)
+#ifdef __vita__
+#include "tr_vita_perflog.h"
+#endif
 
 glconfig_t	glConfig;
 qboolean	textureFilterAnisotropic = qfalse;
@@ -71,6 +75,10 @@ cvar_t	*r_drawsprites;
 cvar_t	*r_drawspherelights;
 cvar_t	*r_drawworld;
 cvar_t	*r_speeds;
+#ifdef __vita__
+cvar_t	*r_vita_vbo_world;
+cvar_t	*r_vita_gpu_mipmap;
+#endif
 cvar_t	*r_fullbright;
 cvar_t	*r_novis;
 cvar_t	*r_nocull;
@@ -1302,8 +1310,27 @@ void R_SetFullscreen(qboolean fullscreen) {
 R_Register
 ===============
 */
-void R_Register( void ) 
+/* Vita-specific bisect bitmask. Each bit disables a render subsystem:
+ *   bit 0 (1)  = SF_TIKI_SKEL  (skeletal mesh NPCs)
+ *   bit 1 (2)  = SF_TIKI_STATIC (static TIKI models like crates/lamps)
+ *   bit 2 (4)  = SF_SWIPE      (melee swipe trails)
+ *   bit 3 (8)  = SF_SPRITE     (billboard sprites — particles, flares)
+ *   bit 4 (16) = SF_TERRAIN    (terrain patches)
+ *   bit 5 (32) = sky / RB_StageIteratorSky
+ *   bit 6 (64) = sphere shaders (light_lines etc)
+ * Set via autoexec: `seta vita_skip_mask 1` to test skipping just skel. */
+cvar_t *vita_skip_mask = NULL;
+cvar_t *r_vita_staticmerge = NULL;
+
+void R_Register( void )
 {
+#ifdef __vita__
+	/* not archived: the Vita settings' GPU TEST switches must not stick across starts */
+	vita_skip_mask = ri.Cvar_Get( "vita_skip_mask", "0", 0 );
+	r_vita_staticmerge = ri.Cvar_Get( "r_vita_staticmerge", "1", 0 );
+	vita_skip_mask->flags &= ~CVAR_ARCHIVE;
+	ri.Printf( PRINT_ALL, "^3[VITA] vita_skip_mask = %d^7  (bit0=skel  bit1=static  bit2=swipe  bit3=sprite  bit4=terrain  bit5=sky  bit6=FACE  bit7=TRIS  bit8=GRID  bit9=polychain  bit10=marks  bit11=transparent)\n", vita_skip_mask->integer );
+#endif
 	//
 	// latched and archived variables
 	//
@@ -1327,6 +1354,13 @@ void R_Register( void )
 
 	r_picmip = ri.Cvar_Get ("r_picmip", "0", CVAR_ARCHIVE | CVAR_LATCH );
 	r_picmip_cap = ri.Cvar_Get ("r_picmip_cap", "0", CVAR_ARCHIVE | CVAR_LATCH );
+#ifdef __vita__
+	// Full-size textures (r_picmip 0) need ~121 MB in m1l1 (TEX-MEM) against ~112 MB of
+	// video memory; 1 takes ~41 MB. Never go below 1, whatever a menu asks for.
+	if (r_picmip_cap->integer < 1) {
+		ri.Cvar_Set("r_picmip_cap", "1");
+	}
+#endif
     if (r_picmip->integer < r_picmip_cap->integer) {
         ri.Cvar_Set("r_picmip", r_picmip_cap->string);
     }
@@ -1403,7 +1437,14 @@ void R_Register( void )
 	r_finish = ri.Cvar_Get ("r_finish", "0", CVAR_ARCHIVE);
 	r_textureMode = ri.Cvar_Get( "r_textureMode", "gl_linear_mipmap_linear", CVAR_ARCHIVE );
 	r_swapInterval = ri.Cvar_Get( "r_swapInterval", "0", CVAR_ARCHIVE | CVAR_LATCH );
+#ifdef __vita__
+	// No hardware gamma on the Vita: gamma is baked into textures/lightmaps at load, so
+	// a change only shows after a vid_restart. Latched, so the Options menu's
+	// ui_checkrestart restarts the renderer when brightness changes.
+	r_gamma = ri.Cvar_Get( "r_gamma", "1", CVAR_ARCHIVE | CVAR_LATCH );
+#else
 	r_gamma = ri.Cvar_Get( "r_gamma", "1", CVAR_ARCHIVE );
+#endif
 	r_facePlaneCull = ri.Cvar_Get ("r_facePlaneCull", "1", CVAR_ARCHIVE );
 	//	Added in OPM
 	//	 Make archivable
@@ -1457,7 +1498,19 @@ void R_Register( void )
 	r_printShaders = ri.Cvar_Get( "r_printShaders", "0", 0 );
 
 	r_nocurves = ri.Cvar_Get ("r_nocurves", "0", CVAR_CHEAT );
-	r_drawworld = ri.Cvar_Get ("r_drawworld", "1", CVAR_CHEAT );
+	/* Drop CVAR_CHEAT so the autoexec's `seta r_drawworld 0` actually
+	 * takes effect during perf bisect. Without this the engine silently
+	 * resets it to "1" because cheats aren't fully active yet at autoexec
+	 * time. Revert before shipping. */
+	r_drawworld = ri.Cvar_Get ("r_drawworld", "1", 0 );
+#ifdef __vita__
+	/* Phase 1 (gated). Default 0 keeps current behaviour. */
+	r_vita_vbo_world = ri.Cvar_Get( "r_vita_vbo_world", "0", CVAR_ARCHIVE );
+	/* Load-time win: GPU mipmap generation. Default 0 — vitaGL's
+	 * glGenerateMipmap corrupted UI textures (pink menu) on first test,
+	 * so it's opt-in until proven. Set 1 to try it / measure load gain. */
+	r_vita_gpu_mipmap = ri.Cvar_Get( "r_vita_gpu_mipmap", "0", CVAR_ARCHIVE );
+#endif
 	r_lightmap = ri.Cvar_Get ("r_lightmap", "0", 0 );
 	r_portalOnly = ri.Cvar_Get ("r_portalOnly", "0", CVAR_CHEAT );
 
@@ -1687,13 +1740,28 @@ void R_Init( void ) {
 	if (max_termarks < MAX_TERMARKS)
 		max_termarks = MAX_TERMARKS;
 
-	ptr = ri.Malloc(sizeof(*backEndData) + sizeof(srfPoly_t) * max_polys + sizeof(polyVert_t) * max_polyverts + sizeof(srfMarkFragment_t) * max_termarks);
-	backEndData = (backEndData_t*)ptr;
-	backEndData->polys = (srfPoly_t*)((char*)ptr + sizeof(*backEndData));
-	backEndData->polyVerts = (polyVert_t*)((char*)ptr + sizeof(*backEndData) + sizeof(srfPoly_t) * max_polys);
-	backEndData->terMarks = (srfMarkFragment_t*)((char*)ptr + sizeof(*backEndData) + sizeof(srfPoly_t) * max_polys + sizeof(polyVert_t) * max_polyverts);
-	backEndData->staticModels = NULL;
-	backEndData->staticModelData = NULL;
+	// Two frames of back end data: the front end fills one while the backend draws the
+	// other (tr.smpFrame toggles in RE_EndFrame).
+	{
+		int f;
+		for (f = 0; f < SMP_FRAMES; f++) {
+			backEndData_t *bd;
+
+			ptr = ri.Malloc(sizeof(*backEndData) + sizeof(srfPoly_t) * max_polys + sizeof(polyVert_t) * max_polyverts + sizeof(srfMarkFragment_t) * max_termarks
+				+ sizeof(skelBoneCache_t) * MAX_SKELBONES + sizeof(int) * MAX_SKELMORPH);
+			bd = (backEndData_t*)ptr;
+			bd->polys = (srfPoly_t*)((char*)ptr + sizeof(*backEndData));
+			bd->polyVerts = (polyVert_t*)((char*)bd->polys + sizeof(srfPoly_t) * max_polys);
+			bd->terMarks = (srfMarkFragment_t*)((char*)bd->polyVerts + sizeof(polyVert_t) * max_polyverts);
+			bd->skelBones = (skelBoneCache_t*)((char*)bd->terMarks + sizeof(srfMarkFragment_t) * max_termarks);
+			bd->morphCache = (int*)((char*)bd->skelBones + sizeof(skelBoneCache_t) * MAX_SKELBONES);
+			bd->staticModels = NULL;
+			bd->staticModelData = NULL;
+			backEndDataFrames[f] = bd;
+		}
+		tr.smpFrame = 0;
+		backEndData = backEndDataFrames[0];
+	}
 	R_InitNextFrame();
 
 	InitOpenGL();
@@ -1715,6 +1783,19 @@ void R_Init( void ) {
 	if ( err != GL_NO_ERROR )
 		ri.Printf (PRINT_ALL, "glGetError() = 0x%x\n", err);
 
+#ifdef __vita__
+	/* Phase 2a: compile the GPU skinning program if the cvar is set.
+	 * No-op when cvar is 0 (default). Logs success/failure inline. */
+	R_VitaGpuSkin_Init();
+
+	R_VitaQgl_Init();
+
+	// Last: from here on the backend may run on the render thread.
+	R_SmpInit();
+	/* Perf instrumentation — gated by r_vita_perflog. Prints 1×/sec. */
+	VitaPerf_Init();
+#endif
+
 	ri.Printf( PRINT_ALL, "----- finished R_Init -----\n" );
 }
 
@@ -1726,6 +1807,10 @@ RE_Shutdown
 void RE_Shutdown( qboolean destroyWindow ) {	
 
 	ri.Printf( PRINT_ALL, "RE_Shutdown( %i )\n", destroyWindow );
+
+	// Finish the frame in flight and stop the render thread; the rest of the shutdown
+	// (texture deletion, GLimp) runs on this thread.
+	R_SmpShutdown();
 
 	ri.Cmd_RemoveCommand ("modellist");
 	ri.Cmd_RemoveCommand ("screenshotJPEG");
@@ -1777,6 +1862,11 @@ void RE_BeginRegistration(glconfig_t* glconfigOut) {
 
 	R_LevelMarksFree();
 	R_TerrainFree();
+#ifdef __vita__
+	/* Phase 2b: drop the GPU-skin per-surface caches — the TIKIs reload for
+	 * the new level, so cached buffers + the sf->slot registry are stale. */
+	R_VitaGpuSkin_LevelReset();
+#endif
 
 	ri.Hunk_Clear();
 
@@ -1825,6 +1915,24 @@ void RE_EndRegistration( void ) {
 	}
 
 	R_FreeUnusedImages();
+
+#ifdef __vita__
+	{
+		// How much the level's textures really take (the zone report's "texture
+		// memory" is a constant), and what vitaGL has left, to size r_picmip.
+		extern size_t vglMemFree(int type);
+		double bytes = 0;
+		int    i;
+
+		for (i = 0; i < tr.numImages; i++) {
+			// bytesUsed = components x top-level size (at upload); + 1/3 for mipmaps.
+			bytes += tr.images[i].bytesUsed * (4.0 / 3.0);
+		}
+		ri.Printf(PRINT_ALL, "TEX-MEM: picmip %d: %d images, %.1f MB | vitaGL free: vram %.1f MB, ram %.1f MB, phycont %.1f MB\n",
+			r_picmip->integer, tr.numImages, bytes / (1024.0 * 1024.0),
+			vglMemFree(0) / (1024.0 * 1024.0), vglMemFree(1) / (1024.0 * 1024.0), vglMemFree(2) / (1024.0 * 1024.0));
+	}
+#endif
 }
 
 /*
@@ -1833,8 +1941,17 @@ RE_SetRenderTime
 =============
 */
 void RE_SetRenderTime(int t) {
+#ifdef R_QUEUE_2D
+	// Called by the UI every frame: the ghost textures animate and upload in the
+	// backend, in order with the rest of the frame.
+	draw2DCommand_t *cmd = R_Queue2DCommand(D2_RENDERTIME, 0);
+	if (!cmd) return;
+	cmd->i[0] = t;
+	cmd->i[1] = tr.refdef.time;
+#else
 	backEnd.refdef.floatTime = (long double)t / 1000.0;
 	R_UpdateGhostTextures();
+#endif
 }
 
 /*

@@ -12,7 +12,7 @@ OpenMOHTech is an open-source engine project that aims to run every game built o
 - **Spearhead** and **Breakthrough** expansions
 - **Medal of Honor: Pacific Assault** (2004)
 
-It is a fork of [OpenMoHAA](https://github.com/openmoh/openmohaa), which already runs Allied Assault and its expansions on modern systems, powered by [ioquake3](https://github.com/ioquake/ioq3) and the [F.A.K.K SDK](https://code.idtech.space/ritual/fakk2-sdk). OpenMOHTech builds on that foundation and extends it toward Pacific Assault, with a PS Vita build planned later.
+It is a fork of [OpenMoHAA](https://github.com/openmoh/openmohaa), which already runs Allied Assault and its expansions on modern systems, powered by [ioquake3](https://github.com/ioquake/ioq3) and the [F.A.K.K SDK](https://code.idtech.space/ritual/fakk2-sdk). OpenMOHTech builds on that foundation and extends it toward Pacific Assault, and includes an early PS Vita port.
 
 You still need your own copy of the original games. OpenMOHTech replaces only the engine executable and DLL layers, never the retail game data.
 
@@ -26,7 +26,7 @@ You still need your own copy of the original games. OpenMOHTech replaces only th
 | Spearhead | Playable (inherited from OpenMoHAA) |
 | Breakthrough | Playable (inherited from OpenMoHAA) |
 | Pacific Assault | Not yet supported. This is the main goal of the project |
-| PS Vita build | Planned |
+| PS Vita build | Early port merged from [HenryKun55's Vita port](https://github.com/HenryKun55/openmohaa/tree/vita-port), Allied Assault only. See [VITA.md](VITA.md) |
 
 ## Project Goal
 
@@ -134,5 +134,7 @@ The following third party tools and libraries are used by the project
 ## Credits & License
 
 OpenMOHTech exists thanks to the [OpenMoHAA](https://github.com/openmoh/openmohaa) team and contributors, [ioquake3](https://github.com/ioquake/ioq3), id Software's Quake III Arena source release, and Ritual Entertainment's F.A.K.K SDK.
+
+The PS Vita port is the work of [HenryKun55](https://github.com/HenryKun55), brought in from his [openmohaa Vita port](https://github.com/HenryKun55/openmohaa/tree/vita-port) with its full commit history and authorship intact. Thank you, Henry!
 
 OpenMOHTech is licensed under the GNU General Public License v2.0, the same as OpenMoHAA. See [COPYING.txt](COPYING.txt).

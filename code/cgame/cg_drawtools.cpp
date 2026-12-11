@@ -1371,6 +1371,24 @@ void CG_DrawCrosshair()
         return;
     }
 
+#ifdef __vita__
+    /* Vita: independent crosshair toggles for "aiming" (iron sights / zoom,
+     * STAT_INZOOM != 0) vs "hip fire" (not zoomed). Both default ON; the
+     * in-game perf menu (EFFECTS) flips them and they persist (CVAR_ARCHIVE).
+     * Registered lazily here so we don't touch cgame init ordering. */
+    {
+        static cvar_t *cg_crosshair_hip  = NULL;
+        static cvar_t *cg_crosshair_zoom = NULL;
+        if (!cg_crosshair_hip)  cg_crosshair_hip  = cgi.Cvar_Get("cg_crosshair_hip",  "1", CVAR_ARCHIVE);
+        if (!cg_crosshair_zoom) cg_crosshair_zoom = cgi.Cvar_Get("cg_crosshair_zoom", "1", CVAR_ARCHIVE);
+        if (cg.snap->ps.stats[STAT_INZOOM] != 0) {
+            if (!cg_crosshair_zoom->integer) return;
+        } else {
+            if (!cg_crosshair_hip->integer) return;
+        }
+    }
+#endif
+
     if (!cg.snap->ps.stats[STAT_CROSSHAIR]
         && (!cg.snap->ps.stats[STAT_INZOOM] || cg.snap->ps.stats[STAT_INZOOM] > 30)) {
         return;
@@ -1434,6 +1452,14 @@ void CG_DrawCrosshair()
     if (shader) {
         width  = cgi.R_GetShaderWidth(shader) * cgs.uiHiResScale[0];
         height = cgi.R_GetShaderHeight(shader) * cgs.uiHiResScale[1];
+#ifdef __vita__
+        /* The shipped crosshair textures are 16×16, and uiHiResScale comes
+         * back as 1.0 on Vita's 960×544 surface — so the crosshair lands
+         * at 16 px in the centre, which is functionally invisible on
+         * a 5" Vita Fat screen. Scale up by 2.5× on Vita only. */
+        width  *= 2.5f;
+        height *= 2.5f;
+#endif
         x      = (cgs.glconfig.vidWidth - width) * 0.5f;
         y      = (cgs.glconfig.vidHeight - height) * 0.5f;
 

@@ -406,12 +406,21 @@ Listener *SpawnArgs::SpawnInternal(void)
         }
     }
 
+#ifdef __SWITCH__
+    if (g_spawnlist.NumObjects() >= 1) {
+        Listener *_e0 = (Listener *)g_spawnlist.ObjectAt(1).Pointer();
+        {
+            SafePtr<Listener> _testref(_e0);   // exercises AddReference -> _e0->SafePtrList
+        }
+    }
+#endif
     g_spawnlist.AddObject(obj);
 
     // post spawnarg events
     for (i = 0; i < NumArgs(); i++) {
         key   = getKey(i);
         value = getValue(i);
+
 
         if (*key == '#') {
             // don't count the prefix
@@ -885,6 +894,10 @@ qboolean G_CallSpawn( gentity_t *ent ) {
 		G_Printf ("G_CallSpawn: NULL classname\n");
 		return qfalse;
 	}
+
+#ifdef __SWITCH__
+	gi.Printf("[spawn] %s (model=%s)\n", ent->classname, ent->model ? ent->model : "-");
+#endif
 
 	// check normal spawn functions
 	for ( s=spawns ; s->name ; s++ ) {

@@ -25,6 +25,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../qcommon/q_shared.h"
 #include "../qcommon/qfiles.h"
 #include "../qcommon/qcommon.h"
+#include "../qcommon/vita_prof.h"
 #include "tr_public.h"
 #include "../renderercommon/qgl.h"
 #include "../renderercommon/tr_common.h"
@@ -49,8 +50,18 @@ QGL_3_0_PROCS;
 extern "C" {
 #endif
 
+#ifdef __vita__
+/* vitaGL's 32-bit indexed-draw path is documented as buggy in vitaGL's
+ * README ("32-bit indexed draws potentially cause glitches"). Working
+ * Q3-derived ports on Vita (vitaQuakeIII, vitaRTCW) use 16-bit indices.
+ * SHADER_MAX_VERTEXES = 2048 fits trivially in uint16_t, so on Vita we
+ * land on vitaGL's stable SCE_GXM_INDEX_FORMAT_U16 codepath. */
+#define GL_INDEX_TYPE		GL_UNSIGNED_SHORT
+typedef unsigned short glIndex_t;
+#else
 #define GL_INDEX_TYPE		GL_UNSIGNED_INT
 typedef unsigned int glIndex_t;
+#endif
 
 // fast float to int conversion
 #if id386 && !( (defined __linux__ || defined __FreeBSD__ ) && (defined __i386__ ) ) // rb010123
@@ -64,6 +75,9 @@ long myftol( float f );
 // to be double buffered to allow it to run in
 // parallel on a dual cpu machine
 #define	SMP_FRAMES		2
+#define	DLIGHT_IMAGES	15	// dlight lightmap blocks a view can use (4 bits of the sort key)
+#define	DLIGHT_RING		32	// textures behind them; see RB_UploadDlightsCmd
+#define	RB_DLIGHT_IMAGE(n)	(tr.dlightImages[backEnd.dlightPhys[(n)]])
 
 // 12 bits
 // see QSORT_SHADERNUM_SHIFT
@@ -753,6 +767,11 @@ typedef struct {
 	float		farplane_color[3];
     int			farplane_cull;
     qboolean	renderTerrain; // added in 2.0
+	// Front-end per-scene state the backend needs to clear the view, captured when the
+	// view is queued (R_AddDrawSurfCmd): the front end resets tr.* for the next frame
+	// while the render thread still executes this one.
+	qboolean	clearToFog;
+	int			farclip;		// tr.farclip of this view's scene (the backend must not read tr.farclip)
 } viewParms_t;
 
 
@@ -817,7 +836,7 @@ typedef struct srfGridMesh_s {
 	float			meshRadius;
 
 	// lightmap data
-    float			lightmapOffset[2];
+    float			lightmapOffset[SMP_FRAMES][2];	// dlight block offset, per frame (render thread)
     int				lmX;
     int				lmY;
     int				lmWidth;
@@ -849,7 +868,7 @@ typedef struct {
 	// dynamic lighting information
     int			dlightBits[SMP_FRAMES];
     int			dlightMap[SMP_FRAMES];
-    float		lightmapOffset[2];
+    float		lightmapOffset[SMP_FRAMES][2];	// dlight block offset, per frame (render thread)
     int			lmWidth;
     int			lmHeight;
     int			lmX;
@@ -886,6 +905,12 @@ typedef struct {
 
 	int				numVerts;
 	drawVert_t		*verts;
+#ifdef __vita__
+	/* Phase 1b: index into the world VBO's per-surface offset table.
+	 * -1 = not eligible (entity-owned tri surface, sky, etc.). Set
+	 * during R_VitaWorldVBO_Build for world surfaces only. */
+	int				vitaVboSurfIdx;
+#endif
 } srfTriangles_t;
 
 typedef union varnodeUnpacked_u {
@@ -952,9 +977,24 @@ typedef struct srfTerrain_s {
     float lmapStep;
     int dlightMap[2];
     byte* lmData;
-    float lmapX;
-    float lmapY;
+    float lmapX[SMP_FRAMES];	// dlight block offset, per frame (render thread)
+    float lmapY[SMP_FRAMES];
+    // Per-frame copy of the tessellated mesh (tr_terrain.c, R_SnapshotTerrainPatch):
+    // the front end re-tessellates the live mesh every frame, so the backend draws
+    // from the copy made for the frame it executes. Indexed by smpFrame.
+    int snapVert[2];
+    int snapNumVerts[2];
+    int snapIdx[2];
+    int snapNumIdx[2];
 } srfTerrain_t;
+
+typedef struct {
+    vec3_t xyz;
+    vec2_t st[2];
+} terrainSnapVert_t;
+
+extern terrainSnapVert_t *g_terrainSnapVerts[2];
+extern unsigned short    *g_terrainSnapIdx[2];
 
 typedef struct cTerraPatchUnpacked_s {
     srfTerrain_t drawinfo;
@@ -1006,6 +1046,12 @@ typedef struct cStaticModelUnpacked_s {
     float cull_radius;
     int iGridLighting;
     float lodpercentage[2];
+#ifdef __vita__
+    // world position of the model's centre: constant, computed the first frame it is
+    // looked at (the array comes zeroed from the hunk) instead of every frame
+    qboolean vitaHasWorldOrigin;
+    vec3_t   vitaWorldOrigin;
+#endif
 } cStaticModelUnpacked_t;
 
 extern	void (*rb_surfaceTable[SF_NUM_SURFACE_TYPES])(void *);
@@ -1265,6 +1311,10 @@ typedef struct {
 	int		c_flareTests;
 	int		c_flareRenders;
 
+	int		c_drawElems;		// qglDrawElements calls per frame
+	int		c_glStateChanges;	// non-redundant GL_State invocations
+	int		c_glBinds;		// non-redundant texture binds
+
 	int		msec;			// total msec for backend run
 } backEndCounters_t;
 
@@ -1292,6 +1342,9 @@ typedef struct {
 	trRefEntity_t entity2D;	// currentEntity will point at this when doing 2D rendering
     int backEndMsec;
     float shaderStartTime;
+	struct backEndData_s	*data;	// frame being executed (backEndData is the front end's)
+	int		dlightPhys[DLIGHT_IMAGES];	// view's dlight block -> tr.dlightImages ring slot
+	int		dlightRingNext;
 } backEndState_t;
 
 /*
@@ -1327,7 +1380,11 @@ typedef struct {
 	image_t					*flareImage;
 	image_t					*whiteImage;			// full of 0xff
 	image_t					*identityLightImage;	// full of tr.identityLightByte
-	image_t					*dlightImages[15];
+	// Ring of dynamic-light lightmap textures. Every upload takes the next one, so a
+	// texture is only rewritten many frames after its last use: the speedhack vitaGL
+	// writes glTexSubImage2D in place even while the GPU still samples the texture
+	// for an earlier frame, which lit whole walls with another frame's lights.
+	image_t					*dlightImages[DLIGHT_RING];
 
 	shader_t				*defaultShader;
 	shader_t				*shadowShader;
@@ -1431,6 +1488,18 @@ extern int r_sequencenumber;
 //
 extern cvar_t	*r_flareSize;
 extern cvar_t	*r_flareFade;
+#ifdef __vita__
+extern cvar_t	*vita_skip_mask;
+extern cvar_t	*r_vita_staticmerge;
+/* Static models merged into one batch per shader: their vertices go to the batch in world
+ * space (RB_StaticMesh) and the modelview stays the world's (tr_backend.c). */
+extern qboolean	g_vitaStaticWorld;
+qboolean RB_VitaStaticMergeable(const shader_t *shader);
+/* Sprites whose only per-sprite state is the time of a tcMod rotate (the volumetric smoke):
+ * the rotation is applied to each sprite's texcoords when it is stamped (bundle b in
+ * tess.texCoords[v][b]) and ComputeTexCoords uses them as they are (tr_shade.c). */
+extern qboolean	g_vitaBakedTexCoords;
+#endif
 
 extern cvar_t	*r_ignore;				// used for debugging anything
 extern cvar_t	*r_verbose;				// used for verbose debug spew
@@ -1478,6 +1547,73 @@ extern	cvar_t	*r_drawsprites;
 extern	cvar_t	*r_drawspherelights;
 extern	cvar_t	*r_drawworld;			// disable/enable world rendering
 extern	cvar_t	*r_speeds;				// various levels of information display
+#ifdef __vita__
+/* Phase 1: when 1, world BSP geometry is uploaded to a vitaGL VBO at
+ * level load and drawn from it (no per-frame client-array copy).
+ * Default 0: behaviour bit-identical to today. */
+extern	cvar_t	*r_vita_vbo_world;
+
+void R_VitaWorldVBO_Build(void);
+void R_VitaWorldVBO_Free(void);
+qboolean R_VitaWorldVBO_IsReady(void);
+typedef struct vitaWorldVboSurf_s {
+    int vertOffset;
+    int numVerts;
+    int indexOffset;
+    int numIndexes;
+} vitaWorldVboSurf_t;
+const vitaWorldVboSurf_t *R_VitaWorldVBO_LookupSurf(int idx);
+void R_VitaWorldVBO_BindAndDraw(int firstIndex, int numIndexes);
+void R_VitaWorldVBO_BindAndDrawRanges(const int *first, const int *count, int numRanges);
+qboolean R_VitaWorldVBO_IsVboSurface(const surfaceType_t *surface);
+
+/* Static models in VBOs (tr_vita_vbo.c): every instance's surfaces, in world space with
+ * their baked colours, uploaded at level load; RB_StaticMesh draws them from there. */
+#define VITA_STATIC_LODS 4
+typedef struct vitaStaticVboEntry_s {
+    int chunk;        /* tess.vitaVboChunk value (1..), 0 = not in a VBO */
+    int vertOffset;   /* the surface's first vertex in its chunk */
+    /* index lists at a few levels of detail (vertices kept, decreasing): the draw takes
+     * the smallest that keeps at least the vertices RB_StaticMesh's LOD asks for */
+    int lodCount;
+    int lodVerts[VITA_STATIC_LODS];
+    int lodIndexOffset[VITA_STATIC_LODS];
+    int lodNumIndexes[VITA_STATIC_LODS];
+} vitaStaticVboEntry_t;
+void R_VitaStaticVBO_Build(void);
+void R_VitaStaticVBO_Free(void);
+int  R_VitaStaticVBO_FirstEntry(int staticModel);
+const vitaStaticVboEntry_t *R_VitaStaticVBO_Entry(int entry);
+qboolean R_VitaStaticVBO_ShaderEligible(const shader_t *sh);
+void R_VitaStaticVBO_DrawRanges(const int *first, const int *count, int numRanges);
+
+/* Phase 2: when 1, TIKI skeleton skinning runs in a vertex shader
+ * (matrix palette) instead of the CPU loop in RB_SkelMesh. Default
+ * 0; Phase 2a only compiles the program at init and stops. */
+extern cvar_t *r_vita_gpu_skinning;
+void     R_VitaQgl_Init(void);		// tr_vita_qgl.c: redundant client array calls stop before vitaGL
+void     R_VitaQgl_Frame(void);
+void     R_VitaQgl_Invalidate(void);
+void     R_VitaQgl_NormalPointer(GLenum type, GLsizei stride, const GLvoid *ptr);
+void     R_VitaQgl_BindBuffer(GLenum target, GLuint buffer);
+void     APIENTRY R_VitaQgl_ClientActiveTexture(GLenum texture);
+void     R_VitaGpuSkin_Init(void);
+void     R_VitaGpuSkin_Shutdown(void);
+void     R_VitaGpuSkin_LevelReset(void);
+void     R_VitaGpuSkin_EndFrame(void);	// render thread, end of frame: next morph ring buffer
+void     R_VitaGpuSkin_Unbind(void);	// program 0 back before fixed-function draws
+qboolean R_VitaGpuSkin_IsReady(void);
+/* Phase 2b: GPU-skin a TIKI surface. void* params dodge a tiki_shared.h
+ * dependency here (skelBoneCache_t is an anonymous typedef). Returns qtrue
+ * if drawn on GPU (caller skips the CPU path), qfalse to fall back. */
+qboolean R_VitaGpuSkin_DrawSurf(void *sf, void *tiki, void *skelmodel, void *bones, float scale, int renderCount);
+
+/* Load-time: when 1, mipmaps are built on the GXM GPU via
+ * glGenerateMipmap instead of the CPU R_MipMap loop in Upload32.
+ * The CPU loop is the #1 level-load cost at 444 MHz (every texture,
+ * every mip level, plus a qglTexImage2D upload each). Default 1. */
+extern cvar_t *r_vita_gpu_mipmap;
+#endif
 extern  cvar_t	*r_detailTextures;		// enables/disables detail texturing stages
 extern	cvar_t	*r_novis;				// disable/enable usage of PVS
 extern	cvar_t	*r_nocull;
@@ -1787,6 +1923,7 @@ void        R_ClearWorld(void);
 qboolean	R_GetEntityToken( char *buffer, int size );
 
 model_t		*R_AllocModel( void );
+void		R_ModelHash_Add( model_t *mod );
 
 void    	R_Init( void );
 
@@ -1921,6 +2058,23 @@ typedef struct shaderCommands_s
 	shaderStage_t	**xstages;
     qboolean no_global_fog;
     qboolean vertexColorValid;
+#ifdef __vita__
+    /* Phase 1b: when true, this surface's vertex data lives in the
+     * world VBO at vitaWorldVboFirstIndex/...VboNumIndexes. Skip
+     * the per-vertex copy in RB_SurfaceTriangles; bind + draw from
+     * VBO in R_DrawElements. RB_BeginSurface resets to false. */
+    qboolean useVitaWorldVBO;
+    int      vitaWorldVboFirstIndex;
+    int      vitaWorldVboNumIndexes;
+    /* Consecutive VBO surfaces of the same shader are batched as index ranges
+     * (adjacent ranges merged) and drawn with one stage pass. */
+#define VITA_VBO_MAX_RANGES 128
+    int      vitaVboRangeCount;
+    int      vitaVboRangeFirst[VITA_VBO_MAX_RANGES];
+    int      vitaVboRangeCount_[VITA_VBO_MAX_RANGES];
+    /* which VBO the batch draws from: 0 = the world's, 1.. = a static model chunk */
+    int      vitaVboChunk;
+#endif
 } shaderCommands_t;
 
 extern	shaderCommands_t	tess;
@@ -2006,6 +2160,14 @@ void R_Sphere_InitLights();
 int R_GatherLightSources(const vec3_t vPos, vec3_t* pvLightPos, vec3_t* pvLightIntensity, int iMaxLights);
 void R_ClearRealDlights();
 void R_UploadDlights();
+typedef struct {
+	int			num_dlights;
+	dlight_t	dlights[MAX_DLIGHTS];
+	byte		areamask[MAX_MAP_AREA_BYTES];
+} frontViewLights_t;
+extern frontViewLights_t tr_frontViewLights;
+void R_SaveFrontViewLights(void);
+void R_InitSunFlare(void);
 
 int R_LightForPoint(vec3_t point, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir);
 
@@ -2123,6 +2285,7 @@ GHOST
 */
 
 void R_UpdateGhostTextures();
+void R_UpdateGhostTexturesAt(int time);
 void R_SetGhostImage(const char* name, image_t* image);
 void LoadGHOST(const char* name, byte** pic, int* width, int* height);
 
@@ -2348,7 +2511,12 @@ RENDERER BACK END COMMAND QUEUE
 =============================================================
 */
 
+#ifdef __vita__
+// Room for queued 2D and dynamic-light lightmap uploads (up to 64 KB per block).
+#define	MAX_RENDER_COMMANDS	0x80000
+#else
 #define	MAX_RENDER_COMMANDS	0x40000
+#endif
 
 typedef struct suninfo_s {
 	vec3_t color;
@@ -2451,8 +2619,67 @@ typedef enum {
 	RC_SCREENSHOT,
 	RC_VIDEOFRAME,
 	RC_COLORMASK,
-	RC_CLEARDEPTH
+	RC_CLEARDEPTH,
+	RC_DRAW_2D,
+	RC_UPLOAD_DLIGHTS
 } renderCommand_t;
+
+// A dynamic-light lightmap block computed by the front end (tr_light.c), uploaded by
+// the backend right before the view that uses it. height rows of LIGHTMAP_SIZE RGBA
+// texels follow the struct.
+typedef struct {
+	int	commandId;
+	int	image;
+	int	height;
+} uploadDlightsCommand_t;
+
+const void *RB_UploadDlightsCmd(const void *data);
+
+#ifdef __vita__
+// 2D drawing (UI, HUD, fonts, boxes) goes through the render command queue instead
+// of issuing GL immediately on the calling thread after flushing the whole queue.
+// Keeps the per-frame order identical while leaving GL calls to the backend only --
+// the prerequisite for running the backend on its own thread.
+#define R_QUEUE_2D 1
+#endif
+
+typedef enum {
+	D2_SETCOLOR,
+	D2_STRETCHPIC,
+	D2_STRETCHPIC2,
+	D2_TILEPIC,
+	D2_TILEPICOFFSET,
+	D2_TRIANGLEPIC,
+	D2_ADDBOX,
+	D2_DRAWBOX,
+	D2_LINELOOP,
+	D2_SET2DWINDOW,
+	D2_SCISSOR,
+	D2_SHADERTIME,
+	D2_STRING,
+	D2_RENDERTIME
+} draw2DOp_t;
+
+typedef struct {
+	int			commandId;
+	int			op;
+	int			i[4];
+	float		f[12];
+	qhandle_t	hShader;
+	void		*ptr;
+	int			payload;	// bytes of op data following this struct (points, text)
+} draw2DCommand_t;
+
+draw2DCommand_t *R_Queue2DCommand(int op, int payloadBytes);
+
+// tr_vita_smp.c: render thread (no-ops elsewhere).
+qboolean R_SmpActive(void);
+void R_SyncRenderThread(void);	// wait for the frame the render thread is drawing
+void R_SmpHandoff(const void *cmds);
+void R_SmpInit(void);
+void R_SmpShutdown(void);
+const void *RB_Draw2D(const void *data);
+void R_DrawString_sgl_Exec(const draw2DCommand_t *cmd);
 
 
 // these are sort of arbitrary limits.
@@ -2466,7 +2693,7 @@ typedef enum {
 // contained in a backEndData_t.  This entire structure is
 // duplicated so the front and back end can run in parallel
 // on an SMP machine
-typedef struct {
+typedef struct backEndData_s {
 	drawSurf_t	drawSurfs[MAX_DRAWSURFS];
 	drawSurf_t  spriteSurfs[MAX_SPRITESURFS];
 	dlight_t	dlights[MAX_DLIGHTS];
@@ -2477,6 +2704,12 @@ typedef struct {
 	refSprite_t sprites[2048];
 	cStaticModelUnpacked_t* staticModels;
 	byte* staticModelData;
+	// Skeleton bone/morph caches filled by the front end (R_AddSkelSurfaces) and read
+	// by the backend (RB_SkelMesh): per frame buffer so the two can run in parallel.
+	skelBoneCache_t	*skelBones;
+	int				*morphCache;
+	int				numSkelBones;
+	int				numMorphs;
 	renderCommandList_t	commands;
 } backEndData_t;
 
@@ -2484,7 +2717,8 @@ extern	int		max_polys;
 extern	int		max_polyverts;
 extern	int		max_termarks;
 
-extern	backEndData_t	*backEndData;	// the second one may not be allocated
+extern	backEndData_t	*backEndData;	// the frame the front end is filling
+extern	backEndData_t	*backEndDataFrames[SMP_FRAMES];
 
 extern	volatile renderCommandList_t	*renderCommandList;
 

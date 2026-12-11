@@ -249,6 +249,17 @@ static	void R_LoadLightmaps(gamelump_t* l) {
                 image[j*4+3] = 255;
 
             }
+        } else if ( tr.overbrightShift == 0 ) {
+            // Fast path: with no overbright shift the color-shift is an
+            // identity copy (byte values can't exceed 255), so skip the
+            // per-pixel shift+normalize and just expand 24->32 bit. Hot
+            // on Vita where a level has hundreds of lightmaps.
+            for ( j = 0 ; j < LIGHTMAP_SIZE * LIGHTMAP_SIZE; j++ ) {
+                image[j*4+0] = buf_p[j*3+0];
+                image[j*4+1] = buf_p[j*3+1];
+                image[j*4+2] = buf_p[j*3+2];
+                image[j*4+3] = 255;
+            }
         } else {
             for ( j = 0 ; j < LIGHTMAP_SIZE * LIGHTMAP_SIZE; j++ ) {
                 R_ColorShiftLightingBytes( &buf_p[j*3], &image[j*4] );
@@ -635,6 +646,56 @@ static void ParseFace( dsurface_t *ds, drawVert_t *verts, msurface_t *surf, int 
     }
 
     numIndexes = LittleLong( ds->numIndexes );
+
+#ifdef __vita__
+    /* Vita: emit srfTriangles_t instead of srfSurfaceFace_t. Empirical
+     * proof that RB_SurfaceFace's tess path triggers the m1l1 vertex
+     * corruption while RB_SurfaceTriangles never does (mask=64 alone
+     * stopped the artefact, mask=128 alone did nothing). The triangle
+     * iterator writes the same tess data with different ordering, so
+     * routing FACE through that codepath preserves lighting/lightmaps
+     * while sidestepping the still-unknown defect.
+     *
+     * Layout: srfTriangles_t + drawVert_t[numPoints] + int[numIndexes],
+     * one hunk allocation to keep cache-friendly. */
+    {
+        srfTriangles_t *tri;
+        size_t tsize = sizeof(*tri) + numPoints * sizeof(tri->verts[0]) + numIndexes * sizeof(tri->indexes[0]);
+        tri = ri.Hunk_Alloc( tsize, h_dontcare );
+        tri->surfaceType = SF_TRIANGLES;
+        tri->numVerts    = numPoints;
+        tri->numIndexes  = numIndexes;
+        tri->verts       = (drawVert_t *)(tri + 1);
+        tri->indexes     = (int *)(tri->verts + numPoints);
+
+        ClearBounds( tri->bounds[0], tri->bounds[1] );
+
+        drawVert_t *vsrc = verts + LittleLong( ds->firstVert );
+        for ( i = 0; i < numPoints; i++ ) {
+            for ( j = 0; j < 3; j++ ) {
+                tri->verts[i].xyz[j]    = LittleFloat( vsrc[i].xyz[j] );
+                tri->verts[i].normal[j] = LittleFloat( vsrc[i].normal[j] );
+            }
+            AddPointToBounds( tri->verts[i].xyz, tri->bounds[0], tri->bounds[1] );
+            for ( j = 0; j < 2; j++ ) {
+                tri->verts[i].st[j]       = LittleFloat( vsrc[i].st[j] );
+                tri->verts[i].lightmap[j] = LittleFloat( vsrc[i].lightmap[j] );
+            }
+            R_ColorShiftLightingBytesAlpha( vsrc[i].color, tri->verts[i].color );
+        }
+
+        int *isrc = indexes + LittleLong( ds->firstIndex );
+        for ( i = 0; i < numIndexes; i++ ) {
+            tri->indexes[i] = LittleLong( isrc[i] );
+            if ( tri->indexes[i] < 0 || tri->indexes[i] >= numPoints ) {
+                ri.Error( ERR_DROP, "Bad index in face-as-triangle surface" );
+            }
+        }
+
+        surf->data = (surfaceType_t *)tri;
+        return;
+    }
+#endif
 
     // create the srfSurfaceFace_t
     sfaceSize = ( int ) &((srfSurfaceFace_t *)0)->points[numPoints];
@@ -1580,7 +1641,7 @@ void R_MovePatchSurfacesToHunk(void) {
         Com_Memcpy( hunkgrid->widthLodError, grid->widthLodError, grid->width * 4 );
 
         hunkgrid->heightLodError = ri.Hunk_Alloc( grid->height * 4, h_dontcare );
-        Com_Memcpy( grid->heightLodError, grid->heightLodError, grid->height * 4 );
+        Com_Memcpy( hunkgrid->heightLodError, grid->heightLodError, grid->height * 4 );
 
         R_FreeSurfaceGridMesh( grid );
 
@@ -1692,6 +1753,7 @@ static	void R_LoadSubmodels(gamelump_t* l) {
         model->type = MOD_BRUSH;
         model->d.bmodel = out;
         Com_sprintf( model->name, sizeof( model->name ), "*%d", i );
+        R_ModelHash_Add( model );
 
         for (j=0 ; j<3 ; j++) {
             out->bounds[0][j] = LittleFloat (in->mins[j]);
@@ -2241,7 +2303,22 @@ RE_LoadWorldMap
 Called directly from cgame
 =================
 */
+#ifdef __vita__
+static void RE_LoadWorldMap_Real( const char *name );
+
 void RE_LoadWorldMap( const char *name ) {
+	VP_BEGIN( lpT );
+	RE_LoadWorldMap_Real( name );
+	lp_acc[LP_WORLD] += VP_Now() - lpT;
+}
+
+static void RE_LoadWorldMap_Real( const char *name ) {
+#else
+void RE_LoadWorldMap( const char *name ) {
+#endif
+	// Replaces the world (and its VBO) the render thread may still be drawing.
+	R_SyncRenderThread();
+
     int			i;
     dheader_t	header;
     fileHandle_t	h;
@@ -2434,8 +2511,16 @@ void RE_LoadWorldMap( const char *name ) {
 
     ri.FS_CloseFile(h);
 
+#ifdef __vita__
+    /* Phase 1: build the world VBO on Vita if r_vita_vbo_world is set.
+     * No-op when the cvar is 0 (default). Safe to call before draw
+     * path uses the VBO (Phase 1b). */
+    R_VitaWorldVBO_Build();
+#endif
+
     ri.UI_LoadResource("*111");
     R_Sphere_InitLights();
+    R_InitSunFlare();
     ri.UI_LoadResource("*112");
     R_InitTerrain();
     ri.UI_LoadResource("*113");

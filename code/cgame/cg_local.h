@@ -34,6 +34,45 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "cm_public.h"
 #include "cg_public.h"
 
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+// CG-PROF (cg_view.c): cgame frame breakdown; CGP_MA_* split CG_ModelAnim (all entities).
+enum {
+    CGP_SNAP, CGP_PREDICT, CGP_VIEW, CGP_PLAYER, CGP_ENTS, CGP_MARKS, CGP_SOUND, CGP_EFFECTS, CGP_TEMPMODELS,
+    CGP_VSS, CGP_TRACERS, CGP_IMPACTS, CGP_BEAMS, CGP_DRAW,
+    CGP_MA_SETUP, CGP_MA_ATTACH, CGP_MA_SHADOW, CGP_MA_STEPS, CGP_MA_VIEW, CGP_MA_ADDREF, CGP_MA_EMITTERS,
+    CGP_MA_CMDS, CGP_MA_COUNT, CGP_SHADOW_HIT, CGP_SHADOW_MISS, CGP_SH_TRACE, CGP_SH_FEET, CGP_SH_MARK, CGP_SH_CALLS, CGP_COUNT
+};
+extern unsigned int cgp_acc[CGP_COUNT];
+// r_vita_perflog, read once a frame: 1 times the frame's sections, 2 also every entity's
+// steps (CGP_LAP, thousands of clock reads a frame). 0: no clock read at all.
+extern int cgp_level;
+#define CGP(slot, stmt) \
+    do { \
+        if (cgp_level) { \
+            unsigned int _cgpT = sceKernelGetProcessTimeLow(); \
+            stmt; \
+            cgp_acc[slot] += sceKernelGetProcessTimeLow() - _cgpT; \
+        } else { \
+            stmt; \
+        } \
+    } while (0)
+// Laps: time since the previous lap goes to slot.
+#define CGP_LAP_START(var) unsigned int var = cgp_level >= 2 ? sceKernelGetProcessTimeLow() : 0
+#define CGP_LAP(var, slot) \
+    do { \
+        if (cgp_level >= 2) { \
+            unsigned int _cgpN = sceKernelGetProcessTimeLow(); \
+            cgp_acc[slot] += _cgpN - var; \
+            var = _cgpN; \
+        } \
+    } while (0)
+#else
+#define CGP(slot, stmt) stmt
+#define CGP_LAP_START(var)
+#define CGP_LAP(var, slot)
+#endif
+
 #ifdef __cplusplus
 class MemArchiver;
 
@@ -554,6 +593,7 @@ extern "C" {
     void     CG_EndTiki(dtiki_t *tiki);
     qboolean CG_Command_ProcessFile(const char *filename, qboolean quiet, dtiki_t *curTiki);
     void     CG_RestartCommandManager();
+    void     CG_ShutdownCommandManager();
     void     CG_CleanUpTempModels();
     qboolean CG_ProcessEntityCommands(int frame, int anim, int entnum, refEntity_t *ent, centity_t *cent);
     void     CG_ClientCommands(refEntity_t *ent, centity_t *cent, int slot);
@@ -916,6 +956,7 @@ qboolean CG_LightStyleColor(int style, int realtime, vec4_t color, qboolean clam
     void CG_LandingSound(centity_t *ent, refEntity_t *pREnt, float volume, int iEquipment);
     void CG_BodyFallSound(centity_t *ent, refEntity_t *pREnt, float volume);
     void CG_InitializeSpecialEffectsManager();
+    void CG_ShutdownSpecialEffectsManager();
     void CG_AddPendingEffects();
 
     //
