@@ -25,7 +25,7 @@ You still need your own copy of the original games. OpenMOHTech replaces only th
 | Allied Assault | Playable (inherited from OpenMoHAA) |
 | Spearhead | Playable (inherited from OpenMoHAA) |
 | Breakthrough | Playable (inherited from OpenMoHAA) |
-| Pacific Assault | Not yet supported. This is the main goal of the project |
+| Pacific Assault | Early: `openmohpa` exe mounts the `.rez` data and draws the shell main menu (2D layer); live beach backdrop and gameplay not yet. See docs/PACIFIC-ASSAULT.md |
 | PS Vita build | Early port merged from [HenryKun55's Vita port](https://github.com/HenryKun55/openmohaa/tree/vita-port), Allied Assault only. See [VITA.md](VITA.md) |
 
 ## Project Goal

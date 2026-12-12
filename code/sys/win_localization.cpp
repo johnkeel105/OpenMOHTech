@@ -232,6 +232,13 @@ cLocalization::cLocalization()
         }
     }
 #endif
+    if (com_target_game && com_target_game->integer == TG_MOHPA) {
+        // Pacific Assault strings are label keys (Shell:Quit) resolved
+        // through localization/mohpa.csf, not global/localization*.txt.
+        LoadCSF("localization/mohpa.csf");
+        return;
+    }
+
     ppszFiles = FS_ListFilteredFiles("global", "txt", "localization*.txt", qfalse, &iFileCount, qtrue);
     Q_strncpyz(szFilename, "global/", sizeof(szFilename));
     memset(szFilename + 8, 0, sizeof(szFilename) - 8);
@@ -372,6 +379,120 @@ void cLocalization::LoadFile(const char *name)
     }
 
     Com_Printf("Loaded %d localization entries\n", m_entries.NumObjects());
+}
+
+/*
+====================
+cLocalization::LoadCSF
+
+Pacific Assault localization: Westwood CSF v3 (localization/mohpa.csf).
+Header ' FSC', version, label count, string count, reserved, language.
+Per label: ' LBL', string count, name length, name; per string:
+' RTS' (or 'WRTS' with an extra speech field), char count, then that
+many UTF-16LE code units each XOR 0xFFFF. Menu titles are the label
+keys, so entries are stored ref=label, loc=string and the existing
+exact-match ConvertString path resolves them.
+====================
+*/
+void cLocalization::LoadCSF(const char *name)
+{
+    byte        *data;
+    int          len;
+    const byte  *p;
+    const byte  *end;
+    unsigned int nlabels;
+    unsigned int i;
+
+    len = FS_ReadFile(name, (void **)&data);
+    if (len < 24 || !data) {
+        Com_Printf("--- Localization: %s not found\n", name);
+        return;
+    }
+
+    if (memcmp(data, " FSC", 4)) {
+        Com_Printf("--- Localization: %s is not a CSF file\n", name);
+        FS_FreeFile(data);
+        return;
+    }
+
+    nlabels = LittleLong(*(unsigned int *)(data + 8));
+    p       = data + 24;
+    end     = data + len;
+
+    for (i = 0; i < nlabels && p + 12 <= end; i++) {
+        unsigned int nstrings;
+        unsigned int namelen;
+        unsigned int j;
+        loc_entry_t  entry;
+        char         label[MAX_QPATH];
+
+        if (memcmp(p, " LBL", 4)) {
+            break;
+        }
+        nstrings = LittleLong(*(unsigned int *)(p + 4));
+        namelen  = LittleLong(*(unsigned int *)(p + 8));
+        p += 12;
+        if (p + namelen > end || namelen >= sizeof(label)) {
+            break;
+        }
+        memcpy(label, p, namelen);
+        label[namelen] = 0;
+        p += namelen;
+
+        for (j = 0; j < nstrings && p + 8 <= end; j++) {
+            unsigned int clen;
+            unsigned int k;
+            qboolean     bExtra;
+            str          text;
+
+            bExtra = !memcmp(p, "WRTS", 4);
+            if (!bExtra && memcmp(p, " RTS", 4)) {
+                p = end;
+                break;
+            }
+            clen = LittleLong(*(unsigned int *)(p + 4));
+            p += 8;
+            if (p + clen * 2 > end) {
+                p = end;
+                break;
+            }
+
+            for (k = 0; k < clen; k++) {
+                unsigned int ch = (p[k * 2] | (p[k * 2 + 1] << 8)) ^ 0xFFFF;
+                if (ch < 0x80) {
+                    text += (char)ch;
+                } else if (ch < 0x800) {
+                    text += (char)(0xC0 | (ch >> 6));
+                    text += (char)(0x80 | (ch & 0x3F));
+                } else {
+                    text += (char)(0xE0 | (ch >> 12));
+                    text += (char)(0x80 | ((ch >> 6) & 0x3F));
+                    text += (char)(0x80 | (ch & 0x3F));
+                }
+            }
+            p += clen * 2;
+
+            if (bExtra && p + 4 <= end) {
+                unsigned int elen = LittleLong(*(unsigned int *)p);
+                p += 4 + elen;
+            }
+
+            if (j == 0) {
+                entry.m_refName = label;
+                entry.m_locName = text;
+                entry.m_r1_rep  = strlen(label);
+                entry.m_r2_rep  = -1;
+                entry.m_r3_rep  = -1;
+                entry.m_l1_rep  = text.length();
+                entry.m_l2_rep  = -1;
+                entry.m_l3_rep  = -1;
+                m_entries.AddObject(entry);
+            }
+        }
+    }
+
+    Com_Printf("Loaded %d localization entries from %s\n", m_entries.NumObjects(), name);
+    FS_FreeFile(data);
 }
 
 static int bjb_strnscmp(const char *a, const char *b, size_t n)

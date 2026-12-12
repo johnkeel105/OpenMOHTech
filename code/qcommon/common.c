@@ -1887,6 +1887,14 @@ void Com_Init( char *commandLine ) {
 
 	Cbuf_AddText( "exec menu.cfg\n" );
 
+	if (com_target_game->integer == TG_MOHPA) {
+		// Pacific Assault's setup launcher writes newconfig.cfg
+		// (resolution, quality, sound keys) and the stock game execs
+		// it at startup; do the same so an existing PA install's
+		// settings carry over. Missing file is harmless.
+		Cbuf_AddText( "exec newconfig.cfg\n" );
+	}
+
 	// Removed in OPM
 	//  Not relevant as there is no auto-configurator
 	//Cbuf_AddText ("exec newconfig.cfg\n");
@@ -3791,6 +3799,20 @@ void Com_InitTargetGameWithType(target_game_e target_game, qboolean bIsDemo)
 		}
         break;
 
+    case TG_MOHPA:
+		// Pacific Assault (MOH-Tech). Network protocol not yet reverse
+		// engineered; 0 = unknown, no stock-server compatibility claimed.
+		Cvar_Set("com_protocol", va("%i", TARGET_GAME_PROTOCOL_MOHPA));
+		Cvar_Set("com_legacyprotocol", va("%i", TARGET_GAME_PROTOCOL_MOHPA));
+		protocol_version_demo = protocol_version_full = TARGET_GAME_PROTOCOL_MOHPA;
+		Cvar_Set("com_target_shortversion", va("%s+%s", TARGET_GAME_VERSION_MOHPA, PRODUCT_VERSION));
+		Cvar_Set("com_target_extension", PRODUCT_EXTENSION_MOHPA);
+		Cvar_Set("com_target_version", va("Medal of Honor: %s %s", com_target_extension->string, com_target_shortversion->string));
+		Cvar_Set("com_gamename", TARGET_GAME_NAME_MOHPA);
+		// PA data lives in "main" (pak*.rez), like Allied Assault.
+		Cvar_Set("fs_basegame", "");
+		break;
+
     default:
 		Com_Error(ERR_FATAL, "Invalid target game '%d'", target_game);
 		return;
@@ -3805,7 +3827,13 @@ Com_InitTargetGame
 ===============
 */
 void Com_InitTargetGame() {
+#ifdef OPENMOHTECH_PACIFIC_ASSAULT
+	// The openmohpa executable targets Pacific Assault by default;
+	// +set com_target_game can still override for development.
+	com_target_game = Cvar_Get("com_target_game", "3", CVAR_INIT|CVAR_PROTECTED);
+#else
 	com_target_game = Cvar_Get("com_target_game", "0", CVAR_INIT|CVAR_PROTECTED);
+#endif
 	com_target_demo = Cvar_Get("com_target_demo", "0", CVAR_INIT|CVAR_PROTECTED);
 	com_target_shortversion = Cvar_Get("com_target_shortversion", "0.00", CVAR_ROM);
 	com_target_version = Cvar_Get("com_target_version", "", CVAR_ROM);

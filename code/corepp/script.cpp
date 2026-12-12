@@ -297,6 +297,11 @@ qboolean Script::AtComment(void)
         return true;
     }
 
+    // Pacific Assault .urc files use /* ... */ block comments
+    if ((*script_p == '/') && (*(script_p + 1) == '*')) {
+        return true;
+    }
+
     return false;
 }
 
@@ -315,7 +320,23 @@ void Script::SkipNonToken(qboolean crossline)
     //
     SkipWhiteSpace(crossline);
     while (AtComment()) {
-        SkipToEOL();
+        if (script_p + 1 < end_p && *script_p == '/' && *(script_p + 1) == '*') {
+            // Block comment: skip to the closing */
+            script_p += 2;
+            while (script_p + 1 < end_p && !(*script_p == '*' && *(script_p + 1) == '/')) {
+                if (*script_p == '\n') {
+                    line++;
+                }
+                script_p++;
+            }
+            if (script_p + 1 < end_p) {
+                script_p += 2;
+            } else {
+                script_p = end_p;
+            }
+        } else {
+            SkipToEOL();
+        }
         SkipWhiteSpace(crossline);
     }
 }

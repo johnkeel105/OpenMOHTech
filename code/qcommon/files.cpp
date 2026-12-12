@@ -33,6 +33,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "q_shared.h"
 #include "qcommon.h"
 #include "unzip.h"
+#include "rez.h"
 
 #ifndef _WIN32
 #   include <sys/types.h>
@@ -220,6 +221,9 @@ typedef struct fileInPack_s {
     unsigned long			pos;		// file info position in zip
     unsigned long			len;		// uncompress file size
 	struct	fileInPack_s*	next;		// next file in the hash
+	// Pacific Assault .rez entries only (see rez.h):
+	int						rezCompType;	// REZ_COMP_*
+	unsigned long			rezCompLen;		// compressed size
 } fileInPack_t;
 
 typedef struct {
@@ -235,6 +239,9 @@ typedef struct {
 	int				hashSize;					// hash table size (power of 2)
 	fileInPack_t*	*hashTable;					// hash table
 	fileInPack_t*	buildBuffer;				// buffer with the filenames etc.
+	// Pacific Assault .rez archives (see rez.h); handle is unused then.
+	qboolean		isRez;
+	rez_archive_t	rezArchive;
 } pack_t;
 
 typedef struct {
@@ -296,6 +303,10 @@ typedef struct {
 	int			zipFilePos;
 	int			zipFileLen;
 	qboolean	zipFile;
+	// Pacific Assault .rez entry being streamed (see rez.h)
+	qboolean	rezFile;
+	rez_stream_t rezStream;
+	FILE		*rezOwnedFile;	// non-NULL when uniqueFILE opened its own FILE
 	char		name[MAX_ZPATH];
 #ifdef __vita__
 	// FS_VitaFOpenFileWriteDeferred: FS_Write appends here, FS_FCloseFile hands the
@@ -468,6 +479,9 @@ static FILE	*FS_FileForHandle( fileHandle_t f ) {
 	}
 	if (fsh[f].zipFile == qtrue) {
 		Com_Error( ERR_DROP, "FS_FileForHandle: can't get FILE on zip file" );
+	}
+	if (fsh[f].rezFile == qtrue) {
+		Com_Error( ERR_DROP, "FS_FileForHandle: can't get FILE on rez file" );
 	}
 	if ( ! fsh[f].handleFiles.file.o ) {
 		Com_Error( ERR_DROP, "FS_FileForHandle: NULL" );
@@ -1171,6 +1185,14 @@ void FS_FCloseFile( fileHandle_t f ) {
 	}
 #endif
 
+	if (fsh[f].rezFile == qtrue) {
+		if ( fsh[f].rezOwnedFile ) {
+			fclose( fsh[f].rezOwnedFile );
+		}
+		Com_Memset( &fsh[f], 0, sizeof( fsh[f] ) );
+		return;
+	}
+
 	if (fsh[f].zipFile == qtrue) {
 		unzCloseCurrentFile( fsh[f].handleFiles.file.z );
 		if ( fsh[f].handleFiles.unique ) {
@@ -1788,6 +1810,44 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 					if(strstr(filename, "ui.qvm"))
 						pak->referenced |= FS_UI_REF;
 
+					if(pak->isRez)
+					{
+						rez_entry_t entry;
+						FILE *rezFile = pak->rezArchive.file;
+
+						entry.name = pakFile->name;
+						entry.dataOffset = (unsigned)pakFile->pos;
+						entry.uncompSize = (unsigned)pakFile->len;
+						entry.compSize = (unsigned)pakFile->rezCompLen;
+						entry.compType = pakFile->rezCompType;
+
+						if(uniqueFILE)
+						{
+							rezFile = Sys_FOpen(pak->pakFilename, "rb");
+							if(rezFile == NULL)
+								Com_Error(ERR_FATAL, "Couldn't open %s", pak->pakFilename);
+							fsh[*file].rezOwnedFile = rezFile;
+						}
+
+						Q_strncpyz(fsh[*file].name, filename, sizeof(fsh[*file].name));
+						fsh[*file].zipFile = qfalse;
+						fsh[*file].rezFile = qtrue;
+						// Mark the handle used (FS_HandleForFile scans for NULL)
+						fsh[*file].handleFiles.file.o = rezFile;
+						if(Rez_StreamOpen(&fsh[*file].rezStream, rezFile, &entry) != 0)
+							Com_Error(ERR_FATAL, "Couldn't seek in %s", pak->pakFilename);
+						fsh[*file].zipFilePos = pakFile->pos;
+						fsh[*file].zipFileLen = pakFile->len;
+
+						if(fs_debug->integer)
+						{
+							Com_Printf("FS_FOpenFileRead: %s (found in '%s')\n",
+									filename, pak->pakFilename);
+						}
+
+						return pakFile->len;
+					}
+
 					if(uniqueFILE)
 					{
 						// open a new file on the pakfile
@@ -1981,6 +2041,10 @@ size_t FS_Read( void *buffer, size_t len, fileHandle_t f ) {
 	buf = (byte *)buffer;
 	fs_readCount += len;
 
+	if (fsh[f].rezFile == qtrue) {
+		return Rez_StreamRead( &fsh[f].rezStream, buffer, len );
+	}
+
 	if (fsh[f].zipFile == qfalse) {
 		remaining = len;
 		tries = 0;
@@ -2110,7 +2174,7 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 		return -1;
 	}
 
-	if (fsh[f].zipFile == qtrue) {
+	if (fsh[f].zipFile == qtrue || fsh[f].rezFile == qtrue) {
 		//FIXME: this is really, really crappy
 		//(but better than what was here before)
 		byte	buffer[PK3_SEEK_BUFFER_SIZE];
@@ -2152,8 +2216,12 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 				if ( remainder == currentPosition ) {
 					return offset;
 				}
-				unzSetOffset(fsh[f].handleFiles.file.z, fsh[f].zipFilePos);
-				unzOpenCurrentFile(fsh[f].handleFiles.file.z);
+				if (fsh[f].rezFile == qtrue) {
+					Rez_StreamReset(&fsh[f].rezStream);
+				} else {
+					unzSetOffset(fsh[f].handleFiles.file.z, fsh[f].zipFilePos);
+					unzOpenCurrentFile(fsh[f].handleFiles.file.z);
+				}
 				//fallthrough
 
 			case FS_SEEK_END:
@@ -2679,6 +2747,100 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 
 /*
 =================
+FS_LoadRezFile
+
+Creates a new pak_t in the search chain for the contents of a
+Pacific Assault .rez (MOPA) archive. See rez.h for the format.
+=================
+*/
+static pack_t *FS_LoadRezFile( const char *rezfile, const char *basename )
+{
+	fileInPack_t	*buildBuffer;
+	pack_t			*pack;
+	rez_archive_t	archive;
+	int				i;
+	size_t			len;
+	long			hash;
+	char			*namePtr;
+
+	if ( Rez_Open( rezfile, &archive ) != 0 ) {
+		return NULL;
+	}
+
+	len = 0;
+	for ( i = 0; i < archive.numEntries; i++ ) {
+		len += strlen( archive.entries[i].name ) + 1;
+	}
+
+	buildBuffer = (fileInPack_t*)Z_Malloc( (archive.numEntries * sizeof( fileInPack_t )) + len );
+	namePtr = ((char *) buildBuffer) + archive.numEntries * sizeof( fileInPack_t );
+
+	for ( i = 1; i <= MAX_FILEHASH_SIZE; i <<= 1) {
+		if (i > archive.numEntries) {
+			break;
+		}
+	}
+
+	pack = (pack_t*)Z_Malloc( sizeof( pack_t ) + i * sizeof(fileInPack_t *) );
+	pack->hashSize = i;
+	pack->hashTable = (fileInPack_t **) (((char *) pack) + sizeof( pack_t ));
+	for(i = 0; i < pack->hashSize; i++) {
+		pack->hashTable[i] = NULL;
+	}
+
+	Q_strncpyz( pack->pakFilename, rezfile, sizeof( pack->pakFilename ) );
+	Q_strncpyz( pack->pakBasename, basename, sizeof( pack->pakBasename ) );
+
+	// strip .rez if needed
+	if ( strlen( pack->pakBasename ) > 4 && !Q_stricmp( pack->pakBasename + strlen( pack->pakBasename ) - 4, ".rez" ) ) {
+		pack->pakBasename[strlen( pack->pakBasename ) - 4] = 0;
+	}
+
+	pack->isRez = qtrue;
+	pack->rezArchive = archive;
+	pack->numfiles = archive.numEntries;
+
+	for ( i = 0; i < archive.numEntries; i++ ) {
+		char filename_inrez[MAX_ZPATH];
+
+		Q_strncpyz( filename_inrez, archive.entries[i].name, sizeof( filename_inrez ) );
+		Q_strlwr( filename_inrez );
+		hash = FS_HashFileName(filename_inrez, pack->hashSize);
+		buildBuffer[i].name = namePtr;
+		strcpy( buildBuffer[i].name, filename_inrez );
+		namePtr += strlen(filename_inrez) + 1;
+		buildBuffer[i].pos = archive.entries[i].dataOffset;
+		buildBuffer[i].len = archive.entries[i].uncompSize;
+		buildBuffer[i].rezCompType = archive.entries[i].compType;
+		buildBuffer[i].rezCompLen = archive.entries[i].compSize;
+		buildBuffer[i].next = pack->hashTable[hash];
+		pack->hashTable[hash] = &buildBuffer[i];
+	}
+
+	// No per-file checksums in the format; checksum the directory
+	// (names + sizes) so pure-server pak comparison still has a value.
+	{
+		int *headerLongs = (int*)Z_Malloc( ( archive.numEntries + 1 ) * sizeof(int) );
+		int numHeaderLongs = 0;
+		headerLongs[numHeaderLongs++] = LittleLong( fs_checksumFeed );
+		for ( i = 0; i < archive.numEntries; i++ ) {
+			if ( archive.entries[i].uncompSize > 0 ) {
+				headerLongs[numHeaderLongs++] = LittleLong( (int)archive.entries[i].uncompSize
+					^ (int)archive.entries[i].compSize
+					^ (int)Com_BlockChecksum( archive.entries[i].name, strlen( archive.entries[i].name ) ) );
+			}
+		}
+		pack->checksum = LittleLong( Com_BlockChecksum( &headerLongs[1], 4 * ( numHeaderLongs - 1 ) ) );
+		pack->pure_checksum = LittleLong( Com_BlockChecksum( headerLongs, 4 * numHeaderLongs ) );
+		Z_Free( headerLongs );
+	}
+
+	pack->buildBuffer = buildBuffer;
+	return pack;
+}
+
+/*
+=================
 FS_FreePak
 
 Frees a pak structure and releases all associated resources
@@ -2687,7 +2849,11 @@ Frees a pak structure and releases all associated resources
 
 static void FS_FreePak(pack_t *thepak)
 {
-	unzClose(thepak->handle);
+	if ( thepak->isRez ) {
+		Rez_Close( &thepak->rezArchive );
+	} else {
+		unzClose(thepak->handle);
+	}
 	Z_Free(thepak->buildBuffer);
 	Z_Free(thepak);
 }
@@ -3567,6 +3733,33 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 	// Get .pk3 files
 	pakfiles = Sys_ListFiles(curpath, ".pk3", NULL, &numfiles, qfalse);
 
+	// Pacific Assault data ships as .rez (MOPA) archives beside/instead
+	// of .pk3; mount them in the same sorted order so the highest pak
+	// number wins regardless of extension.
+	{
+		int numrez = 0;
+		char **rezfiles = Sys_ListFiles(curpath, ".rez", NULL, &numrez, qfalse);
+		if ( rezfiles && numrez > 0 ) {
+			char **merged = (char**)Z_Malloc( ( numfiles + numrez + 1 ) * sizeof(char*) );
+			int i;
+			for ( i = 0; i < numfiles; i++ ) {
+				merged[i] = pakfiles[i];
+			}
+			for ( i = 0; i < numrez; i++ ) {
+				merged[numfiles + i] = rezfiles[i];
+			}
+			merged[numfiles + numrez] = NULL;
+			if ( pakfiles ) {
+				Z_Free( pakfiles );
+			}
+			Z_Free( rezfiles );
+			pakfiles = merged;
+			numfiles += numrez;
+		} else {
+			Sys_FreeFileList( rezfiles );
+		}
+	}
+
 	if ( pakfiles ) {
 		qsort( pakfiles, numfiles, sizeof(char*), paksort );
 	}
@@ -3606,8 +3799,13 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 		if (pakwhich) {
 			// The next .pk3 file is before the next .pk3dir
 			pakfile = FS_BuildOSPath(path, dir, pakfiles[pakfilesi]);
-			if ((pak = FS_LoadZipFile(pakfile, pakfiles[pakfilesi])) == 0) {
-				// This isn't a .pk3! Next!
+			if (FS_IsExt(pakfiles[pakfilesi], ".rez", strlen(pakfiles[pakfilesi]))) {
+				pak = FS_LoadRezFile(pakfile, pakfiles[pakfilesi]);
+			} else {
+				pak = FS_LoadZipFile(pakfile, pakfiles[pakfilesi]);
+			}
+			if (pak == 0) {
+				// This isn't a .pk3/.rez! Next!
 				pakfilesi++;
 				continue;
 			}
@@ -3893,7 +4091,11 @@ void FS_Shutdown( qboolean closemfp ) {
 		next = p->next;
 
 		if ( p->pack ) {
-			unzClose(p->pack->handle);
+			if ( p->pack->isRez ) {
+				Rez_Close( &p->pack->rezArchive );
+			} else {
+				unzClose(p->pack->handle);
+			}
 			Z_Free( p->pack->buildBuffer );
 			Z_Free( p->pack );
 		}
@@ -4553,6 +4755,27 @@ void FS_InitFilesystem( void ) {
 	FS_CheckPak0( );
 #endif
 
+	if ( Cvar_VariableIntegerValue( "com_target_game" ) == TG_MOHPA ) {
+		// Pacific Assault detection: report the .rez archives found
+		// so a misplaced exe (not beside main/pak*.rez) is obvious.
+		searchpath_t *search;
+		int rezPaks = 0;
+		int rezFiles = 0;
+		for ( search = fs_searchpaths; search; search = search->next ) {
+			if ( search->pack && search->pack->isRez ) {
+				rezPaks++;
+				rezFiles += search->pack->numfiles;
+			}
+		}
+		Com_Printf( "Pacific Assault: %d .rez archives, %d files\n", rezPaks, rezFiles );
+		if ( rezPaks == 0 ) {
+			Com_Error( ERR_FATAL, "No Pacific Assault data found.\n"
+				"Put this executable in your Pacific Assault install folder, "
+				"beside the main folder containing pak0.rez, pak1.rez, ...\n"
+				"or point fs_basepath at that folder." );
+		}
+	}
+
 	// if we can't find default.cfg, assume that the paths are
 	// busted and error out now, rather than getting an unreadable
 	// graphics screen when the font fails to load
@@ -4705,7 +4928,9 @@ int		FS_FOpenFileByMode( const char *qpath, fileHandle_t *f, fsMode_t mode ) {
 
 int		FS_FTell( fileHandle_t f ) {
 	int pos;
-	if (fsh[f].zipFile == qtrue) {
+	if (fsh[f].rezFile == qtrue) {
+		pos = (int)fsh[f].rezStream.outPos;
+	} else if (fsh[f].zipFile == qtrue) {
 		pos = unztell(fsh[f].handleFiles.file.z);
 	} else {
 		pos = ftell(fsh[f].handleFiles.file.o);
@@ -4714,6 +4939,9 @@ int		FS_FTell( fileHandle_t f ) {
 }
 
 void	FS_Flush( fileHandle_t f ) {
+	if (fsh[f].rezFile == qtrue || fsh[f].zipFile == qtrue) {
+		return;
+	}
 	fflush(fsh[f].handleFiles.file.o);
 }
 

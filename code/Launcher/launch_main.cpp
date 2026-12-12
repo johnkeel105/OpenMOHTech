@@ -28,7 +28,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include <string>
 #include <vector>
 
-const char *targetGameList[] = {"Base", "Spearhead", "Breakthrough"};
+const char *targetGameList[] = {"Base", "Spearhead", "Breakthrough", "Pacific Assault"};
 
 int main(int argc, const char *argv[])
 {

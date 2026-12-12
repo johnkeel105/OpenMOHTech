@@ -56,6 +56,7 @@ public:
 
 private:
     void LoadFile(const char *name);
+    void LoadCSF(const char *name); // Pacific Assault localization/mohpa.csf
     void GenerateMissing(const char *file_name);
 };
 #endif

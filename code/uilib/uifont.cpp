@@ -296,7 +296,13 @@ void UIFont::setFont(const char *fontname)
 {
     m_font = uii.Rend_LoadFont(fontname);
     if (!m_font) {
-        uii.Sys_Error(ERR_DROP, "Couldn't load font %s\n", fontname);
+        // Pacific Assault data contains a broken font name (`-20 in
+        // dm_primaryselect.urc); fall back instead of dropping.
+        uii.Sys_Printf("Couldn't load font %s, falling back to verdana-14\n", fontname);
+        m_font = uii.Rend_LoadFont("verdana-14");
+        if (!m_font) {
+            uii.Sys_Error(ERR_DROP, "Couldn't load font %s\n", fontname);
+        }
     }
 
     refHandle = uii.GetRefSequence();
@@ -571,6 +577,9 @@ int UIFont::getCharWidth(unsigned short ch)
         index      = m_font->charTable[code].index;
         indirected = m_font->charTable[code].loc;
     } else {
+        if (!m_font->sgl[0]) {
+            return 0;
+        }
         indirected = m_font->sgl[0]->indirection[ch];
         if (indirected < 0 || indirected > 255) {
             return 0;
@@ -579,6 +588,9 @@ int UIFont::getCharWidth(unsigned short ch)
         index = 0;
     }
 
+    if (!m_font->sgl[index] || indirected < 0 || indirected > 255) {
+        return 0;
+    }
     return m_font->sgl[index]->locations[indirected].size[0] * 256.0 * widthMul;
 }
 
@@ -613,13 +625,13 @@ int UIFont::getHeight(const float *virtualScale)
     CheckRefreshFont();
 
     if (virtualScale) {
-        if (m_font) {
+        if (m_font && m_font->sgl[0]) {
             return (m_font->sgl[0]->height * virtualScale[0]);
         } else {
             return (16.0 * virtualScale[1]);
         }
     } else {
-        if (m_font) {
+        if (m_font && m_font->sgl[0]) {
             return m_font->sgl[0]->height;
         } else {
             return 16;

@@ -201,7 +201,7 @@ void UIButton::DrawPressed(void)
         Draw3DBox(clientFrame, true, m_border_color, m_local_alpha);
     }
 
-    m_font->setColor(m_foreground_color);
+    m_font->setColor(getEffectiveForegroundColor());
 
     clientFrame.pos.x += 1;
     clientFrame.pos.y += 1;
@@ -217,7 +217,7 @@ void UIButton::DrawPressed(void)
 
 void UIButton::DrawUnpressed(void)
 {
-    m_font->setColor(m_foreground_color);
+    m_font->setColor(getEffectiveForegroundColor());
     m_font->setAlpha(m_local_alpha);
 
     UIRect2D clientFrame = getClientFrame();

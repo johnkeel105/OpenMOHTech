@@ -109,7 +109,8 @@ void UILayout::ProcessCommands(bool bFullLoad)
         while (m_script->TokenAvailable(true)) {
             token = m_script->GetToken(true);
 
-            if (!strcmp(token, "end.")) {
+            if (!strcmp(token, "end.") || !strcmp(token, "end")) {
+                // Pacific Assault .urc files also use a bare "end"
                 break;
             } else if (!strcmp(token, "include")) {
                 if (m_script->TokenAvailable(false)) {
@@ -139,8 +140,28 @@ void UILayout::ProcessCommands(bool bFullLoad)
                 cl += newname;
                 cls = getClass(cl);
                 if (!cls) {
-                    Com_Printf("Failed to find resource type '%s'\n", token);
-                    break;
+                    // Unknown widget type (Pacific Assault adds several):
+                    // skip its block and keep loading the rest of the file
+                    // instead of aborting the whole menu.
+                    Com_Printf("Skipping unknown resource type '%s' in %s\n", token, m_filename.length() ? m_filename.c_str() : "?");
+
+                    int depth = 0;
+                    while (m_script->TokenAvailable(true)) {
+                        token = m_script->GetToken(true);
+                        if (!strcmp(token, "{")) {
+                            depth++;
+                        } else if (!strcmp(token, "}")) {
+                            depth--;
+                            if (depth <= 0) {
+                                break;
+                            }
+                        } else if (depth == 0) {
+                            // No block follows; nothing to skip. The token
+                            // is consumed, matching the old abort point.
+                            break;
+                        }
+                    }
+                    continue;
                 }
 
                 widget = (UIWidget *)cls->newInstance();
@@ -170,6 +191,12 @@ void UILayout::ProcessCommands(bool bFullLoad)
                             }
 
                             widget->ProcessEvent(ev);
+                        } else {
+                            // Unknown property: consume its arguments so
+                            // they are not retried as property names.
+                            while (m_script->TokenAvailable(false)) {
+                                m_script->GetToken(false);
+                            }
                         }
 
                         if (!m_script->TokenAvailable(true)) {
@@ -198,11 +225,20 @@ void UILayout::ProcessCommands(bool bFullLoad)
                     }
 
                     m_currentwidget->ProcessEvent(ev);
+                } else {
+                    // Unknown top-level property: consume its arguments.
+                    while (m_script->TokenAvailable(false)) {
+                        m_script->GetToken(false);
+                    }
                 }
             }
         }
     } catch (ScriptException& exc) {
         uii.Sys_Printf("UI EXCEPTION : %s\n", exc.string.c_str());
+    } catch (const char *msg) {
+        // Some PA .urc properties throw a plain string from event
+        // handlers; don't let one bad menu abort UI init.
+        uii.Sys_Printf("UI EXCEPTION in %s : %s\n", m_filename.c_str(), msg);
     }
 
     // process post-includes

@@ -119,50 +119,64 @@ list(APPEND CLIENT_BINARY_SOURCES
     ${ASM_SOURCES}
     ${CLIENT_LIBRARY_SOURCES})
 
-add_executable(${CLIENT_BINARY} ${CLIENT_EXECUTABLE_OPTIONS} ${CLIENT_BINARY_SOURCES})
+# One client executable per game, all sharing the OpenMoHAA engine
+# sources: openmohaa (Allied Assault/Spearhead/Breakthrough, selected
+# at runtime with com_target_game) and openmohpa (Pacific Assault,
+# defaults to com_target_game 3 via OPENMOHTECH_PACIFIC_ASSAULT).
+# The PA exe is meant to be dropped into a Pacific Assault install
+# folder beside main/pak*.rez.
+function(create_client_executable CLIENT_TARGET)
+    add_executable(${CLIENT_TARGET} ${CLIENT_EXECUTABLE_OPTIONS} ${CLIENT_BINARY_SOURCES})
 
-target_include_directories(     ${CLIENT_BINARY} PRIVATE ${CLIENT_INCLUDE_DIRS})
-target_include_directories(     ${CLIENT_BINARY} PRIVATE ${SOURCE_DIR}/client)
-target_compile_definitions(     ${CLIENT_BINARY} PRIVATE ${CLIENT_DEFINITIONS})
-target_compile_options(         ${CLIENT_BINARY} PRIVATE ${CLIENT_COMPILE_OPTIONS})
-target_link_libraries(          ${CLIENT_BINARY} PRIVATE ${COMMON_LIBRARIES} ${CLIENT_LIBRARIES})
-target_link_options(            ${CLIENT_BINARY} PRIVATE ${CLIENT_LINK_OPTIONS})
+    target_include_directories(     ${CLIENT_TARGET} PRIVATE ${CLIENT_INCLUDE_DIRS})
+    target_include_directories(     ${CLIENT_TARGET} PRIVATE ${SOURCE_DIR}/client)
+    target_compile_definitions(     ${CLIENT_TARGET} PRIVATE ${CLIENT_DEFINITIONS} ${ARGN})
+    target_compile_options(         ${CLIENT_TARGET} PRIVATE ${CLIENT_COMPILE_OPTIONS})
+    target_link_libraries(          ${CLIENT_TARGET} PRIVATE ${COMMON_LIBRARIES} ${CLIENT_LIBRARIES})
+    target_link_options(            ${CLIENT_TARGET} PRIVATE ${CLIENT_LINK_OPTIONS})
 
-set_output_dirs(${CLIENT_BINARY})
+    set_output_dirs(${CLIENT_TARGET})
 
-if(NOT USE_RENDERER_DLOPEN)
-    target_sources(${CLIENT_BINARY} PRIVATE
-        # These are never simultaneously populated
-        ${RENDERER_GL1_BINARY_SOURCES}
-        ${RENDERER_GL2_BINARY_SOURCES})
+    if(NOT USE_RENDERER_DLOPEN)
+        target_sources(${CLIENT_TARGET} PRIVATE
+            # These are never simultaneously populated
+            ${RENDERER_GL1_BINARY_SOURCES}
+            ${RENDERER_GL2_BINARY_SOURCES})
 
-    target_include_directories( ${CLIENT_BINARY} PRIVATE ${RENDERER_INCLUDE_DIRS})
-    target_compile_definitions( ${CLIENT_BINARY} PRIVATE ${RENDERER_DEFINITIONS})
-    target_compile_options(     ${CLIENT_BINARY} PRIVATE ${RENDERER_COMPILE_OPTIONS})
-    target_link_libraries(      ${CLIENT_BINARY} PRIVATE ${RENDERER_LIBRARIES})
-endif()
+        target_include_directories( ${CLIENT_TARGET} PRIVATE ${RENDERER_INCLUDE_DIRS})
+        target_compile_definitions( ${CLIENT_TARGET} PRIVATE ${RENDERER_DEFINITIONS})
+        target_compile_options(     ${CLIENT_TARGET} PRIVATE ${RENDERER_COMPILE_OPTIONS})
+        target_link_libraries(      ${CLIENT_TARGET} PRIVATE ${RENDERER_LIBRARIES})
+    endif()
 
-# On Vita the modules are real .suprx PRX files (see basegame.cmake),
-# loaded at runtime via code/sys/psp2/dll_psp2.c. basegame.cmake runs
-# *after* this file, so the add_dependencies call that wires the
-# eboot's VPK step to the modules' build lives there.
+    # On Vita the modules are real .suprx PRX files (see basegame.cmake),
+    # loaded at runtime via code/sys/psp2/dll_psp2.c. basegame.cmake runs
+    # *after* this file, so the add_dependencies call that wires the
+    # eboot's VPK step to the modules' build lives there.
 
-foreach(LIBRARY IN LISTS CLIENT_DEPLOY_LIBRARIES)
-    add_custom_command(TARGET ${CLIENT_BINARY} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy
-            ${LIBRARY}
-            $<TARGET_FILE_DIR:${CLIENT_BINARY}>)
+    foreach(LIBRARY IN LISTS CLIENT_DEPLOY_LIBRARIES)
+        add_custom_command(TARGET ${CLIENT_TARGET} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy
+                ${LIBRARY}
+                $<TARGET_FILE_DIR:${CLIENT_TARGET}>)
 
-    install(FILES ${LIBRARY} DESTINATION
-        # install() requires a relative path hence:
-        $<PATH:RELATIVE_PATH,$<TARGET_FILE_DIR:${CLIENT_BINARY}>,${CMAKE_BINARY_DIR}/$<CONFIG>>)
-endforeach()
+        install(FILES ${LIBRARY} DESTINATION
+            # install() requires a relative path hence:
+            $<PATH:RELATIVE_PATH,$<TARGET_FILE_DIR:${CLIENT_TARGET}>,${CMAKE_BINARY_DIR}/$<CONFIG>>)
+    endforeach()
 
-set_target_properties(${CLIENT_BINARY} PROPERTIES DEBUG_POSTFIX ${CMAKE_DEBUG_POSTFIX})
+    set_target_properties(${CLIENT_TARGET} PROPERTIES DEBUG_POSTFIX ${CMAKE_DEBUG_POSTFIX})
 
-INSTALL(TARGETS ${CLIENT_BINARY} DESTINATION ${INSTALL_BINDIR_FULL})
+    INSTALL(TARGETS ${CLIENT_TARGET} DESTINATION ${INSTALL_BINDIR_FULL})
 
-if (MSVC)
-	target_link_options(${CLIENT_BINARY} PRIVATE "/MANIFEST:NO")
-	INSTALL(FILES $<TARGET_PDB_FILE:${CLIENT_BINARY}> DESTINATION ${INSTALL_BINDIR_FULL} OPTIONAL)
+    if (MSVC)
+    	target_link_options(${CLIENT_TARGET} PRIVATE "/MANIFEST:NO")
+    	INSTALL(FILES $<TARGET_PDB_FILE:${CLIENT_TARGET}> DESTINATION ${INSTALL_BINDIR_FULL} OPTIONAL)
+    endif()
+endfunction()
+
+create_client_executable(${CLIENT_BINARY})
+
+if(NOT VITA AND NOT SWITCH)
+    create_client_executable(openmohpa OPENMOHTECH_PACIFIC_ASSAULT)
 endif()
