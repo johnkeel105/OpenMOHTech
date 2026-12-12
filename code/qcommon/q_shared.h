@@ -29,7 +29,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 extern "C" {
 #endif
 
+#ifdef OPENMOHTECH_PACIFIC_ASSAULT
+#define PRODUCT_NAME					"OpenMOHTech Pacific Assault"
+#else
 #define PRODUCT_NAME					"OpenMoHAA"
+#endif
 #define PRODUCT_DATE					__DATE__
 
 #define BASEGAME				"main"
@@ -70,6 +74,20 @@ extern "C" {
 #define HOMEPATH_NAME_UNIX_MOHTT	".mohtt"
 #define HOMEPATH_NAME_WIN_MOHTT		"mohtt"
 #define HOMEPATH_NAME_MACOSX_MOHTT	HOMEPATH_NAME_WIN_MOHTT
+
+// Pacific Assault (MOH-Tech): data also lives in "main" (pak*.rez),
+// so it shares Allied Assault's base game directory name. Its network
+// protocol is not yet reverse engineered; 0 means "unknown", not
+// compatible with any stock server.
+#define GAME_EXTENSION_MOHPA			"main"
+#define PRODUCT_EXTENSION_MOHPA			"Pacific Assault"
+#define TARGET_GAME_VERSION_MOHPA		"1.2"
+#define TARGET_GAME_PROTOCOL_MOHPA		0
+#define TARGET_GAME_NAME_MOHPA			"mohpa"
+
+#define HOMEPATH_NAME_UNIX_MOHPA	".mohpa"
+#define HOMEPATH_NAME_WIN_MOHPA		"mohpa"
+#define HOMEPATH_NAME_MACOSX_MOHPA	HOMEPATH_NAME_WIN_MOHPA
 
 //
 // The target type specifies which content pack the engine targets.
@@ -261,6 +279,7 @@ typedef enum {
     TG_MOH,
     TG_MOHTA,
     TG_MOHTT,
+    TG_MOHPA,
     TG_INVALID
 } target_game_e;
 

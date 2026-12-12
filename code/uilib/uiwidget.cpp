@@ -248,6 +248,42 @@ Event EV_Layout_PressedShader
     "Set the shader to on the background of the widget when it is pressed in"
 );
 
+Event EV_Layout_SelectedShader
+(
+    "selectedshader",
+    EV_DEFAULT,
+    "s",
+    "shaderName",
+    "Pacific Assault: shader drawn while the widget is in the selected state (setselected)"
+);
+
+Event EV_Layout_FgHighlightColor
+(
+    "fghighlightcolor",
+    EV_DEFAULT,
+    "ffff",
+    "red green blue alpha",
+    "Pacific Assault: title colour while hovered or selected"
+);
+
+Event EV_Layout_VirtualDim
+(
+    "virtualdim",
+    EV_DEFAULT,
+    "ff",
+    "width height",
+    "Pacific Assault: design size the widget rect is expressed in (e.g. 1024 768)"
+);
+
+Event EV_Widget_DisabledCvar
+(
+    "disabledcvar",
+    EV_DEFAULT,
+    "s",
+    "cvarname",
+    "Pacific Assault: widget is disabled while the named cvar is non-zero"
+);
+
 Event EV_Layout_FadeIn
 (
     "fadein",
@@ -481,6 +517,10 @@ CLASS_DECLARATION(USignal, UIWidget, NULL) {
     {&EV_Layout_TileShader,         &UIWidget::LayoutTileShader        },
     {&EV_Layout_HoverShader,        &UIWidget::LayoutHoverShader       },
     {&EV_Layout_PressedShader,      &UIWidget::LayoutPressedShader     },
+    {&EV_Layout_SelectedShader,     &UIWidget::LayoutSelectedShader    },
+    {&EV_Layout_FgHighlightColor,   &UIWidget::LayoutFgHighlightColor  },
+    {&EV_Layout_VirtualDim,         &UIWidget::LayoutVirtualDim        },
+    {&EV_Widget_DisabledCvar,       &UIWidget::SetDisabledCvar         },
     {&EV_Layout_FadeIn,             &UIWidget::LayoutFadeIn            },
     {&EV_Layout_StopSound,          &UIWidget::LayoutStopSound         },
     {&EV_Layout_ClickSound,         &UIWidget::LayoutClickSound        },
@@ -678,6 +718,12 @@ UIWidget::UIWidget()
     m_pressedmaterial          = NULL;
     m_hovermaterial_active     = false;
     m_pressedmaterial_active   = false;
+    m_selectedmaterial         = NULL;
+    m_selected                 = false;
+    m_fghighlight_color        = UColor(1, 1, 1, 1);
+    m_bFgHighlight             = false;
+    m_disabledCvar             = "";
+    VectorSet2D(m_vVirtualDim, 0, 0);
     m_direction                = D_NONE;
     m_fadetime                 = 0.0f;
     m_alpha                    = 1.0f;
@@ -883,7 +929,7 @@ void UIWidget::FrameInitialized(void)
 
 void UIWidget::DrawTitle(float x, float y)
 {
-    m_font->setColor(m_foreground_color);
+    m_font->setColor(getEffectiveForegroundColor());
     m_font->Print(x, y, Sys_LV_CL_ConvertString(m_title), -1, getVirtualScale());
 }
 
@@ -1290,6 +1336,13 @@ void UIWidget::LayoutBorderStyle(Event *ev)
         setBorderStyle(border_3D);
     } else if (!stricmp(style, "INDENT_BORDER")) {
         setBorderStyle(border_indent);
+    } else if (!stricmp(style, "RAISED")) {
+        // Pacific Assault: raised bevel. The PA shell art already carries
+        // its own bevel, so draw no extra box (leaving the indent default
+        // would paint a 3D box over the button art).
+        setBorderStyle(border_none);
+    } else if (!stricmp(style, "OUTLINE_IN")) {
+        setBorderStyle(border_outline);
     }
 }
 
@@ -1318,6 +1371,52 @@ void UIWidget::LayoutHoverShader(Event *ev)
 void UIWidget::LayoutPressedShader(Event *ev)
 {
     setPressedMaterial(uWinMan.RegisterShader(ev->GetString(1)));
+}
+
+void UIWidget::LayoutSelectedShader(Event *ev)
+{
+    m_selectedmaterial = uWinMan.RegisterShader(ev->GetString(1));
+}
+
+void UIWidget::LayoutFgHighlightColor(Event *ev)
+{
+    m_fghighlight_color = UColor(ev->GetFloat(1), ev->GetFloat(2), ev->GetFloat(3), ev->GetFloat(4));
+    m_bFgHighlight      = true;
+}
+
+void UIWidget::LayoutVirtualDim(Event *ev)
+{
+    // Pacific Assault widgets express rect in a per-widget design space
+    // (usually 1024x768) while the menu container stays in 640x480 space.
+    if (ev->NumArgs() >= 2 && ev->GetFloat(1) > 0 && ev->GetFloat(2) > 0) {
+        m_vVirtualDim[0] = ev->GetFloat(1);
+        m_vVirtualDim[1] = ev->GetFloat(2);
+        m_bVirtual       = true;
+    }
+}
+
+void UIWidget::SetDisabledCvar(Event *ev)
+{
+    m_disabledCvar = ev->GetString(1);
+}
+
+void UIWidget::setSelected(bool selected)
+{
+    m_selected = selected;
+}
+
+bool UIWidget::isSelected(void)
+{
+    return m_selected;
+}
+
+UColor UIWidget::getEffectiveForegroundColor(void)
+{
+    if (m_bFgHighlight && (m_hovermaterial_active || m_selected)) {
+        return m_fghighlight_color;
+    }
+
+    return m_foreground_color;
 }
 
 void UIWidget::LayoutFadeIn(Event *ev)
@@ -1631,6 +1730,11 @@ void UIWidget::Disable(void)
 
 bool UIWidget::isEnabled(void)
 {
+    // Pacific Assault disabledcvar: inverse of enabledcvar
+    if (m_disabledCvar.length() && UI_GetCvarInt(m_disabledCvar.c_str(), 0) != 0) {
+        return false;
+    }
+
     if (!strcmp(m_enabledCvar.c_str(), "")) {
         return m_enabled;
     }
@@ -1991,6 +2095,11 @@ void UIWidget::Display(const UIRect2D& drawframe, float parent_alpha)
     } else if (m_hovermaterial_active && m_hovermaterial != NULL) {
         uii.Rend_DrawPicStretched(
             0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, m_hovermaterial->GetMaterial()
+        );
+    } else if (m_selected && m_selectedmaterial != NULL) {
+        // Pacific Assault selected state (persistent, under hover/pressed)
+        uii.Rend_DrawPicStretched(
+            0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, m_selectedmaterial->GetMaterial()
         );
     }
 
@@ -2496,6 +2605,10 @@ void UIWidget::SetVirtualScale(vec2_t out)
 
         out[0] = uid.vidWidth / minWidth * m_scaleCvar->value;
         out[1] = uid.vidHeight / minHeight * m_scaleCvar->value;
+    } else if (m_vVirtualDim[0] > 0 && m_vVirtualDim[1] > 0) {
+        // Pacific Assault virtualdim design space
+        out[0] = uid.vidWidth / m_vVirtualDim[0];
+        out[1] = uid.vidHeight / m_vVirtualDim[1];
     } else {
         out[0] = uid.vidWidth / 640.0;
         out[1] = uid.vidHeight / 480.0;

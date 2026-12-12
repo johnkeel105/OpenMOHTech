@@ -305,6 +305,11 @@ void UILabel::Draw(void)
         if (*string) {
             string = Sys_LV_CL_ConvertString(string);
         }
+#else
+        // Pacific Assault titles are CSF label keys (Shell:ConfirmQuit)
+        if (*string && com_target_game->integer == TG_MOHPA) {
+            string = Sys_LV_CL_ConvertString(string);
+        }
 #endif
     }
 

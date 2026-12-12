@@ -373,7 +373,12 @@ bool bindlistener::Load(Script& script)
         token = script.GetToken(true);
 
         if (!token.length() || !ValidEvent(token)) {
-            throw "invalid token";
+            // Pacific Assault bind files carry extra properties;
+            // skip the unknown token and its arguments.
+            while (script.TokenAvailable(false)) {
+                script.GetToken(false);
+            }
+            continue;
         }
 
         Event *event = new Event(token);

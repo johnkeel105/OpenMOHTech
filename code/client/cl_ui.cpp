@@ -2922,6 +2922,103 @@ void UI_HideMenu_f(void)
 
 /*
 ====================
+UI_ShowMenuCvar_f
+
+Pacific Assault: showmenucvar <menu> <slotcvar>
+Shows <menu> in the slot named by the cvar, hiding whatever menu the
+slot previously held. "back"/"blank"/"none" just clear the slot. The
+shell script also polls these cvars to fly the camera; showing/hiding
+here keeps the in-game menus (no script tracker) working too.
+====================
+*/
+void UI_ShowMenuCvar_f(void)
+{
+    const char *name;
+    const char *slot;
+    cvar_t     *slotCvar;
+
+    if (Cmd_Argc() <= 2) {
+        Com_Printf("Usage: showmenucvar <menuname> <slotcvar>\n");
+        return;
+    }
+
+    name     = Cmd_Argv(1);
+    slot     = Cmd_Argv(2);
+    slotCvar = Cvar_Get(slot, "", 0);
+
+    if (slotCvar->string[0] && Q_stricmp(slotCvar->string, name)) {
+        UI_HideMenu(slotCvar->string, qfalse);
+    }
+
+    if (!Q_stricmp(name, "back") || !Q_stricmp(name, "blank") || !Q_stricmp(name, "none")) {
+        Cvar_Set(slot, "");
+        return;
+    }
+
+    Cvar_Set(slot, name);
+    UI_ShowMenu(name, qfalse);
+}
+
+/*
+====================
+UI_SetSelected_f
+
+Pacific Assault: setselected <menu> <widget>
+Marks one widget of a menu selected (selectedshader/fghighlightcolor),
+clearing the selected state of the menu's other widgets.
+====================
+*/
+void UI_SetSelected_f(void)
+{
+    Menu *menu;
+    int   i;
+
+    if (Cmd_Argc() <= 2) {
+        Com_Printf("Usage: setselected <menuname> <widgetname>\n");
+        return;
+    }
+
+    menu = menuManager.FindMenu(Cmd_Argv(1));
+    if (!menu) {
+        return;
+    }
+
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget *widget = menu->m_itemlist.ObjectAt(i);
+        widget->setSelected(!Q_stricmp(widget->getName(), Cmd_Argv(2)));
+    }
+}
+
+/*
+====================
+UI_ResetActiveStates_f
+
+Pacific Assault: resetactivestates <menu>
+Clears selected state for every widget of a menu.
+====================
+*/
+void UI_ResetActiveStates_f(void)
+{
+    Menu *menu;
+    int   i;
+
+    if (Cmd_Argc() <= 1) {
+        Com_Printf("Usage: resetactivestates <menuname>\n");
+        return;
+    }
+
+    menu = menuManager.FindMenu(Cmd_Argv(1));
+    if (!menu) {
+        return;
+    }
+
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        menu->m_itemlist.ObjectAt(i)->setSelected(false);
+    }
+}
+
+/*
+====================
 UI_WidgetCommand_f
 ====================
 */
@@ -4998,6 +5095,15 @@ CL_TryStartIntro
 */
 void CL_TryStartIntro(void)
 {
+    if (com_target_game->integer == TG_MOHPA) {
+        // Pacific Assault boots straight into the shell main menu
+        // (stock loads the shell_start scene and its hovermenu script;
+        // the live scene is not wired up yet, so show the 2D menu).
+        cls.startStage = 0;
+        UI_PushMenu("shell_mainmenu");
+        return;
+    }
+
     if (developer->integer || !cl_playintro->integer) {
         UI_ToggleConsole();
     } else {
@@ -5199,6 +5305,9 @@ void CL_ShutdownUI(void)
     Cmd_RemoveCommand("forcemenu");
     Cmd_RemoveCommand("popmenu");
     Cmd_RemoveCommand("showmenu");
+    Cmd_RemoveCommand("showmenucvar");
+    Cmd_RemoveCommand("setselected");
+    Cmd_RemoveCommand("resetactivestates");
     Cmd_RemoveCommand("widgetcommand");
     Cmd_RemoveCommand("listmenus");
     Cmd_RemoveCommand("togglemenu");
@@ -5334,6 +5443,20 @@ void CL_InitializeUI(void)
     int    i;
 
     // Register all variables
+    if (com_target_game->integer == TG_MOHPA) {
+        // Pacific Assault shell/menu cvars read by .urc files and scripts
+        Cvar_Get("ui_allowContinue", "0", 0);
+        Cvar_Get("ui_hovertarget", "", 0);
+        Cvar_Get("ui_quitscreen", "0", 0);
+        Cvar_Get("ui_displayhero", "0", 0);
+        Cvar_Get("cl_previewBuild", "0", 0);
+        Cvar_Get("shellmenu_root_menu", "", 0);
+        Cvar_Get("shellmenu_sub", "", 0);
+        Cvar_Get("shellmenu_config", "", 0);
+        Cvar_Get("gamesub", "", 0);
+        Cvar_Get("gameconfig", "", 0);
+    }
+
     ui_minicon         = Cvar_Get("ui_minicon", "0", 1);
     ui_gmbox           = Cvar_Get("ui_gmbox", "1", 1);
     ui_consoleposition = Cvar_Get("ui_consoleposition", "", 1);
@@ -5410,6 +5533,10 @@ void CL_InitializeUI(void)
     Cmd_AddCommand("popmenu", UI_PopMenu_f);
     Cmd_AddCommand("showmenu", UI_ShowMenu_f);
     Cmd_AddCommand("hidemenu", UI_HideMenu_f);
+    // Pacific Assault menu commands
+    Cmd_AddCommand("showmenucvar", UI_ShowMenuCvar_f);
+    Cmd_AddCommand("setselected", UI_SetSelected_f);
+    Cmd_AddCommand("resetactivestates", UI_ResetActiveStates_f);
     Cmd_AddCommand("widgetcommand", UI_WidgetCommand_f);
     Cmd_AddCommand("globalwidgetcommand", UI_GlobalWidgetCommand_f);
     Cmd_AddCommand("listmenus", UI_ListMenus_f);
@@ -5570,7 +5697,11 @@ void CL_InitializeUI(void)
     }
 
     // find the main menu
-    mainmenu = menuManager.FindMenu("main");
+    if (com_target_game->integer == TG_MOHPA) {
+        mainmenu = menuManager.FindMenu("shell_mainmenu");
+    } else {
+        mainmenu = menuManager.FindMenu("main");
+    }
 
     IN_MouseOn();
 

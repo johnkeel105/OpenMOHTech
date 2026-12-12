@@ -138,6 +138,13 @@ protected:
     UIReggedMaterial     *m_pressedmaterial;
     bool                  m_hovermaterial_active;
     bool                  m_pressedmaterial_active;
+    // Pacific Assault (.urc dialect extensions, see docs/PACIFIC-ASSAULT.md)
+    UIReggedMaterial     *m_selectedmaterial;
+    bool                  m_selected;
+    UColor                m_fghighlight_color;
+    bool                  m_bFgHighlight;
+    str                   m_disabledCvar;
+    vec2_t                m_vVirtualDim; // design size from virtualdim, 0 = unset
     direction_t           m_direction;
     direction_t           m_direction_orig;
     motion_t              m_motiontype;
@@ -234,6 +241,9 @@ public:
     void LayoutTileShader(Event *ev);
     void LayoutHoverShader(Event *ev);
     void LayoutPressedShader(Event *ev);
+    void LayoutSelectedShader(Event *ev);
+    void LayoutFgHighlightColor(Event *ev);
+    void LayoutVirtualDim(Event *ev);
     void LayoutFadeIn(Event *ev);
     void LayoutStopSound(Event *ev);
     void LayoutClickSound(Event *ev);
@@ -250,7 +260,12 @@ public:
     void TextAlignment(Event *ev);
     void LayoutAliasCache(Event *ev);
     void SetEnabledCvar(Event *ev);
+    void SetDisabledCvar(Event *ev);
     void SetScaleCvar(Event *ev);
+    void setSelected(bool selected);
+    bool isSelected(void);
+    // Foreground colour honouring PA fghighlightcolor while hovered/selected
+    UColor getEffectiveForegroundColor(void);
 
     // Added in 2.0
     //====
@@ -421,6 +436,10 @@ extern Event EV_Layout_Shader;
 extern Event EV_Layout_TileShader;
 extern Event EV_Layout_HoverShader;
 extern Event EV_Layout_PressedShader;
+extern Event EV_Layout_SelectedShader;
+extern Event EV_Layout_FgHighlightColor;
+extern Event EV_Layout_VirtualDim;
+extern Event EV_Widget_DisabledCvar;
 extern Event EV_Layout_FadeIn;
 extern Event EV_Layout_StopSound;
 extern Event EV_Layout_ClickSound;

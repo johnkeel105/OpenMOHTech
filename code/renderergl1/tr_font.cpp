@@ -715,6 +715,10 @@ fontheader_t* R_LoadFont(const char* name) {
         while (ref && !error)
         {
             token = COM_Parse(&ref);
+            if (!token[0]) {
+                // Pacific Assault font files end with trailing whitespace
+                break;
+            }
             if (!Q_stricmp(token, "CodePage"))
             {
                 header->codePage = atoi(COM_Parse(&ref));
@@ -824,7 +828,7 @@ fontheader_t* R_LoadFont(const char* name) {
             }
             else
             {
-                ri.Printf(PRINT_WARNING, "LoadFont: Bad Token %s\n", name);
+                ri.Printf(PRINT_WARNING, "LoadFont: Bad Token %s (token '%s')\n", name, token);
                 error = qtrue;
                 break;
             }
@@ -889,7 +893,10 @@ void R_LoadFontShader(fontheader_sgl_t* font)
     save = r_sequencenumber;
     r_sequencenumber = -1;
     Com_sprintf(filename, sizeof(filename), "gfx/fonts/%s", font->name);
-    font->shader = R_FindShader(filename, -1, qfalse, qfalse, qfalse, qfalse);
+    // LIGHTMAP_2D: Pacific Assault has no .shader scripts defining the
+    // font atlases, so the default shader must be a 2D one (LIGHTMAP_NONE
+    // would make it vertex-lit and crash drawing text without a world).
+    font->shader = R_FindShader(filename, LIGHTMAP_2D, qfalse, qfalse, qfalse, qfalse);
     r_sequencenumber = save;
 
     if (!font->shader) {

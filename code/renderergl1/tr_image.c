@@ -1549,6 +1549,136 @@ typedef enum DXGI_FORMAT {
                          (((ui32_t)((x)[3])) << 24) )
 
 
+
+/*
+=================
+DDS software decode
+
+Pacific Assault textures are DDS (DXT1/3/5, some non-power-of-two like
+the 184x104 shell logo, a few uncompressed). When S3TC upload is not
+available or the size is NPOT, decode the base mip to RGBA32 instead of
+rejecting the image.
+=================
+*/
+static void DDS_DecodeColorBlock(const byte* block, byte* out, int width, int bx, int by, qboolean bAlpha)
+{
+	unsigned int c0 = block[0] | (block[1] << 8);
+	unsigned int c1 = block[2] | (block[3] << 8);
+	unsigned int bits = block[4] | (block[5] << 8) | (block[6] << 16) | ((unsigned int)block[7] << 24);
+	byte colors[4][4];
+	int i, x, y;
+
+	colors[0][0] = (byte)(((c0 >> 11) & 31) * 255 / 31);
+	colors[0][1] = (byte)(((c0 >> 5) & 63) * 255 / 63);
+	colors[0][2] = (byte)((c0 & 31) * 255 / 31);
+	colors[0][3] = 255;
+	colors[1][0] = (byte)(((c1 >> 11) & 31) * 255 / 31);
+	colors[1][1] = (byte)(((c1 >> 5) & 63) * 255 / 63);
+	colors[1][2] = (byte)((c1 & 31) * 255 / 31);
+	colors[1][3] = 255;
+
+	if (c0 > c1 || bAlpha) {
+		for (i = 0; i < 3; i++) {
+			colors[2][i] = (byte)((2 * colors[0][i] + colors[1][i]) / 3);
+			colors[3][i] = (byte)((colors[0][i] + 2 * colors[1][i]) / 3);
+		}
+		colors[2][3] = 255;
+		colors[3][3] = 255;
+	} else {
+		for (i = 0; i < 3; i++) {
+			colors[2][i] = (byte)((colors[0][i] + colors[1][i]) / 2);
+		}
+		colors[2][3] = 255;
+		colors[3][0] = colors[3][1] = colors[3][2] = 0;
+		colors[3][3] = 0;
+	}
+
+	for (y = 0; y < 4; y++) {
+		for (x = 0; x < 4; x++) {
+			int px = bx * 4 + x;
+			int py = by * 4 + y;
+			int idx = (bits >> (2 * (y * 4 + x))) & 3;
+			byte* dst;
+			if (px >= width) {
+				continue;
+			}
+			dst = out + (py * width + px) * 4;
+			dst[0] = colors[idx][0];
+			dst[1] = colors[idx][1];
+			dst[2] = colors[idx][2];
+			dst[3] = colors[idx][3];
+		}
+	}
+}
+
+static byte* DDS_DecodeDXT(const byte* data, int width, int height, int fourCC)
+{
+	int blockSize = (fourCC == (int)EncodeFourCC("DXT1")) ? 8 : 16;
+	int blocksX = (width + 3) / 4;
+	int blocksY = (height + 3) / 4;
+	byte* out = ri.Malloc(width * height * 4);
+	int bx, by;
+
+	for (by = 0; by < blocksY; by++) {
+		for (bx = 0; bx < blocksX; bx++) {
+			const byte* block = data + (by * blocksX + bx) * blockSize;
+			int x, y;
+
+			if (blockSize == 8) {
+				DDS_DecodeColorBlock(block, out, width, bx, by, qfalse);
+			} else if (fourCC == (int)EncodeFourCC("DXT2") || fourCC == (int)EncodeFourCC("DXT3")) {
+				/* explicit 4-bit alpha, then colour block */
+				DDS_DecodeColorBlock(block + 8, out, width, bx, by, qtrue);
+				for (y = 0; y < 4; y++) {
+					for (x = 0; x < 4; x++) {
+						int px = bx * 4 + x;
+						int py = by * 4 + y;
+						byte a;
+						if (px >= width || py >= height) {
+							continue;
+						}
+						a = (x & 1) ? (block[y * 2 + x / 2] >> 4) : (block[y * 2 + x / 2] & 15);
+						out[(py * width + px) * 4 + 3] = (byte)(a * 17);
+					}
+				}
+			} else {
+				/* DXT4/5 interpolated alpha, then colour block */
+				byte alphas[8];
+				int i;
+				alphas[0] = block[0];
+				alphas[1] = block[1];
+				if (alphas[0] > alphas[1]) {
+					for (i = 2; i < 8; i++) {
+						alphas[i] = (byte)(((8 - i) * alphas[0] + (i - 1) * alphas[1]) / 7);
+					}
+				} else {
+					for (i = 2; i < 6; i++) {
+						alphas[i] = (byte)(((6 - i) * alphas[0] + (i - 1) * alphas[1]) / 5);
+					}
+					alphas[6] = 0;
+					alphas[7] = 255;
+				}
+				DDS_DecodeColorBlock(block + 8, out, width, bx, by, qtrue);
+				for (y = 0; y < 4; y++) {
+					for (x = 0; x < 4; x++) {
+						int px = bx * 4 + x;
+						int py = by * 4 + y;
+						int bitpos = 3 * (y * 4 + x);
+						unsigned int idx;
+						if (px >= width || py >= height) {
+							continue;
+						}
+						idx = (block[2 + bitpos / 8] | (block[3 + bitpos / 8] << 8)) >> (bitpos % 8);
+						out[(py * width + px) * 4 + 3] = alphas[idx & 7];
+					}
+				}
+			}
+		}
+	}
+
+	return out;
+}
+
 static void LoadDDS(const char* name, byte** pic, int* width, int* height, qboolean* hasAlpha, int* glCompressMode, int* numMipmaps, int* piMipmapsAvailable) {
 	int len;
 	unsigned int signature;
@@ -1627,6 +1757,10 @@ static void LoadDDS(const char* name, byte** pic, int* width, int* height, qbool
 	} else if (ddsHeader.fourCC == EncodeFourCC("DXT5")) {
 		intSize = 4;
 		*glCompressMode = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+	} else if (LittleLong(ddsHeader.rgbBitCount) == 32) {
+		/* uncompressed 32bpp (a handful of Pacific Assault textures) */
+		intSize = 0;
+		*glCompressMode = 0;
 	} else {
 		ri.FS_CloseFile(handle);
 		return;
@@ -1638,17 +1772,65 @@ static void LoadDDS(const char* name, byte** pic, int* width, int* height, qbool
 	minHeight = ddsHeader.height;
 	for (h = 1; h < ddsHeader.height; h *= 2) {}
 
-	if (w != ddsHeader.width || h != ddsHeader.height) {
-		ri.FS_CloseFile(handle);
-		if (w == ddsHeader.width) {
-			ri.Printf(PRINT_DEVELOPER, "LoadDDS: Image %s - height not a power of 2\n", name);
-		} else if (h == ddsHeader.height) {
-			ri.Printf(PRINT_DEVELOPER, "LoadDDS: Image %s - width not a power of 2\n", name);
-		} else {
-			ri.Printf(PRINT_DEVELOPER, "LoadDDS: Image %s - width and height not a powers of 2\n", name);
-		}
+	/* Compressed upload needs power-of-two + S3TC; anything else is
+	 * decoded in software below (Pacific Assault ships NPOT DDS). */
+	{
+		qboolean bPow2 = (w == ddsHeader.width && h == ddsHeader.height);
+		qboolean bS3TC = (glConfig.textureCompression == TC_S3TC || glConfig.textureCompression == TC_S3TC_ARB);
 
-		return;
+		if (!intSize || !bPow2 || !bS3TC) {
+			int pitch;
+			byte* raw;
+
+			*width = ddsHeader.width;
+			*height = ddsHeader.height;
+			*hasAlpha = qtrue;
+			*glCompressMode = 0;
+			*piMipmapsAvailable = 1;
+			if (*numMipmaps) {
+				*numMipmaps = 1;
+			}
+
+			if (intSize) {
+				int blockSize = (ddsHeader.fourCC == EncodeFourCC("DXT1")) ? 8 : 16;
+				size = ((ddsHeader.width + 3) / 4) * ((ddsHeader.height + 3) / 4) * blockSize;
+				raw = ri.Malloc(size);
+				ri.FS_Read(raw, size, handle);
+				ri.FS_CloseFile(handle);
+				*pic = DDS_DecodeDXT(raw, *width, *height, ddsHeader.fourCC);
+				ri.Free(raw);
+			} else {
+				unsigned int rMask = LittleLong(ddsHeader.rBitMask);
+				unsigned int gMask = LittleLong(ddsHeader.gBitMask);
+				unsigned int bMask = LittleLong(ddsHeader.bBitMask);
+				unsigned int aMask = LittleLong(ddsHeader.aBitMask);
+				int x, y;
+
+				pitch = (ddsHeader.flags & _DDSFLAGS_PITCH) ? ddsHeader.pitchOrFirstMipSize : ddsHeader.width * 4;
+				raw = ri.Malloc(pitch * ddsHeader.height);
+				ri.FS_Read(raw, pitch * ddsHeader.height, handle);
+				ri.FS_CloseFile(handle);
+
+				*pic = ri.Malloc(ddsHeader.width * ddsHeader.height * 4);
+				for (y = 0; y < ddsHeader.height; y++) {
+					for (x = 0; x < ddsHeader.width; x++) {
+						unsigned int px = *(unsigned int*)(raw + y * pitch + x * 4);
+						byte* dst = *pic + (y * ddsHeader.width + x) * 4;
+						dst[0] = rMask ? (byte)(((px & rMask) >> 16) & 255) : 0;
+						dst[1] = gMask ? (byte)(((px & gMask) >> 8) & 255) : 0;
+						dst[2] = bMask ? (byte)((px & bMask) & 255) : 0;
+						dst[3] = aMask ? (byte)(((px & aMask) >> 24) & 255) : 255;
+						/* masks above assume the usual A8R8G8B8 layout;
+						 * swap R/B when the file says otherwise */
+						if (rMask == 0x000000ff) {
+							byte t = dst[0]; dst[0] = dst[2]; dst[2] = t;
+						}
+					}
+				}
+				ri.Free(raw);
+			}
+			return;
+		}
 	}
 
 	//
@@ -1679,6 +1861,20 @@ static void LoadDDS(const char* name, byte** pic, int* width, int* height, qbool
 	size = ddsHeader.pitchOrFirstMipSize;
 	if (*piMipmapsAvailable > 1) {
 		size = intSize * ddsHeader.pitchOrFirstMipSize;
+	}
+	if (!size) {
+		/* Pacific Assault DDS files leave pitchOrFirstMipSize at 0;
+		 * compute the compressed size from dimensions + mip count. */
+		int blockSize = (ddsHeader.fourCC == EncodeFourCC("DXT1")) ? 8 : 16;
+		int mw = ddsHeader.width;
+		int mh = ddsHeader.height;
+		int mip;
+		size = 0;
+		for (mip = 0; mip < *piMipmapsAvailable; mip++) {
+			size += ((mw + 3) / 4) * ((mh + 3) / 4) * blockSize;
+			if (mw > 1) mw /= 2;
+			if (mh > 1) mh /= 2;
+		}
 	}
 
 	*pic = ri.Malloc(size);
@@ -2617,7 +2813,9 @@ static void R_LoadImage(const char* name, byte** pic, int* width, int* height, q
 
 	strcpy(altname, name);
 	len = strlen(altname);
-	if (glConfig.textureCompression == TC_S3TC || glConfig.textureCompression == TC_S3TC_ARB)
+	/* DDS is tried unconditionally: Pacific Assault textures are DDS
+	 * (often named .tga in shaders); LoadDDS falls back to software
+	 * decode when S3TC upload is unavailable. */
 	{
 		len = strlen(altname);
 		altname[len - 3] = 'd';
