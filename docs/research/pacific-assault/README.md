@@ -28,7 +28,11 @@ project; the documents describe formats and behaviour (facts), not copied code.
 Per-function census CSVs (address, size, evidence, tier, class, subsystem,
 attribution): `mohpa-functions.csv` (80,278 rows),
 `mohpa_server-functions.csv`, `mohpa_hag-functions.csv`, and
-`menu-functions.csv` (the 16,479-row menu-scope subset).
+`menu-functions.csv` (the 16,479-row menu-scope subset). The client and
+server ledgers are stored split into `.part1`–`.part4` chunks (upload size
+limit); reassemble with
+`cat mohpa-functions.csv.part* > mohpa-functions.csv` (likewise for the
+server ledger).
 
 ## Tools (`tools/`)
 
