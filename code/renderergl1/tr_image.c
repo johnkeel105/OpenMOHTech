@@ -2699,7 +2699,12 @@ static void R_LoadImage(const char* name, byte** pic, int* width, int* height, q
 				altname[len - 1] = 's';
 				LoadDDS(altname, pic, width, height, hasAlpha, glCompressMode, numMipmaps, piMipmapsAvailable);
 			}
-			*piMipmapsAvailable = 1;
+			// A DDS hit already reported its real mip count; forcing
+			// 1 here made UploadCompressed re-upload mip 1 data for
+			// every deeper level.  Only the JPG/TGA paths are 1.
+			if (!*glCompressMode) {
+				*piMipmapsAvailable = 1;
+			}
 		}
 		else if (!Q_stricmp(name + len - 4, ".pcx")) {
 			LoadPCX32(name, pic, width, height);
@@ -3623,7 +3628,122 @@ void	R_SkinList_f( void ) {
 
 /*
 ===============
+R_DecodeDXTToRGBA
+
+Software-decode the base mip of a DXT1/3/5 image to canonical
+RGBA.  R_LoadImage hands compressed DDS data back untouched for
+GL upload, but R_LoadRawImage consumers (the SDL mouse cursor,
+font accent composition) contractually expect width*height*4
+RGBA bytes.  Allied Assault's mouse_cursor.tga satisfied that;
+Pacific Assault ships only gfx/2d/mouse_cursor.dds (DXT5), so
+the raw DXT bytes were being built into an OS cursor verbatim --
+the dotted garbage sprite at the mouse position in shell-menu
+screenshots.  Returns NULL on an unsupported mode.
+===============
+*/
+static byte *R_DecodeDXTToRGBA(const byte *src, int width, int height, int glCompressMode)
+{
+    byte *dst;
+    int bx, by, x, y;
+    int blockSize = (glCompressMode == GL_COMPRESSED_RGB_S3TC_DXT1_EXT ||
+                     glCompressMode == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT) ? 8 : 16;
+    qboolean isDXT1 = (blockSize == 8);
+    qboolean isDXT5 = (glCompressMode == GL_COMPRESSED_RGBA_S3TC_DXT5_EXT);
+
+    if (width <= 0 || height <= 0) {
+        return NULL;
+    }
+    dst = ri.Malloc(width * height * 4);
+
+    for (by = 0; by < height; by += 4) {
+        for (bx = 0; bx < width; bx += 4) {
+            const byte *block = src + ((by / 4) * ((width + 3) / 4) + (bx / 4)) * blockSize;
+            const byte *colorBlock = block + (isDXT1 ? 0 : 8);
+            unsigned short c0 = colorBlock[0] | (colorBlock[1] << 8);
+            unsigned short c1 = colorBlock[2] | (colorBlock[3] << 8);
+            unsigned int colorIndices = colorBlock[4] | (colorBlock[5] << 8) |
+                                        (colorBlock[6] << 16) | ((unsigned int)colorBlock[7] << 24);
+            byte colors[4][4];
+            byte alphas[16];
+            int i;
+
+            for (i = 0; i < 2; i++) {
+                unsigned short c = i ? c1 : c0;
+                int r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+                colors[i][0] = (r << 3) | (r >> 2);
+                colors[i][1] = (g << 2) | (g >> 4);
+                colors[i][2] = (b << 3) | (b >> 2);
+                colors[i][3] = 255;
+            }
+            if (c0 > c1 || !isDXT1) {
+                for (i = 0; i < 3; i++) {
+                    colors[2][i] = (2 * colors[0][i] + colors[1][i]) / 3;
+                    colors[3][i] = (colors[0][i] + 2 * colors[1][i]) / 3;
+                }
+                colors[2][3] = colors[3][3] = 255;
+            } else {
+                for (i = 0; i < 3; i++) {
+                    colors[2][i] = (colors[0][i] + colors[1][i]) / 2;
+                }
+                colors[2][3] = 255;
+                colors[3][0] = colors[3][1] = colors[3][2] = colors[3][3] = 0;
+            }
+
+            if (isDXT1) {
+                for (i = 0; i < 16; i++) {
+                    alphas[i] = colors[(colorIndices >> (2 * i)) & 3][3];
+                }
+            } else if (isDXT5) {
+                byte table[8];
+                unsigned long long alphaIndices = 0;
+                table[0] = block[0];
+                table[1] = block[1];
+                if (table[0] > table[1]) {
+                    for (i = 0; i < 6; i++) {
+                        table[2 + i] = ((6 - i) * table[0] + (1 + i) * table[1]) / 7;
+                    }
+                } else {
+                    for (i = 0; i < 4; i++) {
+                        table[2 + i] = ((4 - i) * table[0] + (1 + i) * table[1]) / 5;
+                    }
+                    table[6] = 0;
+                    table[7] = 255;
+                }
+                for (i = 0; i < 6; i++) {
+                    alphaIndices |= (unsigned long long)block[2 + i] << (8 * i);
+                }
+                for (i = 0; i < 16; i++) {
+                    alphas[i] = table[(alphaIndices >> (3 * i)) & 7];
+                }
+            } else { /* DXT3: explicit 4-bit alpha, low nibble first */
+                for (i = 0; i < 16; i++) {
+                    int a = (block[i / 2] >> (4 * (i & 1))) & 15;
+                    alphas[i] = (a << 4) | a;
+                }
+            }
+
+            for (y = 0; y < 4 && by + y < height; y++) {
+                for (x = 0; x < 4 && bx + x < width; x++) {
+                    int idx = y * 4 + x;
+                    byte *out = dst + ((by + y) * width + (bx + x)) * 4;
+                    const byte *col = colors[(colorIndices >> (2 * idx)) & 3];
+                    out[0] = col[0];
+                    out[1] = col[1];
+                    out[2] = col[2];
+                    out[3] = alphas[idx];
+                }
+            }
+        }
+    }
+    return dst;
+}
+
+/*
+===============
 R_LoadRawImage
+
+Canonical 32-bit RGBA, width*height*4 bytes -- compressed DDS
+base mips are software-decoded (see R_DecodeDXTToRGBA).
 ===============
 */
 qboolean R_LoadRawImage(const char *name, byte **pic, int *width, int *height)
@@ -3637,6 +3757,17 @@ qboolean R_LoadRawImage(const char *name, byte **pic, int *width, int *height)
 
     if (!*pic) {
         return qfalse;
+    }
+
+    if (glCompressMode) {
+        byte *decoded = R_DecodeDXTToRGBA(*pic, *width, *height, glCompressMode);
+        if (!decoded) {
+            ri.Free(*pic);
+            *pic = NULL;
+            return qfalse;
+        }
+        ri.Free(*pic);
+        *pic = decoded;
     }
 
     return qtrue;
