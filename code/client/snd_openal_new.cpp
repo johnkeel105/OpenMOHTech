@@ -26,6 +26,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../server/server.h"
 #include "snd_codec.h"
 #include "../qcommon/alias.h"
+#ifdef USE_INTERNAL_OPENAL_HEADERS
+#    include "AL/efx.h"
+#    include "AL/efx-presets.h"
+#else
+#    include <AL/efx.h>
+#    include <AL/efx-presets.h>
+#endif
 
 #ifdef __vita__
 #    include <psp2/kernel/threadmgr.h>
@@ -235,17 +242,51 @@ cvar_t *s_lastSoundTime;
 cvar_t *s_openaldriver;
 cvar_t *s_alAvailableDevices;
 
-static float reverb_table[] = {
-    0.5f,   0.25f,        0.417f, 0.653f,      0.208f,      0.5f,   0.403f, 0.5f,   0.5f,
-    0.361f, 0.5f,         0.153f, 0.361f,      0.44400001f, 0.25f,  0.111f, 0.111f, 0.19400001f,
-    1.0f,   0.097000003f, 0.208f, 0.65200001f, 1.0f,        0.875f, 0.139f, 0.486f,
-};
-
 static vec3_t       vec_zero                   = {0, 0, 0};
 int                 s_iNumMilesAudioProviders  = 0;
 bool                s_bProvidersEmunerated     = false;
 static bool         al_initialized             = false;
 static bool         al_use_reverb              = false;
+/* EFX reverb (Miles/EAX2 replacement): one EAXREVERB effect in one
+ * auxiliary slot, fed by an auxiliary send on every 3D/loop source.
+ * Presets are OpenAL Soft's EFX_REVERB_PRESET_* table, whose order is
+ * exactly eax_mode_t (q_shared.h): generic, paddedcell, room, ...
+ * psychotic -- the same 26 environments retail AA/PA select through
+ * trigger_reverb reverbtype/reverblevel (snapshot reverb_type/level).
+ * PA mohpa.exe carries the same s_reverb cvar and Miles
+ * AIL_set_sample_reverb_levels; zones are data, this is the sink. */
+static ALuint al_reverb_effect = 0;
+static ALuint al_reverb_slot   = 0;
+static bool   al_efx_available = false;
+typedef void (*PFN_alGenEffects_t)(ALsizei, ALuint *);
+typedef void (*PFN_alDeleteEffects_t)(ALsizei, const ALuint *);
+typedef void (*PFN_alEffecti_t)(ALuint, ALenum, ALint);
+typedef void (*PFN_alEffectf_t)(ALuint, ALenum, ALfloat);
+typedef void (*PFN_alEffectfv_t)(ALuint, ALenum, const ALfloat *);
+typedef void (*PFN_alGenAuxiliaryEffectSlots_t)(ALsizei, ALuint *);
+typedef void (*PFN_alDeleteAuxiliaryEffectSlots_t)(ALsizei, const ALuint *);
+typedef void (*PFN_alAuxiliaryEffectSloti_t)(ALuint, ALenum, ALint);
+static PFN_alGenEffects_t                qalGenEffects;
+static PFN_alDeleteEffects_t             qalDeleteEffects;
+static PFN_alEffecti_t                   qalEffecti;
+static PFN_alEffectf_t                   qalEffectf;
+static PFN_alEffectfv_t                  qalEffectfv;
+static PFN_alGenAuxiliaryEffectSlots_t   qalGenAuxiliaryEffectSlots;
+static PFN_alDeleteAuxiliaryEffectSlots_t qalDeleteAuxiliaryEffectSlots;
+static PFN_alAuxiliaryEffectSloti_t      qalAuxiliaryEffectSloti;
+typedef void (*PFN_alSource3i_t)(ALuint, ALenum, ALint, ALint, ALint);
+static PFN_alSource3i_t                  qalSource3iEFX;
+static const EFXEAXREVERBPROPERTIES al_reverb_presets[eax_totalnumber] = {
+    EFX_REVERB_PRESET_GENERIC,      EFX_REVERB_PRESET_PADDEDCELL,  EFX_REVERB_PRESET_ROOM,
+    EFX_REVERB_PRESET_BATHROOM,     EFX_REVERB_PRESET_LIVINGROOM,  EFX_REVERB_PRESET_STONEROOM,
+    EFX_REVERB_PRESET_AUDITORIUM,   EFX_REVERB_PRESET_CONCERTHALL, EFX_REVERB_PRESET_CAVE,
+    EFX_REVERB_PRESET_ARENA,        EFX_REVERB_PRESET_HANGAR,      EFX_REVERB_PRESET_CARPETEDHALLWAY,
+    EFX_REVERB_PRESET_HALLWAY,      EFX_REVERB_PRESET_STONECORRIDOR, EFX_REVERB_PRESET_ALLEY,
+    EFX_REVERB_PRESET_FOREST,       EFX_REVERB_PRESET_CITY,        EFX_REVERB_PRESET_MOUNTAINS,
+    EFX_REVERB_PRESET_QUARRY,       EFX_REVERB_PRESET_PLAIN,       EFX_REVERB_PRESET_PARKINGLOT,
+    EFX_REVERB_PRESET_SEWERPIPE,    EFX_REVERB_PRESET_UNDERWATER,  EFX_REVERB_PRESET_DRUGGED,
+    EFX_REVERB_PRESET_DIZZY,        EFX_REVERB_PRESET_PSYCHOTIC,
+};
 static float        al_current_volume          = 0;
 static unsigned int al_frequency               = 22050;
 static ALCcontext  *al_context_id              = NULL;
@@ -289,6 +330,10 @@ static void S_OPENAL_Pitch();
 static int
 S_OPENAL_SpatializeStereoSound(const vec3_t listener_origin, const vec3_t listener_left, const vec3_t origin);
 static void   S_OPENAL_reverb(int iChannel, int iReverbType, float fReverbLevel);
+static bool   S_OPENAL_InitEFX();
+static void   S_OPENAL_ReverbCmd();
+static void   S_OPENAL_ReverbTestCmd();
+static void   S_OPENAL_ShutdownEFX();
 static bool   S_OPENAL_LoadMP3_Codec(const char *_path, sfx_t *pSfx);
 static ALuint S_OPENAL_Format(float width, int channels);
 
@@ -452,7 +497,7 @@ S_OPENAL_InitContext
 static bool S_OPENAL_InitContext()
 {
     const char *dev;
-    int         attrlist[12];
+    int         attrlist[16];
 
     Com_DPrintf("OpenAL: Context initialization\n");
 
@@ -603,6 +648,12 @@ static bool S_OPENAL_InitContext()
 #endif
     attrlist[10] = 0;
     attrlist[11] = 0;
+    if (qalcIsExtensionPresent(al_device, "ALC_EXT_EFX")) {
+        attrlist[10] = ALC_MAX_AUXILIARY_SENDS;
+        attrlist[11] = 1;
+    }
+    attrlist[12] = 0;
+    attrlist[13] = 0;
 
     Com_Printf("OpenAL: Creating AL context...\n");
     al_context_id = qalcCreateContext(al_device, attrlist);
@@ -769,7 +820,7 @@ qboolean S_OPENAL_Init()
 
     s_milesdriver            = Cvar_Get("s_milesdriver", "auto", CVAR_SOUND_LATCH | CVAR_ARCHIVE);
     s_openaldevice           = Cvar_Get("s_openaldevice", "", CVAR_SOUND_LATCH);
-    s_reverb                 = Cvar_Get("s_reverb", "0", CVAR_SOUND_LATCH | CVAR_ARCHIVE);
+    s_reverb                 = Cvar_Get("s_reverb", "1", CVAR_ARCHIVE); // 0 = kill switch
     s_show_cpu               = Cvar_Get("s_show_cpu", "0", 0);
     s_show_num_active_sounds = Cvar_Get("s_show_num_active_sounds", "0", 0);
     s_show_sounds            = Cvar_Get("s_show_sounds", "0", 0);
@@ -802,15 +853,15 @@ qboolean S_OPENAL_Init()
         return false;
     }
 
-    al_use_reverb = false;
-    if (s_reverb->integer) {
-        STUB_DESC("reenable reverb support later.");
-
-        if (al_use_reverb) {
-            S_OPENAL_SetReverb(s_iReverbType, s_fReverbLevel);
-        } else {
-            Com_Printf("OpenAL: No reverb support. Reverb is disabled.\n");
-        }
+    s_iReverbType    = Cvar_Get("s_reverb_type", "0", 0)->integer;
+    s_fReverbLevel   = Cvar_Get("s_reverb_level", "0", 0)->value;
+    al_efx_available = S_OPENAL_InitEFX();
+    al_use_reverb    = al_efx_available && s_reverb->integer;
+    if (s_reverb->integer && !al_efx_available) {
+        Com_Printf("OpenAL: No EFX reverb support. Reverb is disabled.\n");
+    } else if (al_use_reverb) {
+        Com_Printf("OpenAL: EFX reverb enabled (s_reverb 0 disables).\n");
+        S_OPENAL_SetReverb(s_iReverbType, s_fReverbLevel);
     }
     s_reverb->modified = false;
 
@@ -902,6 +953,8 @@ qboolean S_OPENAL_Init()
     Cmd_AddCommand("tmstop", S_TriggeredMusic_Stop);
     // Added in 2.0
     Cmd_AddCommand("tmvolume", S_TriggeredMusic_Volume);
+    Cmd_AddCommand("reverb", S_OPENAL_ReverbCmd);
+    Cmd_AddCommand("reverbtest", S_OPENAL_ReverbTestCmd);
 
     S_OPENAL_ClearLoopingSounds();
     load_sfx_info();
@@ -938,7 +991,10 @@ void S_OPENAL_Shutdown()
     Cmd_RemoveCommand("tmstop");
     // Added in 2.0
     Cmd_RemoveCommand("tmvolume");
+    Cmd_RemoveCommand("reverb");
+    Cmd_RemoveCommand("reverbtest");
 
+    S_OPENAL_ShutdownEFX();
     S_OPENAL_NukeContext();
 
     s_bProvidersEmunerated = false;
@@ -1803,6 +1859,7 @@ void S_OPENAL_StartSound(
 
     if (!bOnlyUpdate && S_OPENAL_ShouldStart(pChannel->vOrigin, pChannel->fMinDist, pChannel->fMaxDist)) {
         // Fixed in OPM
+        S_OPENAL_reverb(iChannel, s_iReverbType, s_fReverbLevel);
         //  Make sure to set the pitch before playing the sound
         pChannel->iBaseRate = pSfx->info.rate;
         pChannel->set_sample_playback_rate(pChannel->iBaseRate * pChannel->fNewPitchMult);
@@ -2647,12 +2704,144 @@ static int S_OPENAL_SpatializeStereoSound(const vec3_t listener_origin, const ve
 S_OPENAL_reverb
 ==============
 */
+static bool S_OPENAL_InitEFX()
+{
+    ALint sends = 0;
+
+    if (!qalcIsExtensionPresent(al_device, "ALC_EXT_EFX")) {
+        return false;
+    }
+    qalGenEffects = (PFN_alGenEffects_t)qalGetProcAddress("alGenEffects");
+    qalDeleteEffects = (PFN_alDeleteEffects_t)qalGetProcAddress("alDeleteEffects");
+    qalEffecti = (PFN_alEffecti_t)qalGetProcAddress("alEffecti");
+    qalEffectf = (PFN_alEffectf_t)qalGetProcAddress("alEffectf");
+    qalEffectfv = (PFN_alEffectfv_t)qalGetProcAddress("alEffectfv");
+    qalGenAuxiliaryEffectSlots =
+        (PFN_alGenAuxiliaryEffectSlots_t)qalGetProcAddress("alGenAuxiliaryEffectSlots");
+    qalDeleteAuxiliaryEffectSlots =
+        (PFN_alDeleteAuxiliaryEffectSlots_t)qalGetProcAddress("alDeleteAuxiliaryEffectSlots");
+    qalAuxiliaryEffectSloti = (PFN_alAuxiliaryEffectSloti_t)qalGetProcAddress("alAuxiliaryEffectSloti");
+    qalSource3iEFX = (PFN_alSource3i_t)qalGetProcAddress("alSource3i");
+    if (!qalGenEffects || !qalDeleteEffects || !qalEffecti || !qalEffectf || !qalEffectfv
+        || !qalGenAuxiliaryEffectSlots || !qalDeleteAuxiliaryEffectSlots || !qalAuxiliaryEffectSloti || !qalSource3iEFX) {
+        return false;
+    }
+    qalcGetIntegerv(al_device, ALC_MAX_AUXILIARY_SENDS, 1, &sends);
+    if (sends < 1) {
+        Com_Printf("OpenAL: EFX present but no auxiliary sends.\n");
+        return false;
+    }
+    qalGenEffects(1, &al_reverb_effect);
+    qalGenAuxiliaryEffectSlots(1, &al_reverb_slot);
+    if (qalGetError() != AL_NO_ERROR || !al_reverb_effect || !al_reverb_slot) {
+        S_OPENAL_ShutdownEFX();
+        return false;
+    }
+    Com_Printf("OpenAL: EFX reverb available (%d auxiliary send%s).\n", sends, sends == 1 ? "" : "s");
+    return true;
+}
+
+static void S_OPENAL_ShutdownEFX()
+{
+    if (al_reverb_slot && qalAuxiliaryEffectSloti) {
+        qalAuxiliaryEffectSloti(al_reverb_slot, AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL);
+    }
+    if (al_reverb_slot && qalDeleteAuxiliaryEffectSlots) {
+        qalDeleteAuxiliaryEffectSlots(1, &al_reverb_slot);
+    }
+    if (al_reverb_effect && qalDeleteEffects) {
+        qalDeleteEffects(1, &al_reverb_effect);
+    }
+    al_reverb_slot   = 0;
+    al_reverb_effect = 0;
+    al_efx_available = false;
+    al_use_reverb    = false;
+}
+
+/* Load preset iType into the effect, wet gain = preset gain scaled
+ * by zone level (0..1 authored reverblevel). Level 0 = dry. */
+static void S_OPENAL_ApplyReverbPreset(int iType, float fLevel)
+{
+    const EFXEAXREVERBPROPERTIES *preset;
+    float                         gain;
+
+    if (!al_efx_available || !al_reverb_effect || !al_reverb_slot) {
+        return;
+    }
+    if (iType < 0 || iType >= eax_totalnumber) {
+        iType = eax_generic;
+    }
+    if (fLevel < 0.f) {
+        fLevel = 0.f;
+    } else if (fLevel > 1.f) {
+        fLevel = 1.f;
+    }
+    preset = &al_reverb_presets[iType];
+    gain   = preset->flGain * fLevel;
+    if (gain > 1.f) {
+        gain = 1.f;
+    }
+    qalEffecti(al_reverb_effect, AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_DENSITY, preset->flDensity);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_DIFFUSION, preset->flDiffusion);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_GAIN, gain);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_GAINHF, preset->flGainHF);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_GAINLF, preset->flGainLF);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_DECAY_TIME, preset->flDecayTime);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_DECAY_HFRATIO, preset->flDecayHFRatio);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_DECAY_LFRATIO, preset->flDecayLFRatio);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_REFLECTIONS_GAIN, preset->flReflectionsGain);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_REFLECTIONS_DELAY, preset->flReflectionsDelay);
+    qalEffectfv(al_reverb_effect, AL_EAXREVERB_REFLECTIONS_PAN, preset->flReflectionsPan);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_LATE_REVERB_GAIN, preset->flLateReverbGain);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_LATE_REVERB_DELAY, preset->flLateReverbDelay);
+    qalEffectfv(al_reverb_effect, AL_EAXREVERB_LATE_REVERB_PAN, preset->flLateReverbPan);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_ECHO_TIME, preset->flEchoTime);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_ECHO_DEPTH, preset->flEchoDepth);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_MODULATION_TIME, preset->flModulationTime);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_MODULATION_DEPTH, preset->flModulationDepth);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_AIR_ABSORPTION_GAINHF, preset->flAirAbsorptionGainHF);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_HFREFERENCE, preset->flHFReference);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_LFREFERENCE, preset->flLFReference);
+    qalEffectf(al_reverb_effect, AL_EAXREVERB_ROOM_ROLLOFF_FACTOR, preset->flRoomRolloffFactor);
+    qalEffecti(al_reverb_effect, AL_EAXREVERB_DECAY_HFLIMIT, preset->iDecayHFLimit);
+    qalAuxiliaryEffectSloti(
+        al_reverb_slot, AL_EFFECTSLOT_EFFECT, (fLevel > 0.f && al_use_reverb) ? (ALint)al_reverb_effect : AL_EFFECT_NULL
+    );
+    alDieIfError();
+    Com_DPrintf(
+        "OpenAL: EFX reverb %s level %.2f gain %.3f decay %.2fs t=%d\n",
+        EAXMode_NumToName(iType),
+        fLevel,
+        gain,
+        preset->flDecayTime,
+        cls.realtime
+    );
+}
+
 static void S_OPENAL_reverb(int iChannel, int iReverbType, float fReverbLevel)
 {
-    // FIXME: Connect source to effect slot
-    //  see https://github.com/kcat/openal-soft/blob/master/examples/alreverb.c
+    openal_channel *pChannel;
 
-    // No reverb currently.
+    (void)iReverbType;
+    (void)fReverbLevel;
+    if (iChannel < 0 || iChannel >= MAX_SOUNDSYSTEM_CHANNELS) {
+        return;
+    }
+    pChannel = openal.channel[iChannel];
+    if (!pChannel || !pChannel->source) {
+        return;
+    }
+    /* Wet send for positional channels (3D one-shots and loop sounds,
+     * which render on 2D-panned channels when streamed); music/movie
+     * stream channels stay dry, matching Miles sample-vs-stream split.
+     * Callers only invoke this for positional sounds. */
+    if (al_use_reverb && al_reverb_slot && iChannel < MAX_SOUNDSYSTEM_POSITION_CHANNELS) {
+        qalSource3iEFX(pChannel->source, AL_AUXILIARY_SEND_FILTER, (ALint)al_reverb_slot, 0, AL_FILTER_NULL);
+    } else {
+        qalSource3iEFX(pChannel->source, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+    }
+    alDieIfError();
 }
 
 /*
@@ -2666,11 +2855,43 @@ void S_OPENAL_SetReverb(int iType, float fLevel)
     s_iReverbType  = iType;
     if (al_use_reverb) {
         s_bReverbChanged = true;
+        S_OPENAL_ApplyReverbPreset(iType, fLevel);
     }
+}
 
-    // FIXME: generate effect and auxiliary effect slot
-    //  or destroy them
-    //  see https://github.com/kcat/openal-soft/blob/master/examples/alreverb.c
+/* reverb <type-name|number> <level 0..1> -- preview a zone preset,
+ * mirroring the game-side previewreverb/snd_reverbtype flow. */
+static void S_OPENAL_ReverbCmd()
+{
+    int   type;
+    float level;
+
+    if (Cmd_Argc() < 3) {
+        Com_Printf("usage: reverb <type-name|number> <level 0..1> (s_reverb %d)\n", s_reverb->integer);
+        return;
+    }
+    type  = EAXMode_NameToNum(Cmd_Argv(1));
+    if (type < 0) {
+        type = atoi(Cmd_Argv(1));
+    }
+    level = atof(Cmd_Argv(2));
+    Cvar_SetValue("s_reverb_type", type);
+    Cvar_SetValue("s_reverb_level", level);
+    S_OPENAL_SetReverb(type, level);
+    Com_Printf("OpenAL: reverb %s level %.2f\n", EAXMode_NumToName(type), level);
+}
+
+/* reverbtest [file] -- play a short positional sound at the listener
+ * so the current reverb preset can be heard/measured. */
+static void S_OPENAL_ReverbTestCmd()
+{
+    const char *file   = Cmd_Argc() > 1 ? Cmd_Argv(1) : "sound/menu/apply.wav";
+    sfxHandle_t handle = S_RegisterSound(file, qfalse, qtrue);
+    vec3_t      origin;
+
+    qalGetListenerfv(AL_POSITION, origin);
+    S_OPENAL_StartSound(origin, ENTITYNUM_NONE, CHAN_AUTO, handle, 1.0f, 200.0f, 1.0f, 12800.0f, qfalse);
+    Com_Printf("OpenAL: reverbtest %s at %.0f %.0f %.0f\n", file, origin[0], origin[1], origin[2]);
 }
 
 /*
@@ -2744,13 +2965,18 @@ void S_OPENAL_Update()
         s_reverb->modified = false;
 
         if (s_reverb->integer) {
-            if (al_use_reverb) {
+            if (al_efx_available) {
+                al_use_reverb = true;
                 S_OPENAL_SetReverb(s_iReverbType, s_fReverbLevel);
+                Com_Printf("OpenAL: EFX reverb enabled.\n");
             } else {
-                Com_Printf("OpenAL: No reverb support. Reverb is disabled.\n");
+                Com_Printf("OpenAL: No EFX reverb support. Reverb is disabled.\n");
             }
         } else if (al_use_reverb) {
-            S_OPENAL_SetReverb(0, 0);
+            al_use_reverb = false;
+            S_OPENAL_ApplyReverbPreset(s_iReverbType, 0);
+            s_bReverbChanged = true; // detach sends on next spatialize pass
+            Com_Printf("OpenAL: EFX reverb disabled (s_reverb 0).\n");
         }
     }
 
@@ -4010,15 +4236,25 @@ static void PA_ShellAudio_Update(void)
             pa_shell_loop_handles[j] = S_RegisterSound(file, node->streamed, qtrue);
             pa_shell_loop_volume[j]  = node->volume;
             pa_shell_loop_mindist[j] = node->dist;
-            pa_shell_loop_maxdist[j] = node->maxDist;
+            // Retail bug fix: shell_waves soundparms maxDist 185 is
+            // shorter than the ~440 units from the idle camera to the
+            // shoreline origin, so the loop volume computes to 0 and
+            // waves are never heard in the menu. Floor shell-loop
+            // maxDist so authored ambience is audible across the
+            // shell scene; volume/minDist/pitch stay authored.
+            pa_shell_loop_maxdist[j] = node->maxDist < 2000.0f ? 2000.0f : node->maxDist;
             pa_shell_loop_pitch[j]   = node->pitch;
             Com_Printf(
-                "PA shell audio: loop %s (%s) at %.0f %.0f %.0f\n",
+                "PA shell audio: loop %s (%s) at %.0f %.0f %.0f vol %.2f mindist %.0f maxdist %.0f (authored %.0f)\n",
                 shell->loops[j].alias,
                 file,
                 shell->loops[j].origin[0],
                 shell->loops[j].origin[1],
-                shell->loops[j].origin[2]
+                shell->loops[j].origin[2],
+                pa_shell_loop_volume[j],
+                pa_shell_loop_mindist[j],
+                pa_shell_loop_maxdist[j],
+                node->maxDist
             );
         }
 
@@ -4042,6 +4278,45 @@ static void PA_ShellAudio_Update(void)
                 pa_shell_loop_pitch[j],
                 0
             );
+        }
+    }
+
+    // Plane flyby: shell_global.scr ExecuteFlyby plays
+    // Dauntless_By01 on $shell_camera. The renderer-side
+    // PA_ShellAmbient owns the plane and bumps pa_plane_flyby_seq
+    // at each spawn; play the alias here (local, as the camera
+    // entity is the listener for menu purposes).
+    {
+        static int pa_plane_flyby_seen = 0;
+        int        seq                 = Cvar_Get("pa_plane_flyby_seq", "0", 0)->integer;
+
+        if (seq != pa_plane_flyby_seen) {
+            AliasListNode_t *node = NULL;
+            const char      *file;
+
+            pa_plane_flyby_seen = seq;
+            file                = Alias_FindRandom("Dauntless_By01", &node);
+            if (!file || !node) {
+                Com_Printf("PA shell audio: Dauntless_By01 alias not defined\n");
+            }
+            if (file && node) {
+                sfxHandle_t handle = S_RegisterSound(file, node->streamed, qtrue);
+
+                if (handle) {
+                    S_StartSound(
+                        NULL,
+                        s_iListenerNumber,
+                        CHAN_AUTO,
+                        handle,
+                        node->volume,
+                        node->dist,
+                        node->pitch,
+                        node->maxDist,
+                        node->streamed
+                    );
+                    Com_Printf("PA shell audio: plane flyby Dauntless_By01 (%s)\n", file);
+                }
+            }
         }
     }
 

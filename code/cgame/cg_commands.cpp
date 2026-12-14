@@ -4271,7 +4271,9 @@ qboolean bLoadForMap(const char *psMapsBuffer, const char *name)
 
     override = token;
     while (token && token[0]) {
-        if (!Q_stricmpn(token, mapname, strlen(token))) {
+        // Pacific Assault ubersound: maps "*" means every map.
+        if (!Q_stricmp(token, "*") ||
+            !Q_stricmpn(token, mapname, strlen(token))) {
             // found the map
             return true;
         }

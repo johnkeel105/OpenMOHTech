@@ -974,7 +974,14 @@ void CL_MouseMove( usercmd_t *cmd ) {
 	}
 
 	if ((in_mlooking || cl_freelook->integer) && !in_strafe.active) {
-		cl.viewangles[PITCH] += m_pitch->value * my;
+		// Pacific Assault invert-mouse is a sign cvar (Off=1,
+		// On=-1 in options_settings.inc), applied over m_pitch.
+		static cvar_t *m_invert_pitch;
+		if ( !m_invert_pitch ) {
+			m_invert_pitch = Cvar_Get( "m_invert_pitch", "1", CVAR_ARCHIVE );
+		}
+		cl.viewangles[PITCH] += m_pitch->value * my *
+			( m_invert_pitch->value < 0.0f ? -1.0f : 1.0f );
 #ifdef __vita__
 		if ( touchShareY > 0.0f )
 			vitaAim.touch.pitch = m_pitch->value * my * touchShareY;

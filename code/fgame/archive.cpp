@@ -418,6 +418,11 @@ qboolean Archiver::Read(const char *name, qboolean harderror)
     }
 
     ArchiveUnsigned(&header);
+    if (fileerror) {
+        // Foreign/corrupt archive (e.g. PA mohta .pth): fail the load
+        // instead of continuing into ArchiveString on a closed file.
+        return false;
+    }
     if (header != ArchiveHeader) {
         archivefile.Close();
         FileError("Not a valid MOHAA archive.");
@@ -438,10 +443,16 @@ qboolean Archiver::Read(const char *name, qboolean harderror)
     }
 
     ArchiveString(&info);
+    if (fileerror) {
+        return false;
+    }
     gi.DPrintf("%s\n", info.c_str());
 
     // setup out class pointers
     ArchiveInteger(&num);
+    if (fileerror || num < 0 || num > 1000000) {
+        return false;
+    }
     classpointerList.Resize(num);
     null = NULL;
     for (i = 1; i <= num; i++) {
@@ -781,13 +792,16 @@ void Archiver::ArchiveString(str *string)
                 }
             }
         }
-    } else {
+    } else if (archivemode == ARCHIVE_WRITE) {
 #ifndef NDEBUG
         CheckWrite();
 #endif
         WriteSize(string->length());
         archivefile.Write(string->c_str(), string->length());
     }
+    // ARCHIVE_NONE (after a file error closed the archive): do nothing.
+    // Writing here crashed on foreign archives (PA "mohta Archive
+    // Version 1" .pth path files) instead of failing the load.
 }
 
 Class *Archiver::ReadObject(void)
@@ -1143,7 +1157,7 @@ void Archiver::CheckType(int type)
                 }
             }
         }
-    } else {
+    } else if (archivemode == ARCHIVE_WRITE) {
         WriteType(type);
     }
 }
@@ -1162,7 +1176,7 @@ void Archiver::ArchiveData(int type, void *data, size_t size)
             m_iNumBytesIO += size;
             archivefile.Read(data, size);
         }
-    } else {
+    } else if (archivemode == ARCHIVE_WRITE) {
 #ifndef NDEBUG
         CheckWrite();
 #endif

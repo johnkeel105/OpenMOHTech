@@ -895,7 +895,14 @@ void R_LoadFontShader(fontheader_sgl_t* font)
     save = r_sequencenumber;
     r_sequencenumber = -1;
     Com_sprintf(filename, sizeof(filename), "gfx/fonts/%s", font->name);
-    font->shader = R_FindShader(filename, -1, qfalse, qfalse, qfalse, qfalse);
+    // LIGHTMAP_2D, not LIGHTMAP_NONE: a font page is a 2D alpha mask
+    // (Pacific Assault pages are DXT3 with white RGB and the glyph in
+    // alpha, and PA ships no font shader script). The LIGHTMAP_NONE
+    // default stage is opaque with lighting-grid rgbGen, so every
+    // glyph quad drew as a solid white bar. LIGHTMAP_2D's default
+    // stage alpha-blends with global colour/alpha and no depth test;
+    // an explicit shader script (Allied Assault) still wins.
+    font->shader = R_FindShader(filename, LIGHTMAP_2D, qfalse, qfalse, qfalse, qfalse);
     r_sequencenumber = save;
 
     if (!font->shader) {

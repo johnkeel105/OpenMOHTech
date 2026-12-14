@@ -19,6 +19,7 @@ unused here.
 #include "tr_local.h"
 #include "../qcommon/pa_wld.h"
 #include "../qcommon/pa_gr2.h"
+#include "../qcommon/pa_xmat.h"
 
 cvar_t *r_drawpaworld;
 cvar_t *r_pa_debugground;
@@ -43,6 +44,52 @@ static shader_t *pa_flatShader;
 static vec3_t pa_bakedMin, pa_bakedMax;
 static qboolean pa_haveBounds;
 static qboolean pa_fullbright; /* skybox/terrain: no sun shading */
+
+/* Animated ocean (2026-12-14, user: same-or-better than retail,
+   waves/water felt too far out).  Diagnosis from data: geometry
+   was authored-correct (water east edge x=2388, level z=424 =
+   world_pos, terrain crosses 424 at x~1376-1600 by the camp,
+   foam strip east edge x=2291 at the sandbags) -- but the foam
+   alpha is faint (tex mean 58/255 x authored 0.45) and the ocean
+   was a flat dark sheet, so the visible waterline read as the
+   far terrain intersection with no wash/glint near shore.
+   Fix is presentation, not placement: densified near-shore grid
+   with per-frame vertex waves (authored wave angle 180 =
+   shoreward, amplitude scaled to +-6 units inside the +-32
+   bounds), depth-based shallow tint/alpha from a terrain height
+   grid, additive normal-scroll specular glint, and a foam
+   ribbon generated along the actual terrain/water crossing
+   plus alpha pulsing on the authored surf strip.
+   r_pa_wateranim 0 = static plane. */
+static cvar_t *r_pa_wateranim;
+#define PA_HG_N 128
+#define PA_HG_CELL 128.0f
+#define PA_HG_MIN -8192.0f
+static float pa_terrainH[PA_HG_N * PA_HG_N];
+static byte pa_terrainHValid[PA_HG_N * PA_HG_N];
+static srfTriangles_t *pa_foamRibbon;
+/* near/glint grids chunked under tess caps (2048 verts) */
+#define PA_MAX_WATER_TILES 128
+static struct { srfTriangles_t *nearSurf, *glintSurf; int base, verts; }
+	pa_waterTiles[PA_MAX_WATER_TILES];
+static int pa_numWaterTiles;
+static float *pa_waterBase; /* per vert: x, y, shoreFactor */
+static float *pa_foamBase;  /* per vert: profile alpha, phase */
+static int pa_waterVerts, pa_foamVerts;
+static float pa_waterZ;
+static shader_t *pa_surfFoamShader;
+#define PA_MAX_SURF_CHUNKS 8
+static srfTriangles_t *pa_surfChunks[PA_MAX_SURF_CHUNKS];
+static int pa_numSurfChunks;
+
+static float PA_TerrainHeightAt( float x, float y, qboolean *valid ) {
+	int gx = (int)( ( x - PA_HG_MIN ) / PA_HG_CELL );
+	int gy = (int)( ( y - PA_HG_MIN ) / PA_HG_CELL );
+	if ( gx < 0 ) gx = 0; if ( gx >= PA_HG_N ) gx = PA_HG_N - 1;
+	if ( gy < 0 ) gy = 0; if ( gy >= PA_HG_N ) gy = PA_HG_N - 1;
+	if ( valid ) *valid = pa_terrainHValid[gy * PA_HG_N + gx];
+	return pa_terrainH[gy * PA_HG_N + gx];
+}
 
 /* Lighting (2026-12-14): sourced from retail data, not guessed.
    Sun/ambient/direction from .wld PGlobalLight/GlobalWorldInfo
@@ -131,9 +178,11 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 		pa_matFlat++;
 		return pa_flatShader;
 	}
-	Com_sprintf( key, sizeof( key ), "%s|%s|%i|%i|%i|%i", mesh->diffuseTex,
-		mesh->lightmapTex, mesh->alphaBlend, mesh->alphaTest,
-		pa_fullbright, mesh->cullMode );
+	Com_sprintf( key, sizeof( key ), "%s|%s|%s|%i|%i|%i|%i|%i|%g|%g|%g|%i",
+		mesh->diffuseTex, mesh->lightmapTex, mesh->metamaterial,
+		mesh->alphaBlend, mesh->alphaTest, pa_fullbright,
+		mesh->cullMode, mesh->fogEnable, mesh->uvScroll[0],
+		mesh->uvScroll[1], mesh->uvRotateSpeed, mesh->throb );
 	for ( i = 0; i < pa_numMatShaders; i++ ) {
 		if ( !strcmp( pa_matShaders[i].key, key ) )
 			return pa_matShaders[i].shader;
@@ -149,13 +198,68 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 	if ( !diffuse && !lightmap ) {
 		pa_matFlat++;
 		shader = pa_flatShader;
+	} else if ( diffuse && Q_stristr( mesh->diffuseTex, "_surf" ) ) {
+		/* Surf foam: embedded material is metallic_lit_20 with
+		   alpha_blend 1, but the external ocean_shore .xmat for
+		   the same model carries the animation constants
+		   (alpha 0.45, Direction & Offset -0.25 0 0.5 0).
+		   Layer mode 5 = blend, no depth write, tcMod scroll,
+		   sorts after the ocean plane.  Previously filtered
+		   outright: pre-unit-scale it baked at z=943, 2x size,
+		   depth-blocking the ocean. */
+		Com_sprintf( name, sizeof( name ), "<pa_surf_%i>",
+			pa_numMatShaders );
+		/* Foam texture RGB is near-black (mean 23/255); the
+		   alpha channel carries the foam (mean 58, max 198).
+		   Retail ocean_shore shades white foam by that alpha,
+		   which a GL1 diffuse stage cannot extract -- decode
+		   the texture and rebuild it white-with-alpha. */
+		{
+			byte *pic = NULL;
+			int w = 0, h = 0, px;
+			if ( R_LoadRawImage( mesh->diffuseTex, &pic, &w, &h ) &&
+			     pic && w > 0 && h > 0 ) {
+				char iname[MAX_QPATH];
+				for ( px = 0; px < w * h; px++ ) {
+					pic[px * 4 + 0] = 255;
+					pic[px * 4 + 1] = 255;
+					pic[px * 4 + 2] = 255;
+				}
+				Com_sprintf( iname, sizeof( iname ),
+					"*pa_surf_foam_%i", pa_numMatShaders );
+				diffuse = R_CreateImageOld( iname, pic, w, h,
+					1, 1, qtrue, qtrue, qtrue, 0,
+					GL_REPEAT, GL_REPEAT );
+				ri.Free( pic );
+				ri.Printf( PRINT_ALL,
+					"PA_World: surf foam image %ix%i "
+					"white-from-alpha %s\n", w, h,
+					mesh->diffuseTex );
+			}
+		}
+		shader = R_PA_CreateLayerShader( name, diffuse, 5 );
+		pa_surfFoamShader = shader; /* reused by foam ribbon */
+		pa_matAssigned++;
 	} else {
 		/* placeholder diffuse = white (vertex tint) under lightmap */
 		Com_sprintf( name, sizeof( name ), "<pa_mat_%i>",
 			pa_numMatShaders );
+		/* bump/metallic templates authored specular we
+		   discard with their normal maps; fresnel env
+		   sheen stands in (jeep/DUKW/weapons/hellcat) */
 		shader = R_PA_CreateMaterialShader( name, diffuse, lightmap,
 			mesh->alphaBlend == 1, mesh->alphaTest != 0,
-			pa_fullbright, pa_fullbright ? 3 : mesh->cullMode );
+			/* authored fog_enable=0 (external .xmat) is
+			   nofog, same as skybox; -1 unknown = fogged */
+			pa_fullbright || mesh->fogEnable == 0,
+			pa_fullbright ? 3 : mesh->cullMode,
+			!Q_stricmp( mesh->metamaterial, "metallic_lit_20" ) ?
+				0.18f :
+			( !Q_stricmp( mesh->metamaterial, "bumpmap" ) ||
+			  !Q_stricmp( mesh->metamaterial, "bumpmap_lit" ) ) ?
+				0.06f : 0.0f,
+			mesh->uvScroll[0], mesh->uvScroll[1],
+			mesh->uvRotateSpeed, mesh->throb );
 		pa_matAssigned++;
 	}
 	ri.Printf( PRINT_ALL, "PA_Mat: %s meta=%s diffuse=%s lightmap=%s "
@@ -400,22 +504,63 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 					dv->lightmap[1] = dv->st[1];
 				}
 				{
-					/* ambient + sun diffuse from .wld global
-					   light; lightmapped meshes keep neutral
-					   (baked lightmap carries sun+ambient);
-					   postfx grade folded into every channel */
+					/* Object lighting (2026-12-14): plain
+					   ambient+sun left non-lightmapped props
+					   (jeep/DUKW bumpmap, dock/sandbags
+					   default_lit) flat -- shaded sides got
+					   ambient 0.294 only, ~half retail
+					   luminance (jeep median 40 vs ref 76,
+					   barrel 33 vs 61; sand matched).
+					   Retail bump/metallic templates carry
+					   normal-mapped diffuse + specular +
+					   shadowmaps we discard, and its HDR
+					   postfx lifts shadows.  GL1 same-or-
+					   better: hemisphere ambient (sky above,
+					   warm sand bounce below, from authored
+					   ambient) + wrap diffuse softening the
+					   terminator; specular sheen is a
+					   fresnel env stage in the shader
+					   (R_PA_CreateMaterialShader).  Template
+					   notes: default_2x is authored 2x
+					   bright, default_uniform_lit is
+					   normal-independent, default_prelit is
+					   baked into the diffuse.  Lightmapped
+					   meshes keep near-neutral (lightmap
+					   carries sun+ambient) with a small
+					   lift for the same shadow lift. */
 					float d = nrm[0] * pa_toSun[0] +
 							  nrm[1] * pa_toSun[1] +
 							  nrm[2] * pa_toSun[2];
 					float lit[3];
 					int ch;
-					if ( d < 0.0f ) d = 0.0f;
+					static const float skyAmb[3] =
+						{ 1.25f, 1.35f, 1.55f };
+					static const float gndAmb[3] =
+						{ 1.20f, 1.00f, 0.70f };
+					float hemi = nrm[2] * 0.5f + 0.5f;
+					float wrap = ( d + 0.40f ) / 1.40f;
+					if ( wrap < 0.0f ) wrap = 0.0f;
+					if ( wrap > 1.0f ) wrap = 1.0f;
+					if ( !Q_stricmp( mesh->metamaterial,
+							"default_uniform_lit" ) ) {
+						wrap = 0.55f;
+						hemi = 0.5f;
+					}
 					for ( ch = 0; ch < 3; ch++ ) {
-						/* no pre-grade clamp: ambient+sun
-						   reaches 1.29, retail postfx mul
-						   brings it back into range */
-						lit[ch] = pa_ambient[ch] +
-							pa_sunColor[ch] * d;
+						float amb = pa_ambient[ch] *
+							( gndAmb[ch] + ( skyAmb[ch] -
+							  gndAmb[ch] ) * hemi );
+						lit[ch] = amb + pa_sunColor[ch] *
+							0.92f * wrap;
+					}
+					if ( !Q_stricmp( mesh->metamaterial,
+							"default_2x" ) ) {
+						for ( ch = 0; ch < 3; ch++ )
+							lit[ch] *= 1.6f;
+					} else if ( !Q_stricmp( mesh->metamaterial,
+							"default_prelit" ) ) {
+						for ( ch = 0; ch < 3; ch++ )
+							lit[ch] = 1.0f;
 					}
 					if ( pa_fullbright ) {
 						/* skybox ungraded: warm grade turned
@@ -425,7 +570,7 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 					} else if ( meshShader != pa_flatShader &&
 						   mesh->lightmapTex[0] ) {
 						for ( ch = 0; ch < 3; ch++ )
-							dv->color[ch] = PA_Graded( 1.0f, ch );
+							dv->color[ch] = PA_Graded( 1.12f, ch );
 					} else if ( meshShader != pa_flatShader ) {
 						for ( ch = 0; ch < 3; ch++ )
 							dv->color[ch] = PA_Graded( lit[ch], ch );
@@ -537,7 +682,8 @@ static void PA_BakeGroundQuad( void ) {
 			qtrue, qtrue, qfalse, GL_REPEAT, GL_REPEAT );
 		if ( img ) {
 			shader = R_PA_CreateMaterialShader( "<pa_terrain>",
-				img, NULL, qfalse, qfalse, qfalse, 3 );
+				img, NULL, qfalse, qfalse, qfalse, 3, 0.0f,
+				0.0f, 0.0f, 0.0f, qfalse );
 		}
 	}
 	PA_GrowSurfs();
@@ -708,6 +854,29 @@ static qboolean PA_BakeTerrain( void ) {
 		vertp = idxp + 3072 + 4;
 		if ( PA_Rd32( d, off + 12 + 3072 ) != 289 * 36 ) continue;
 		patches++;
+		/* height grid for water depth/shoreline (cell 128) */
+		{
+			int v;
+			for ( v = 0; v < 289; v++ ) {
+				const byte *vp = vertp + v * 36;
+				float wx = mins[0] + PA_RdF( vp, 0 ) * scale[0];
+				float wy = mins[1] + PA_RdF( vp, 4 ) * scale[1];
+				float wz = mins[2] + PA_RdF( vp, 8 ) * scale[2];
+				int gx = (int)( ( wx - PA_HG_MIN ) / PA_HG_CELL );
+				int gy = (int)( ( wy - PA_HG_MIN ) / PA_HG_CELL );
+				if ( gx >= 0 && gx < PA_HG_N &&
+				     gy >= 0 && gy < PA_HG_N ) {
+					int cell = gy * PA_HG_N + gx;
+					int n = pa_terrainHValid[cell];
+					pa_terrainH[cell] =
+						( pa_terrainH[cell] * n + wz ) /
+						( n + 1 );
+					if ( n < 250 ) {
+						pa_terrainHValid[cell] = n + 1;
+					}
+				}
+			}
+		}
 		for ( pass = 0; pass < 3; pass++ ) {
 			int ti = layers[pass], v;
 			srfTriangles_t *surf; paBakedSurf_t *bs;
@@ -875,114 +1044,377 @@ static qboolean PA_BakeTerrain( void ) {
 	return patches > 0;
 }
 
-/* Ocean plane from WaterObjectDesc bounds.  Retail material
-   shell_start_Ocean (metamaterial ocean, FFT type 2) stages:
-   waves2 + shell_start_ocean mask + fresnel; FFT deferred.
-   Here: waves2 diffuse, alpha blend, tcMod scroll, deep-colour
-   tint from the .xmat const registers.  Level = bounds z mid
-   (392..456 -> 424, matches DUKW/shore). */
+/* Ocean from WaterObjectDesc bounds.  Retail material
+   shell_start_Ocean (metamaterial ocean, FFT type 2) authored
+   params (xmat census): deep colour (0.090 0.137 0.110),
+   transparency 1, wave angle 180, wave amplitude 0.01,
+   TileRate (10 20 100 150)/(20 40).  Stages waves2 normal +
+   shell_start_ocean mask + fresnel.  GL1 credible version:
+   far plane (deep colour) + densified near-shore grid animated
+   per frame in PA_WaterFrame (vertex waves shoreward, depth
+   tint/alpha, specular glint layer) + foam ribbon along the
+   terrain/water crossing.  Level = world_pos z (424 shell_start,
+   = bounds mid 392..456, matches DUKW hull bottom). */
+static srfTriangles_t *PA_WaterGridSurf( float x0, float x1,
+		float y0, float y1, float z, int nx, int ny,
+		shader_t *shader, qboolean nearGrid, int baseOff ) {
+	srfTriangles_t *surf; paBakedSurf_t *bs;
+	int gx, gy, v = 0, idx = 0;
+	PA_GrowSurfs();
+	bs = &pa_surfs[pa_numSurfs++];
+	surf = (srfTriangles_t *)ri.Hunk_Alloc( sizeof( *surf ), h_low );
+	memset( surf, 0, sizeof( *surf ) );
+	surf->surfaceType = SF_TRIANGLES;
+#ifdef __vita__
+	surf->vitaVboSurfIdx = -1;
+#endif
+	surf->numVerts = ( nx + 1 ) * ( ny + 1 );
+	surf->numIndexes = nx * ny * 6;
+	surf->verts = (drawVert_t *)ri.Hunk_Alloc(
+		sizeof( drawVert_t ) * surf->numVerts, h_low );
+	surf->indexes = (int *)ri.Hunk_Alloc(
+		sizeof( int ) * surf->numIndexes, h_low );
+	for ( gy = 0; gy <= ny; gy++ ) {
+		for ( gx = 0; gx <= nx; gx++, v++ ) {
+			drawVert_t *dv = &surf->verts[v];
+			float wx = x0 + ( x1 - x0 ) * gx / nx;
+			float wy = y0 + ( y1 - y0 ) * gy / ny;
+			memset( dv, 0, sizeof( *dv ) );
+			dv->xyz[0] = wx; dv->xyz[1] = wy; dv->xyz[2] = z;
+			dv->normal[2] = 1.0f;
+			dv->st[0] = wx / 384.0f;
+			dv->st[1] = wy / 384.0f;
+			if ( nearGrid && pa_waterBase ) {
+				qboolean valid;
+				float th = PA_TerrainHeightAt( wx, wy,
+					&valid );
+				float depth = valid ? z - th : 200.0f;
+				float shore = depth / 70.0f;
+				if ( shore < 0.0f ) shore = 0.0f;
+				if ( shore > 1.0f ) shore = 1.0f;
+				pa_waterBase[( baseOff + v ) * 3 + 0] = wx;
+				pa_waterBase[( baseOff + v ) * 3 + 1] = wy;
+				pa_waterBase[( baseOff + v ) * 3 + 2] = shore;
+				/* shallow turquoise -> authored deep
+				   (lifted for GL1 LDR), shallow alpha
+				   low so wet sand shows through and
+				   the waterline softens */
+				dv->color[0] = PA_Graded(
+					( 96 - 58 * shore ) / 255.0f, 0 );
+				dv->color[1] = PA_Graded(
+					( 150 - 68 * shore ) / 255.0f, 1 );
+				dv->color[2] = PA_Graded(
+					( 140 - 62 * shore ) / 255.0f, 2 );
+				dv->color[3] = (byte)( 105 + 140 * shore );
+			} else {
+				dv->color[0] = PA_Graded( 38 / 255.0f, 0 );
+				dv->color[1] = PA_Graded( 82 / 255.0f, 1 );
+				dv->color[2] = PA_Graded( 78 / 255.0f, 2 );
+				dv->color[3] = 242;
+			}
+		}
+	}
+	for ( gy = 0; gy < ny; gy++ ) {
+		for ( gx = 0; gx < nx; gx++ ) {
+			int a = gy * ( nx + 1 ) + gx;
+			surf->indexes[idx++] = a;
+			surf->indexes[idx++] = a + nx + 1;
+			surf->indexes[idx++] = a + nx + 2;
+			surf->indexes[idx++] = a;
+			surf->indexes[idx++] = a + nx + 2;
+			surf->indexes[idx++] = a + 1;
+		}
+	}
+	surf->bounds[0][0] = x0; surf->bounds[0][1] = y0;
+	surf->bounds[0][2] = z - 16;
+	surf->bounds[1][0] = x1; surf->bounds[1][1] = y1;
+	surf->bounds[1][2] = z + 16;
+	bs->surf = surf; bs->shader = shader;
+	VectorAdd( surf->bounds[0], surf->bounds[1], bs->center );
+	VectorScale( bs->center, 0.5f, bs->center );
+	bs->radius = 0.5f * Distance( surf->bounds[0], surf->bounds[1] );
+	VectorCopy( bs->center, surf->localOrigin );
+	surf->radius = bs->radius;
+	return surf;
+}
+
+static void PA_BakeFoamRibbon( float x1, float y0, float y1,
+		float z ) {
+	/* Ribbon along the actual terrain=z crossing, scanned
+	   east->west per row from the height grid.  Width 310
+	   (140 seaward, 170 wash onto beach), profile alpha
+	   animated in PA_WaterFrame as a shoreward wash. */
+	static const float offs[4] = { -140, -40, 60, 170 };
+	static const float prof[4] = { 0.0f, 0.55f, 0.95f, 0.0f };
+	int rows = (int)( ( y1 - y0 ) / 64.0f ) + 1;
+	int r, c, v = 0, idx = 0, usedRows = 0;
+	float *shoreX = (float *)ri.Malloc( rows * sizeof( float ) );
+	srfTriangles_t *surf; paBakedSurf_t *bs;
+	for ( r = 0; r < rows; r++ ) {
+		float wy = y0 + r * 64.0f;
+		float found = 1e30f, wx;
+		for ( wx = x1; wx > x1 - 7000.0f; wx -= 32.0f ) {
+			qboolean valid;
+			float th = PA_TerrainHeightAt( wx, wy, &valid );
+			if ( valid && th < z ) { found = wx; break; }
+		}
+		shoreX[r] = found;
+		if ( found < 1e29f ) usedRows++;
+	}
+	if ( usedRows < 4 ) { ri.Free( shoreX ); return; }
+	PA_GrowSurfs();
+	bs = &pa_surfs[pa_numSurfs++];
+	surf = (srfTriangles_t *)ri.Hunk_Alloc( sizeof( *surf ), h_low );
+	memset( surf, 0, sizeof( *surf ) );
+	surf->surfaceType = SF_TRIANGLES;
+#ifdef __vita__
+	surf->vitaVboSurfIdx = -1;
+#endif
+	surf->numVerts = rows * 4;
+	surf->numIndexes = ( rows - 1 ) * 3 * 6;
+	surf->verts = (drawVert_t *)ri.Hunk_Alloc(
+		sizeof( drawVert_t ) * surf->numVerts, h_low );
+	surf->indexes = (int *)ri.Hunk_Alloc(
+		sizeof( int ) * surf->numIndexes, h_low );
+	pa_foamBase = (float *)ri.Malloc(
+		surf->numVerts * 2 * sizeof( float ) );
+	pa_foamVerts = surf->numVerts;
+	for ( r = 0; r < rows; r++ ) {
+		float wy = y0 + r * 64.0f;
+		float sx = shoreX[r];
+		if ( sx > 1e29f ) sx = ( r > 0 ) ? shoreX[r - 1] : x1;
+		for ( c = 0; c < 4; c++, v++ ) {
+			drawVert_t *dv = &surf->verts[v];
+			qboolean valid;
+			float wx = sx + offs[c];
+			float th = PA_TerrainHeightAt( wx, wy, &valid );
+			memset( dv, 0, sizeof( *dv ) );
+			dv->xyz[0] = wx; dv->xyz[1] = wy;
+			dv->xyz[2] = ( valid && th + 5 > z + 3 ) ?
+				th + 5 : z + 3;
+			dv->normal[2] = 1.0f;
+			dv->st[0] = ( offs[c] + 140 ) / 310.0f;
+			dv->st[1] = wy / 256.0f;
+			dv->color[0] = dv->color[1] = dv->color[2] = 255;
+			dv->color[3] = (byte)( prof[c] * 200 );
+			pa_foamBase[v * 2 + 0] = prof[c];
+			pa_foamBase[v * 2 + 1] = wy * 0.004f + c * 0.9f;
+		}
+	}
+	for ( r = 0; r < rows - 1; r++ ) {
+		for ( c = 0; c < 3; c++ ) {
+			int a = r * 4 + c;
+			surf->indexes[idx++] = a;
+			surf->indexes[idx++] = a + 4;
+			surf->indexes[idx++] = a + 5;
+			surf->indexes[idx++] = a;
+			surf->indexes[idx++] = a + 5;
+			surf->indexes[idx++] = a + 1;
+		}
+	}
+	surf->bounds[0][0] = x1 - 7000; surf->bounds[0][1] = y0;
+	surf->bounds[0][2] = z;
+	surf->bounds[1][0] = x1; surf->bounds[1][1] = y1;
+	surf->bounds[1][2] = z + 64;
+	bs->surf = surf;
+	bs->shader = pa_surfFoamShader ? pa_surfFoamShader :
+		R_PA_CreateLayerShader( "<pa_foam>", NULL, 5 );
+	VectorAdd( surf->bounds[0], surf->bounds[1], bs->center );
+	VectorScale( bs->center, 0.5f, bs->center );
+	bs->radius = 0.5f * Distance( surf->bounds[0], surf->bounds[1] );
+	VectorCopy( bs->center, surf->localOrigin );
+	surf->radius = bs->radius;
+	pa_foamRibbon = surf;
+	ri.Printf( PRINT_ALL,
+		"PA_World: foam ribbon rows=%i/%i shoreX@campY "
+		"y-1400=%.0f y-1200=%.0f y-800=%.0f z=%.0f\n",
+		usedRows, rows,
+		shoreX[(int)( ( -1400 - y0 ) / 64 )],
+		shoreX[(int)( ( -1200 - y0 ) / 64 )],
+		shoreX[(int)( ( -800 - y0 ) / 64 )], z );
+	ri.Free( shoreX );
+}
+
 static void PA_BakeWater( const paWldInstance_t *instances, int num ) {
 	int i;
 	for ( i = 0; i < num; i++ ) {
 		const paWldInstance_t *inst = &instances[i];
-		srfTriangles_t *surf; paBakedSurf_t *bs;
-		image_t *img; shader_t *shader;
-		float z, x0, x1, y0, y1;
-		int gx, gy, v = 0, idx = 0;
-		const int N = 16;
+		float z, x0, x1, y0, y1, nx0, ny0, ny1;
+		int nx, ny;
+		image_t *wimg;
 		if ( strcmp( inst->className, "WaterObjectDesc" ) ) continue;
 		x0 = inst->worldMin[0]; x1 = inst->worldMax[0];
 		y0 = inst->worldMin[1]; y1 = inst->worldMax[1];
-		z = 0.5f * ( inst->worldMin[2] + inst->worldMax[2] );
-		img = NULL; /* shell_start_ocean.dds is sky env map, waves2 normal map */
-		shader = R_PA_CreateLayerShader( "<pa_water>", img, 3 );
-		PA_GrowSurfs();
-		bs = &pa_surfs[pa_numSurfs++];
-		surf = (srfTriangles_t *)ri.Hunk_Alloc( sizeof( *surf ), h_low );
-		memset( surf, 0, sizeof( *surf ) );
-		surf->surfaceType = SF_TRIANGLES;
-#ifdef __vita__
-		surf->vitaVboSurfIdx = -1;
-#endif
-		surf->numVerts = ( N + 1 ) * ( N + 1 );
-		surf->numIndexes = N * N * 6;
-		surf->verts = (drawVert_t *)ri.Hunk_Alloc(
-			sizeof( drawVert_t ) * surf->numVerts, h_low );
-		surf->indexes = (int *)ri.Hunk_Alloc(
-			sizeof( int ) * surf->numIndexes, h_low );
-		for ( gy = 0; gy <= N; gy++ ) {
-			for ( gx = 0; gx <= N; gx++, v++ ) {
-				drawVert_t *dv = &surf->verts[v];
-				memset( dv, 0, sizeof( *dv ) );
-				dv->xyz[0] = x0 + ( x1 - x0 ) * gx / N;
-				dv->xyz[1] = y0 + ( y1 - y0 ) * gy / N;
-				dv->xyz[2] = z;
-				dv->normal[2] = 1.0f;
-				/* shell_start_ocean.dds is the ocean colour/mask
-				   map over the water bounds (waves2 is a normal
-				   map, mean 126,126,248 -- not diffuse) */
-				dv->st[0] = (float)gx / N;
-				dv->st[1] = (float)gy / N;
-				/* deep colour from .xmat, lifted for GL1 */
-				dv->color[0] = PA_Graded( 38 / 255.0f, 0 );
-				dv->color[1] = PA_Graded( 82 / 255.0f, 1 );
-				dv->color[2] = PA_Graded( 78 / 255.0f, 2 );
-				dv->color[3] = 205;
-			}
-		}
-		for ( gy = 0; gy < N; gy++ ) {
-			for ( gx = 0; gx < N; gx++ ) {
-				int a = gy * ( N + 1 ) + gx;
-				surf->indexes[idx++] = a;
-				surf->indexes[idx++] = a + N + 1;
-				surf->indexes[idx++] = a + N + 2;
-				surf->indexes[idx++] = a;
-				surf->indexes[idx++] = a + N + 2;
-				surf->indexes[idx++] = a + 1;
-			}
-		}
-		surf->bounds[0][0] = x0; surf->bounds[0][1] = y0;
-		surf->bounds[0][2] = z;
-		surf->bounds[1][0] = x1; surf->bounds[1][1] = y1;
-		surf->bounds[1][2] = z;
-		bs->surf = surf; bs->shader = shader;
-		VectorAdd( surf->bounds[0], surf->bounds[1], bs->center );
-		VectorScale( bs->center, 0.5f, bs->center );
-		bs->radius = 0.5f * Distance( surf->bounds[0], surf->bounds[1] );
-		VectorCopy( bs->center, surf->localOrigin );
-		surf->radius = bs->radius;
-		/* scrolling waves detail (waves2 normal map used as
-		   low-alpha detail; true normal/FFT ocean deferred) */
+		z = inst->origin[2] ? inst->origin[2] :
+			0.5f * ( inst->worldMin[2] + inst->worldMax[2] );
+		pa_waterZ = z;
+		/* far plane, authored bounds */
+		PA_WaterGridSurf( x0, x1, y0, y1, z, 24, 24,
+			R_PA_CreateLayerShader( "<pa_water>", NULL, 3 ),
+			qfalse, 0 );
+		/* scrolling waves detail over far plane */
+		wimg = PA_FindTex( "textures/ocean/waves2.tga" );
 		{
-			image_t *wimg = PA_FindTex( "textures/ocean/waves2.tga" );
-			srfTriangles_t *wsurf; paBakedSurf_t *wbs; int wv;
-			PA_GrowSurfs();
-			wbs = &pa_surfs[pa_numSurfs++];
-			wsurf = (srfTriangles_t *)ri.Hunk_Alloc( sizeof( *wsurf ), h_low );
-			*wsurf = *surf;
-			wsurf->verts = (drawVert_t *)ri.Hunk_Alloc(
-				sizeof( drawVert_t ) * surf->numVerts, h_low );
-			memcpy( wsurf->verts, surf->verts,
-				sizeof( drawVert_t ) * surf->numVerts );
-			for ( wv = 0; wv < wsurf->numVerts; wv++ ) {
-				drawVert_t *dv = &wsurf->verts[wv];
-				dv->xyz[2] = z + 2.0f;
-				dv->st[0] = dv->xyz[0] / 512.0f;
-				dv->st[1] = dv->xyz[1] / 512.0f;
-				dv->color[0] = PA_Graded( 40 / 255.0f, 0 );
-				dv->color[1] = PA_Graded( 80 / 255.0f, 1 );
-				dv->color[2] = PA_Graded( 75 / 255.0f, 2 );
-				dv->color[3] = 55;
+			srfTriangles_t *ws = PA_WaterGridSurf( x0, x1,
+				y0, y1, z + 2, 8, 8,
+				R_PA_CreateLayerShader( "<pa_waves>",
+					wimg, 2 ), qfalse, 0 );
+			int v;
+			for ( v = 0; v < ws->numVerts; v++ ) {
+				ws->verts[v].color[3] = 42;
 			}
-			wbs->surf = wsurf;
-			wbs->shader = R_PA_CreateLayerShader( "<pa_waves>", wimg, 2 );
-			VectorCopy( bs->center, wbs->center );
-			wbs->radius = bs->radius;
 		}
+		/* near-shore animated grid: east 6500 of the bounds,
+		   +-3500 around the water origin, 64-unit cells */
+		nx0 = x1 - 6500.0f; if ( nx0 < x0 ) nx0 = x0;
+		ny0 = inst->origin[1] - 3500.0f; if ( ny0 < y0 ) ny0 = y0;
+		ny1 = inst->origin[1] + 3500.0f; if ( ny1 > y1 ) ny1 = y1;
+		nx = (int)( ( x1 - nx0 ) / 64.0f );
+		ny = (int)( ( ny1 - ny0 ) / 64.0f );
+		{
+			int tx, ty, base = 0;
+			/* total verts across 40x40-cell tiles */
+			pa_waterVerts = 0;
+			for ( ty = 0; ty < ny; ty += 40 ) {
+				int tny = ny - ty > 40 ? 40 : ny - ty;
+				for ( tx = 0; tx < nx; tx += 40 ) {
+					int tnx = nx - tx > 40 ? 40 : nx - tx;
+					pa_waterVerts += ( tnx + 1 ) * ( tny + 1 );
+				}
+			}
+			pa_waterBase = (float *)ri.Malloc(
+				pa_waterVerts * 3 * sizeof( float ) );
+			for ( ty = 0; ty < ny; ty += 40 ) {
+				int tny = ny - ty > 40 ? 40 : ny - ty;
+				float ty0 = ny0 + ( ny1 - ny0 ) * ty / ny;
+				float ty1 = ny0 + ( ny1 - ny0 ) *
+					( ty + tny ) / ny;
+				for ( tx = 0; tx < nx; tx += 40 ) {
+					int tnx = nx - tx > 40 ? 40 : nx - tx;
+					float tx0 = nx0 + ( x1 - nx0 ) * tx / nx;
+					float tx1 = nx0 + ( x1 - nx0 ) *
+						( tx + tnx ) / nx;
+					int tileVerts = ( tnx + 1 ) * ( tny + 1 );
+					if ( pa_numWaterTiles >=
+					     PA_MAX_WATER_TILES ) break;
+					pa_waterTiles[pa_numWaterTiles].base =
+						base;
+					pa_waterTiles[pa_numWaterTiles].verts =
+						tileVerts;
+					pa_waterTiles[pa_numWaterTiles].nearSurf =
+						PA_WaterGridSurf( tx0, tx1,
+						ty0, ty1, z + 1, tnx, tny,
+						R_PA_CreateLayerShader(
+						"<pa_water_near>", NULL, 3 ),
+						qtrue, base );
+					pa_waterTiles[pa_numWaterTiles].glintSurf =
+						PA_WaterGridSurf( tx0, tx1,
+						ty0, ty1, z + 2.5f, tnx, tny,
+						R_PA_CreateLayerShader(
+						"<pa_water_glint>", wimg, 6 ),
+						qtrue, base );
+					{
+						srfTriangles_t *g =
+						pa_waterTiles[
+						pa_numWaterTiles].glintSurf;
+						int v;
+						for ( v = 0; v < g->numVerts; v++ ) {
+							g->verts[v].color[0] =
+								PA_Graded( 0.75f, 0 );
+							g->verts[v].color[1] =
+								PA_Graded( 0.85f, 1 );
+							g->verts[v].color[2] =
+								PA_Graded( 0.85f, 2 );
+							g->verts[v].color[3] = 36;
+						}
+					}
+					pa_numWaterTiles++;
+					base += tileVerts;
+				}
+			}
+		}
+		PA_BakeFoamRibbon( x1, ny0, ny1, z );
 		ri.Printf( PRINT_ALL,
-			"PA_World: water plane z=%.0f bounds (%.0f %.0f)-(%.0f %.0f) "
-			"texture=%s (FFT deferred)\n",
-			z, x0, y0, x1, y1, img ? "env" : "deep-colour" );
+			"PA_World: water plane z=%.0f bounds "
+			"(%.0f %.0f)-(%.0f %.0f) nearGrid %ix%i verts=%i "
+			"anim=%i (FFT deferred, GL1 waves+glint+foam)\n",
+			z, x0, y0, x1, y1, nx, ny, pa_waterVerts,
+			r_pa_wateranim ? r_pa_wateranim->integer : 1 );
+	}
+}
+
+/* Per-frame ocean animation: Gerstner-lite vertex waves
+   travelling shoreward (+x, authored angle 180), amplitude
+   damped in the shallows so the waterline laps instead of
+   flooding; specular glint from wave slope vs sun; foam
+   ribbon wash + authored surf strip alpha pulse. */
+static void PA_WaterFrame( void ) {
+	float t;
+	int v;
+	if ( !pa_numWaterTiles || !r_pa_wateranim ||
+	     !r_pa_wateranim->integer ) {
+		return;
+	}
+	t = ri.Milliseconds() * 0.001f;
+	{
+		int tile;
+		for ( tile = 0; tile < pa_numWaterTiles; tile++ ) {
+		for ( v = 0; v < pa_waterTiles[tile].verts; v++ ) {
+			int bv = pa_waterTiles[tile].base + v;
+			float wx = pa_waterBase[bv * 3 + 0];
+			float wy = pa_waterBase[bv * 3 + 1];
+			float shore = pa_waterBase[bv * 3 + 2];
+			float amp = 1.5f + 4.5f * shore;
+			float ph1 = wx * 0.011f + wy * 0.003f - t * 1.6f;
+			float ph2 = wx * 0.023f - wy * 0.007f - t * 2.3f;
+			float ph3 = wx * 0.005f + wy * 0.009f - t * 0.9f;
+			float h = amp * ( 0.55f * sinf( ph1 ) +
+				0.30f * sinf( ph2 ) + 0.45f * sinf( ph3 ) );
+			float slope = amp * ( 0.55f * 0.011f * cosf( ph1 ) +
+				0.30f * 0.023f * cosf( ph2 ) +
+				0.45f * 0.005f * cosf( ph3 ) );
+			float glint = slope * 9.0f;
+			drawVert_t *dv =
+				&pa_waterTiles[tile].nearSurf->verts[v];
+			drawVert_t *gv =
+				&pa_waterTiles[tile].glintSurf->verts[v];
+			if ( glint < 0.0f ) glint = 0.0f;
+			if ( glint > 1.0f ) glint = 1.0f;
+			dv->xyz[2] = pa_waterZ + 1 + h;
+			dv->xyz[0] = wx + h * 0.35f;
+			gv->xyz[2] = pa_waterZ + 2.5f + h;
+			gv->xyz[0] = wx + h * 0.35f;
+			gv->color[3] = (byte)( ( 14 + 95 * glint ) *
+				( 0.35f + 0.65f * shore ) );
+		}
+		}
+	}
+	if ( pa_foamRibbon ) {
+		for ( v = 0; v < pa_foamVerts; v++ ) {
+			float prof = pa_foamBase[v * 2 + 0];
+			float phase = pa_foamBase[v * 2 + 1];
+			float wash = 0.75f + 0.25f *
+				sinf( t * 1.15f - phase );
+			pa_foamRibbon->verts[v].color[3] =
+				(byte)( prof * 255 * wash );
+		}
+	}
+	/* authored surf strip: pulse its faint alpha so the wash
+	   reaches visibly toward the sandbags (east edge x=2291) */
+	{
+		int c;
+		float pulse = 1.15f + 0.55f * sinf( t * 1.15f - 2.0f );
+		for ( c = 0; c < pa_numSurfChunks; c++ ) {
+			srfTriangles_t *s = pa_surfChunks[c];
+			for ( v = 0; v < s->numVerts; v++ ) {
+				float east = ( s->verts[v].xyz[0] -
+					800.0f ) / 1500.0f;
+				if ( east < 0.25f ) east = 0.25f;
+				if ( east > 1.0f ) east = 1.0f;
+				s->verts[v].color[3] = (byte)(
+					0.45f * 255 * pulse * east );
+			}
+		}
 	}
 }
 
@@ -1055,7 +1487,17 @@ void R_InitPAWorld( const char *mapName ) {
 	if ( !r_pa_bodies ) {
 		r_pa_bodies = ri.Cvar_Get( "r_pa_bodies", "0", CVAR_CHEAT );
 	}
+	if ( !r_pa_wateranim ) {
+		r_pa_wateranim = ri.Cvar_Get( "r_pa_wateranim", "1", 0 );
+	}
 	pa_numSurfs = 0;
+	pa_foamRibbon = NULL;
+	pa_numWaterTiles = 0;
+	pa_waterVerts = pa_foamVerts = 0;
+	pa_numSurfChunks = 0;
+	pa_surfFoamShader = NULL;
+	memset( pa_terrainH, 0, sizeof( pa_terrainH ) );
+	memset( pa_terrainHValid, 0, sizeof( pa_terrainHValid ) );
 	pa_numMatShaders = 0;
 	pa_texDiffuseOk = pa_texDiffuseMiss = 0;
 	pa_texLightmapOk = pa_texLightmapMiss = 0;
@@ -1070,6 +1512,16 @@ void R_InitPAWorld( const char *mapName ) {
 	numInstances = PA_Wld_LoadForMap( mapName );
 	if ( numInstances <= 0 ) {
 		return;	/* AA map: no-op */
+	}
+	{
+		/* external .xmat census once per session: parses
+		   every materials/*.xmat into the cache pa_gr2's
+		   external fallback reads (489 pak0, 577 merged) */
+		static qboolean pa_xmatCensusDone;
+		if ( !pa_xmatCensusDone ) {
+			pa_xmatCensusDone = qtrue;
+			PA_XMat_Census();
+		}
 	}
 	{
 		const paWldGlobalLight_t *gl = PA_Wld_GlobalLight();
@@ -1166,10 +1618,7 @@ void R_InitPAWorld( const char *mapName ) {
 		int meshIdx, chunks = 0;
 
 		if ( !inst->model[0] ||
-		     !strcmp( inst->className, "WaterObjectDesc" ) ||
-		     strstr( inst->model, "_surf" ) ) {
-			/* surf foam plane (z=943, alpha foam) deferred:
-			   baked opaque-ish it depth-blocks the ocean */
+		     !strcmp( inst->className, "WaterObjectDesc" ) ) {
 			continue;
 		}
 		model = PA_Gr2_LoadModel( inst->model );
@@ -1197,6 +1646,12 @@ void R_InitPAWorld( const char *mapName ) {
 		}
 		PA_InstanceMatrix( inst, m );
 		PA_ModelTint( inst->model, color );
+		if ( Q_stristr( inst->model, "_surf" ) ) {
+			/* ocean_shore alpha const 0.45; foam texture
+			   alpha (DXT5, mean ~59/255) modulates on top */
+			color[0] = color[1] = color[2] = 255;
+			color[3] = (byte)( 0.45f * 255.0f );
+		}
 		instMin[0] = instMin[1] = instMin[2] = 1e30f;
 		instMax[0] = instMax[1] = instMax[2] = -1e30f;
 		for ( meshIdx = 0; meshIdx < model->numMeshes; meshIdx++ ) {
@@ -1211,8 +1666,23 @@ void R_InitPAWorld( const char *mapName ) {
 				if ( isLod ) lodMeshes++;
 				continue;
 			}
-			chunks += PA_BakeMesh( inst, mesh, m, color,
-				PA_MeshShader( mesh ), instMin, instMax );
+			{
+				int surfsBefore = pa_numSurfs;
+				chunks += PA_BakeMesh( inst, mesh, m, color,
+					PA_MeshShader( mesh ), instMin,
+					instMax );
+				if ( Q_stristr( inst->model, "_surf" ) ) {
+					int s;
+					for ( s = surfsBefore;
+					      s < pa_numSurfs &&
+					      pa_numSurfChunks <
+					      PA_MAX_SURF_CHUNKS; s++ ) {
+						pa_surfChunks[
+							pa_numSurfChunks++] =
+							pa_surfs[s].surf;
+					}
+				}
+			}
 			totalVerts += mesh->numVerts;
 			totalIndexes += mesh->numIndices;
 		}
@@ -1285,11 +1755,14 @@ int R_PA_WorldActive( void ) {
 	return pa_numSurfs > 0 && r_drawpaworld && r_drawpaworld->integer;
 }
 
+static void PA_ShellAmbient( void );
+
 void R_AddPAWorldSurfaces( void ) {
 	int i;
 	if ( !pa_numSurfs || !r_drawpaworld || !r_drawpaworld->integer ) {
 		return;
 	}
+	PA_WaterFrame();
 	tr.currentEntityNum = ENTITYNUM_WORLD;
 	tr.shiftedEntityNum = tr.currentEntityNum << QSORT_ENTITYNUM_SHIFT;
 	tr.shiftedIsStatic = 0;
@@ -1299,6 +1772,7 @@ void R_AddPAWorldSurfaces( void ) {
 			R_AddDrawSurf( (surfaceType_t *)bs->surf, bs->shader, 0 );
 		}
 	}
+	PA_ShellAmbient();
 }
 
 static qboolean PA_ShellCamera( void );
@@ -1366,7 +1840,10 @@ count (0 = never return, for screenshot harnesses).
 typedef struct {
 	char name[64];
 	char target[64];
+	char classname[64];
+	char model[128];	/* model / $mymodel (.hag) */
 	vec3_t origin;
+	vec3_t angles;
 	qboolean hasOrigin;
 } paShellEnt_t;
 
@@ -1444,6 +1921,14 @@ static void PA_ShellParseEnts( const char *ents ) {
 			}
 			if ( !Q_stricmp( key, "classname" ) ) {
 				Q_strncpyz( classname, value, sizeof( classname ) );
+				Q_strncpyz( ent.classname, value,
+					sizeof( ent.classname ) );
+			} else if ( !Q_stricmp( key, "$mymodel" ) ||
+			            !Q_stricmp( key, "model" ) ) {
+				Q_strncpyz( ent.model, value, sizeof( ent.model ) );
+			} else if ( !Q_stricmp( key, "angles" ) ) {
+				sscanf( value, "%f %f %f", &ent.angles[0],
+					&ent.angles[1], &ent.angles[2] );
 			} else if ( !Q_stricmp( key, "$targetname" ) ||
 			            !Q_stricmp( key, "targetname" ) ) {
 				Q_strncpyz( ent.name, value, sizeof( ent.name ) );
@@ -1525,22 +2010,13 @@ static float PA_SmoothStep( float t ) {
 }
 
 /* Returns qtrue if the shell camera owns the view this frame. */
-static qboolean PA_ShellCamera( void ) {
+/* Parse BSP entities once per map (hash of entity string);
+   shared by shell camera + shell ambient.  Returns qtrue when a
+   func_shellcamera exists (Pacific shell map). */
+static qboolean PA_ShellEnsureEnts( void ) {
 	const char *ents;
 	unsigned hash = 5381;
-	int i, now;
-	vec3_t pos, look, forward, right, up, angles;
-
-	if ( !r_pa_shellcam ) {
-		r_pa_shellcam = ri.Cvar_Get( "r_pa_shellcam", "1", 0 );
-		r_pa_shellcam_idle = ri.Cvar_Get( "r_pa_shellcam_idle", "500", 0 );
-		pa_uiHovertarget = ri.Cvar_Get( "ui_hovertarget", "", 0 );
-		pa_shellmenuSub = ri.Cvar_Get( "shellmenu_sub", "", 0 );
-		pa_shellmenuConfig = ri.Cvar_Get( "shellmenu_config", "", 0 );
-	}
-	if ( !r_pa_shellcam->integer || !R_PA_WorldActive() ) {
-		return qfalse;
-	}
+	int i;
 	ents = ri.CM_EntityString();
 	if ( !ents || !ents[0] ) {
 		return qfalse;
@@ -1558,7 +2034,24 @@ static qboolean PA_ShellCamera( void ) {
 			           pa_numShellEnts );
 		}
 	}
-	if ( !pa_shellCamPresent ) {
+	return pa_shellCamPresent;
+}
+
+static qboolean PA_ShellCamera( void ) {
+	int i, now;
+	vec3_t pos, look, forward, right, up, angles;
+
+	if ( !r_pa_shellcam ) {
+		r_pa_shellcam = ri.Cvar_Get( "r_pa_shellcam", "1", 0 );
+		r_pa_shellcam_idle = ri.Cvar_Get( "r_pa_shellcam_idle", "500", 0 );
+		pa_uiHovertarget = ri.Cvar_Get( "ui_hovertarget", "", 0 );
+		pa_shellmenuSub = ri.Cvar_Get( "shellmenu_sub", "", 0 );
+		pa_shellmenuConfig = ri.Cvar_Get( "shellmenu_config", "", 0 );
+	}
+	if ( !r_pa_shellcam->integer || !R_PA_WorldActive() ) {
+		return qfalse;
+	}
+	if ( !PA_ShellEnsureEnts() ) {
 		return qfalse;
 	}
 	now = ri.Milliseconds();
@@ -1652,4 +2145,753 @@ static qboolean PA_ShellCamera( void ) {
 	VectorScale( right, -1.0f, tr.refdef.viewaxis[1] );
 	VectorCopy( up, tr.refdef.viewaxis[2] );
 	return qtrue;
+}
+
+/*
+===========================================================================
+Pacific shell ambient threads (planes + coffee steam)
+
+Clean-room reimplementation of the non-character ambient threads
+in the retail shell scripts, mirroring PA_ShellCamera/PA_ShellAudio
+until Morpheus shell scripts execute; remove then to avoid doubles:
+
+- shell/shell_global.scr::RunRandomPlanes: cycle plane routes
+  right -> left -> middle (first route random 1-2), each
+  $plane_startpoint* waitthread DoFlyBy_shell 2500, then
+  wait randomint 10 + 25 between flybys.  DoFlyBy spawns the
+  startpoint's $mymodel plane at its origin, speed 2500,
+  maxturnspeed "30 20 20", node_proximity 3000, autopilot along
+  the targeted info_splinepath chain, playsound Dauntless_By01
+  on $shell_camera, deletes at destination.  Here: Catmull-Rom
+  through the authored spline nodes at 2500 units/s (corner
+  cutting ~ node_proximity), bank from turn rate, model from the
+  $mymodel .hag's skelmodel.  Flyby sound bridged to the client
+  audio starter via the pa_plane_flyby_seq cvar counter.
+- Shell_Start.scr::CoffeeSteam: spawn models/fx/coffee_steam.tik
+  at $tent gettagposition "tag_coffee".  The .tik originemitter:
+  spawnrate 2, life 3, alpha 0.252 white, scale 0.004/scaley 0.002
+  growing scalerate 0.08/scaleratey 0.06 (clamped 0.01..0.06
+  both axes), accel 0 0 3, friction 0.5, angles crandom 24,
+  avelocity crandom 6, fadein 1, fadedelay 1, model
+  smoke_dyn_01.spr (smoke_dyn_01.xmat: alpha_blend 1, cull 3,
+  stage0 trailingsmoke_alpha, stage2 smoke_trailingsmoke).
+  Scale mapping (re-derived 2026-12-14 after the first pass made
+  a desk-sized cloud): the inherited AA sprite path
+  (tr_sprite.c RB_DrawSprite) sizes a sprite as
+  half-extent = (texture_width/2) * ent.scale * spritescale,
+  spritescale defaulting to 1.  Both smoke textures are
+  128x128, so full puff width = 128*scale units: 1.28 units at
+  scalemin, 7.68 at scalemax (50 units/m: a 2.6..15 cm wisp
+  over the cup).  The first pass used full width = scale*1000
+  (60 units at scalemax) plus an invented 7..10 u/s initial
+  rise; the .tik carries no velocity (AA emitter default is
+  zero), so motion is accel/friction only: terminal rise
+  3/0.5 = 6 u/s, ~12 units over the 3 s life.  Here: billboard
+  puffs with those parameters.
+
+Gate: func_shellcamera + PA world, so Allied Assault is untouched.
+r_pa_shellambient 0 disables.  r_pa_plane_route 1/2/3 forces a
+route (screenshot harness), r_pa_plane_wait overrides the
+25-35 s retail gap.  Characters/NPC threads are NOT here
+(user sequencing: characters last).
+===========================================================================
+*/
+
+#define PA_AMB_MAX_NODES 16
+#define PA_AMB_MAX_PLANE_SURFS 64
+#define PA_AMB_MAX_STEAM 32
+/* coffee_steam.tik constants, shared by draw + size-check log
+   (SIZE_CHECKS.md contract: emitter line printed from the same
+   constants the emitter draws with) */
+#define PA_STEAM_TEX_PX 128.0f	/* smoke texture width/height */
+#define PA_STEAM_SCALEMAX 0.06f
+#define PA_STEAM_ACCEL_Z 3.0f
+#define PA_STEAM_FRICTION 0.5f
+#define PA_STEAM_LIFE 3.0f
+
+typedef struct {
+	srfTriangles_t *surf;
+	shader_t *shader;
+	float *srcPos;		/* expanded tri verts, model space */
+	float *srcNrm;
+	qboolean isProp;
+	vec3_t propCenter;
+} paAmbSurf_t;
+
+typedef struct {
+	vec3_t pos, vel;
+	float age, life, angle, avel, scale, scaleY;
+	qboolean alive;
+} paSteam_t;
+
+static cvar_t *r_pa_shellambient;
+static cvar_t *r_pa_plane_route;
+static cvar_t *r_pa_plane_wait;
+static cvar_t *pa_planeFlybySeq;
+static unsigned pa_ambHash;
+static qboolean pa_ambInit;
+static int pa_ambLastMs;
+
+/* plane */
+static paAmbSurf_t pa_planeSurfs[PA_AMB_MAX_PLANE_SURFS];
+static int pa_numPlaneSurfs;
+static vec3_t pa_routeNodes[3][PA_AMB_MAX_NODES];
+static int pa_routeNumNodes[3];
+static float pa_routeLen[3];
+static const char *pa_routeNames[3] = { "right", "left", "middle" };
+static int pa_planeRoute;	/* 0 right, 1 left, 2 middle */
+static float pa_planeDist;	/* arc length along route */
+static qboolean pa_planeFlying;
+static int pa_planeNextMs;
+static int pa_planeLogMs;
+static float pa_propAngle;
+static vec3_t pa_planePos, pa_planeFwd;
+
+/* steam */
+static qboolean pa_steamOk;
+static vec3_t pa_steamOrigin;
+static shader_t *pa_steamShader;
+static srfTriangles_t *pa_steamSurf;
+static paSteam_t pa_steam[PA_AMB_MAX_STEAM];
+static float pa_steamAccum;
+static unsigned pa_ambRand;
+
+static float PA_AmbRandf( void ) {
+	pa_ambRand = pa_ambRand * 1664525u + 1013904223u;
+	return (float)( ( pa_ambRand >> 8 ) & 0xffff ) / 65535.0f;
+}
+
+/* .hag -> .gr2: parse "path <dir>" + "skelmodel <file>" */
+static qboolean PA_HagGr2Path( const char *hagPath, char *out, int outSize ) {
+	char norm[MAX_QPATH];
+	char *buf = NULL;
+	int len, i;
+	char dir[MAX_QPATH] = "";
+	char skel[MAX_QPATH] = "";
+	Q_strncpyz( norm, hagPath, sizeof( norm ) );
+	for ( i = 0; norm[i]; i++ ) {
+		if ( norm[i] == '\\' ) norm[i] = '/';
+	}
+	len = ri.FS_ReadFile( norm, (void **)&buf );
+	if ( len <= 0 || !buf ) {
+		/* fall back to same-name .gr2 */
+		char *dot = strrchr( norm, '.' );
+		if ( dot ) Q_strncpyz( dot, ".gr2", sizeof( norm ) - ( dot - norm ) );
+		Q_strncpyz( out, norm, outSize );
+		return qtrue;
+	}
+	{
+		char *text = (char *)ri.Malloc( len + 1 );
+		char *p;
+		memcpy( text, buf, len );
+		text[len] = '\0';
+		p = strstr( text, "skelmodel" );
+		if ( p ) sscanf( p, " skelmodel %127s", skel );
+		p = strstr( text, "\n\tpath " );
+		if ( !p ) p = strstr( text, "path " );
+		if ( p ) sscanf( p, " path %127s", dir );
+		ri.Free( text );
+	}
+	ri.FS_FreeFile( buf );
+	if ( !skel[0] ) return qfalse;
+	if ( strchr( skel, '/' ) || !dir[0] ) {
+		Q_strncpyz( out, skel, outSize );
+	} else {
+		Com_sprintf( out, outSize, "%s/%s", dir, skel );
+	}
+	return qtrue;
+}
+
+static srfTriangles_t *PA_AmbNewSurf( int numVerts, int numIndexes ) {
+	srfTriangles_t *surf = (srfTriangles_t *)ri.Hunk_Alloc(
+		sizeof( *surf ), h_low );
+	memset( surf, 0, sizeof( *surf ) );
+	surf->surfaceType = SF_TRIANGLES;
+#ifdef __vita__
+	surf->vitaVboSurfIdx = -1;
+#endif
+	surf->numVerts = numVerts;
+	surf->numIndexes = numIndexes;
+	surf->verts = (drawVert_t *)ri.Hunk_Alloc(
+		sizeof( drawVert_t ) * numVerts, h_low );
+	surf->indexes = (int *)ri.Hunk_Alloc(
+		sizeof( int ) * numIndexes, h_low );
+	memset( surf->verts, 0, sizeof( drawVert_t ) * numVerts );
+	surf->bounds[0][0] = surf->bounds[0][1] = surf->bounds[0][2] = -1e6f;
+	surf->bounds[1][0] = surf->bounds[1][1] = surf->bounds[1][2] = 1e6f;
+	surf->radius = 1e6f;
+	return surf;
+}
+
+/* Build dynamic surfaces for a model: triangles expanded, chunked
+   under tess caps; verts rewritten per frame from srcPos/srcNrm. */
+static int PA_AmbBuildModel( const paGr2Model_t *model,
+		paAmbSurf_t *surfs, int maxSurfs ) {
+	int num = 0, mi;
+	for ( mi = 0; mi < model->numMeshes && num < maxSurfs; mi++ ) {
+		const paGr2Mesh_t *mesh = &model->meshes[mi];
+		int isCol, isLod, tri;
+		shader_t *shader;
+		if ( mesh->hull || mesh->numVerts <= 0 ||
+		     mesh->numIndices < 3 ||
+		     PA_MeshFiltered( mesh->name, &isCol, &isLod ) ) {
+			continue;
+		}
+		shader = PA_MeshShader( mesh );
+		for ( tri = 0; tri + 2 < mesh->numIndices && num < maxSurfs; ) {
+			int chunkTris = ( mesh->numIndices - tri ) / 3;
+			paAmbSurf_t *as;
+			int t, k;
+			if ( chunkTris > 512 ) chunkTris = 512;
+			as = &surfs[num];
+			memset( as, 0, sizeof( *as ) );
+			as->surf = PA_AmbNewSurf( chunkTris * 3, chunkTris * 3 );
+			as->shader = shader;
+			as->srcPos = (float *)ri.Malloc(
+				sizeof( float ) * chunkTris * 9 );
+			as->srcNrm = (float *)ri.Malloc(
+				sizeof( float ) * chunkTris * 9 );
+			as->isProp = ( strstr( mesh->name, "prop" ) ||
+				strstr( mesh->name, "Prop" ) ) ? qtrue : qfalse;
+			VectorClear( as->propCenter );
+			for ( t = 0; t < chunkTris; t++ ) {
+				for ( k = 0; k < 3; k++ ) {
+					int vi = mesh->indices[tri + t * 3 + k];
+					int o = ( t * 3 + k ) * 3;
+					drawVert_t *dv =
+						&as->surf->verts[t * 3 + k];
+					if ( vi < 0 || vi >= mesh->numVerts ) vi = 0;
+					memcpy( &as->srcPos[o],
+						&mesh->positions[vi * 3],
+						sizeof( float ) * 3 );
+					if ( mesh->normals ) {
+						memcpy( &as->srcNrm[o],
+							&mesh->normals[vi * 3],
+							sizeof( float ) * 3 );
+					} else {
+						as->srcNrm[o] = 0;
+						as->srcNrm[o+1] = 0;
+						as->srcNrm[o+2] = 1;
+					}
+					if ( mesh->uvs ) {
+						dv->st[0] = mesh->uvs[vi * 2];
+						dv->st[1] = mesh->uvs[vi * 2 + 1];
+					}
+					dv->lightmap[0] = dv->st[0];
+					dv->lightmap[1] = dv->st[1];
+					as->surf->indexes[t * 3 + k] = t * 3 + k;
+					VectorAdd( as->propCenter,
+						&as->srcPos[o], as->propCenter );
+				}
+			}
+			VectorScale( as->propCenter,
+				1.0f / ( chunkTris * 3 ), as->propCenter );
+			tri += chunkTris * 3;
+			num++;
+		}
+		ri.Printf( PRINT_ALL,
+			"PA_ShellAmb: plane mesh %s verts=%i tris=%i "
+			"bounds (%.0f %.0f %.0f)-(%.0f %.0f %.0f) prop=%i\n",
+			mesh->name, mesh->numVerts, mesh->numIndices / 3,
+			mesh->mins[0], mesh->mins[1], mesh->mins[2],
+			mesh->maxs[0], mesh->maxs[1], mesh->maxs[2],
+			strstr( mesh->name, "prop" ) ? 1 : 0 );
+	}
+	return num;
+}
+
+static void PA_AmbInit( void ) {
+	int r;
+	pa_ambInit = qtrue;
+	pa_ambRand = (unsigned)ri.Milliseconds() * 2654435761u + 1;
+	pa_planeFlying = qfalse;
+	pa_planeNextMs = ri.Milliseconds();	/* first plane immediate */
+	pa_planeRoute = (int)( PA_AmbRandf() * 2.0f ); /* randomint 2 + 1 */
+	if ( pa_planeRoute > 1 ) pa_planeRoute = 1;
+	pa_numPlaneSurfs = 0;
+	pa_steamOk = qfalse;
+	memset( pa_steam, 0, sizeof( pa_steam ) );
+	pa_steamAccum = 0;
+
+	/* routes from $plane_startpoint{right,left,middle} chains */
+	for ( r = 0; r < 3; r++ ) {
+		char startName[64];
+		paShellEnt_t *ent;
+		int n = 0, guard;
+		Com_sprintf( startName, sizeof( startName ),
+			"plane_startpoint%s", pa_routeNames[r] );
+		ent = PA_ShellFindEnt( startName );
+		pa_routeNumNodes[r] = 0;
+		pa_routeLen[r] = 0;
+		if ( !ent ) {
+			ri.Printf( PRINT_WARNING,
+				"PA_ShellAmb: no $%s, route disabled\n",
+				startName );
+			continue;
+		}
+		VectorCopy( ent->origin, pa_routeNodes[r][n] ); n++;
+		ri.Printf( PRINT_ALL, "PA_ShellAmb:   node %s (%.0f %.0f %.0f) target %s\n",
+			ent->name, ent->origin[0], ent->origin[1], ent->origin[2], ent->target );
+		for ( guard = 0; guard < PA_AMB_MAX_NODES && ent->target[0];
+		      guard++ ) {
+			paShellEnt_t *next = PA_ShellFindEnt( ent->target );
+			if ( !next || n >= PA_AMB_MAX_NODES ) break;
+			VectorCopy( next->origin, pa_routeNodes[r][n] ); n++;
+			ri.Printf( PRINT_ALL, "PA_ShellAmb:   node %s (%.0f %.0f %.0f) target %s\n",
+				next->name, next->origin[0], next->origin[1], next->origin[2], next->target );
+			ent = next;
+		}
+		pa_routeNumNodes[r] = n;
+		{
+			int i;
+			for ( i = 1; i < n; i++ ) {
+				pa_routeLen[r] += Distance(
+					pa_routeNodes[r][i],
+					pa_routeNodes[r][i-1] );
+			}
+		}
+		ri.Printf( PRINT_ALL,
+			"PA_ShellAmb: route %s nodes=%i len=%.0f "
+			"start (%.0f %.0f %.0f) end (%.0f %.0f %.0f)\n",
+			pa_routeNames[r], n, pa_routeLen[r],
+			pa_routeNodes[r][0][0], pa_routeNodes[r][0][1],
+			pa_routeNodes[r][0][2],
+			pa_routeNodes[r][n-1][0], pa_routeNodes[r][n-1][1],
+			pa_routeNodes[r][n-1][2] );
+		/* plane model from the first startpoint that has one */
+		if ( !pa_numPlaneSurfs ) {
+			paShellEnt_t *sp = PA_ShellFindEnt( startName );
+			char gr2[MAX_QPATH];
+			if ( sp && sp->model[0] &&
+			     PA_HagGr2Path( sp->model, gr2, sizeof( gr2 ) ) ) {
+				const paGr2Model_t *model =
+					PA_Gr2_LoadModel( gr2 );
+				if ( model && !model->failed ) {
+					pa_numPlaneSurfs = PA_AmbBuildModel(
+						model, pa_planeSurfs,
+						PA_AMB_MAX_PLANE_SURFS );
+					ri.Printf( PRINT_ALL,
+						"PA_ShellAmb: plane %s -> %s "
+						"meshes=%i surfs=%i bounds "
+						"(%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n",
+						sp->model, gr2, model->numMeshes,
+						pa_numPlaneSurfs,
+						model->mins[0], model->mins[1],
+						model->mins[2], model->maxs[0],
+						model->maxs[1], model->maxs[2] );
+				} else {
+					ri.Printf( PRINT_WARNING,
+						"PA_ShellAmb: plane model %s "
+						"failed to load\n", gr2 );
+				}
+			}
+		}
+	}
+
+	/* coffee steam at $tent tag_coffee */
+	{
+		paShellEnt_t *tent = PA_ShellFindEnt( "tent" );
+		char gr2[MAX_QPATH];
+		if ( tent && tent->model[0] &&
+		     PA_HagGr2Path( tent->model, gr2, sizeof( gr2 ) ) ) {
+			const paGr2Model_t *model = PA_Gr2_LoadModel( gr2 );
+			int b;
+			if ( model && !model->failed ) {
+				for ( b = 0; b < model->numBones; b++ ) {
+					if ( !Q_stricmp( model->bones[b].name,
+							"tag_coffee" ) ) {
+						float yaw = tent->angles[1] *
+							M_PI / 180.0f;
+						float c = cosf( yaw );
+						float s = sinf( yaw );
+						const float *tp =
+							model->bones[b].worldPos;
+						pa_steamOrigin[0] = tent->origin[0]
+							+ tp[0] * c - tp[1] * s;
+						pa_steamOrigin[1] = tent->origin[1]
+							+ tp[0] * s + tp[1] * c;
+						pa_steamOrigin[2] = tent->origin[2]
+							+ tp[2];
+						pa_steamOk = qtrue;
+						ri.Printf( PRINT_ALL,
+							"PA_ShellAmb: coffee steam "
+							"tag_coffee local "
+							"(%.1f %.1f %.1f) tent "
+							"(%.0f %.0f %.0f) yaw %.0f "
+							"-> world (%.1f %.1f %.1f)\n",
+							tp[0], tp[1], tp[2],
+							tent->origin[0],
+							tent->origin[1],
+							tent->origin[2],
+							tent->angles[1],
+							pa_steamOrigin[0],
+							pa_steamOrigin[1],
+							pa_steamOrigin[2] );
+						break;
+					}
+				}
+				if ( !pa_steamOk ) {
+					ri.Printf( PRINT_WARNING,
+						"PA_ShellAmb: %s has %i bones, "
+						"no tag_coffee; steam off\n",
+						gr2, model->numBones );
+				}
+			}
+		} else {
+			ri.Printf( PRINT_WARNING,
+				"PA_ShellAmb: no $tent entity; steam off\n" );
+		}
+	}
+	if ( pa_steamOk ) {
+		image_t *img = PA_FindTex(
+			"textures/vfx/environmental/smoke_trailingsmoke.tga" );
+		/* SIZE_CHECKS.md rendered-size contract: maxWidth =
+		   full puff width at scalemax, maxRise = terminal
+		   vz (accel/friction) x life, from draw constants */
+		ri.Printf( PRINT_ALL,
+			"PA_ShellAmb: emitter coffee_steam "
+			"maxWidth=%.2f maxRise=%.1f\n",
+			PA_STEAM_TEX_PX * PA_STEAM_SCALEMAX,
+			PA_STEAM_ACCEL_Z / PA_STEAM_FRICTION
+				* PA_STEAM_LIFE );
+		pa_steamShader = R_PA_CreateLayerShader(
+			"<pa_coffee_steam>", img, 3 );
+		pa_steamSurf = PA_AmbNewSurf( PA_AMB_MAX_STEAM * 4,
+			PA_AMB_MAX_STEAM * 6 );
+		{
+			int i;
+			for ( i = 0; i < PA_AMB_MAX_STEAM; i++ ) {
+				pa_steamSurf->indexes[i*6+0] = i*4+0;
+				pa_steamSurf->indexes[i*6+1] = i*4+1;
+				pa_steamSurf->indexes[i*6+2] = i*4+2;
+				pa_steamSurf->indexes[i*6+3] = i*4+0;
+				pa_steamSurf->indexes[i*6+4] = i*4+2;
+				pa_steamSurf->indexes[i*6+5] = i*4+3;
+			}
+		}
+	}
+}
+
+/* Catmull-Rom position/tangent at arc distance d along a route.
+   Segment lengths are chord lengths (approximation is fine at
+   flyby scale; retail autopilot + node_proximity 3000 also cuts
+   corners rather than hitting every node). */
+static void PA_RoutePoint( int route, float d, vec3_t pos, vec3_t fwd ) {
+	int n = pa_routeNumNodes[route];
+	int i;
+	float acc = 0.0f;
+	if ( n < 2 ) {
+		VectorCopy( pa_routeNodes[route][0], pos );
+		VectorSet( fwd, -1, 0, 0 );
+		return;
+	}
+	for ( i = 1; i < n; i++ ) {
+		float seg = Distance( pa_routeNodes[route][i],
+			pa_routeNodes[route][i-1] );
+		if ( d <= acc + seg || i == n - 1 ) {
+			float t = seg > 0.0f ? ( d - acc ) / seg : 0.0f;
+			const float *p0 = pa_routeNodes[route][i > 1 ? i-2 : 0];
+			const float *p1 = pa_routeNodes[route][i-1];
+			const float *p2 = pa_routeNodes[route][i];
+			const float *p3 = pa_routeNodes[route][i+1 < n ? i+1 : n-1];
+			int a;
+			if ( t < 0.0f ) t = 0.0f;
+			if ( t > 1.0f ) t = 1.0f;
+			for ( a = 0; a < 3; a++ ) {
+				float t2 = t * t, t3 = t2 * t;
+				pos[a] = 0.5f * ( ( 2.0f * p1[a] ) +
+					( -p0[a] + p2[a] ) * t +
+					( 2.0f*p0[a] - 5.0f*p1[a] +
+					  4.0f*p2[a] - p3[a] ) * t2 +
+					( -p0[a] + 3.0f*p1[a] -
+					  3.0f*p2[a] + p3[a] ) * t3 );
+				fwd[a] = 0.5f * ( ( -p0[a] + p2[a] ) +
+					2.0f * ( 2.0f*p0[a] - 5.0f*p1[a] +
+						4.0f*p2[a] - p3[a] ) * t +
+					3.0f * ( -p0[a] + 3.0f*p1[a] -
+						3.0f*p2[a] + p3[a] ) * t2 );
+			}
+			if ( VectorNormalize( fwd ) < 0.001f ) {
+				VectorSubtract( p2, p1, fwd );
+				VectorNormalize( fwd );
+			}
+			return;
+		}
+		acc += seg;
+	}
+}
+
+static void PA_AmbPlaneFrame( float dt, int now ) {
+	vec3_t fwd, right, up, worldUp = { 0, 0, 1 };
+	float roll;
+	int si, v;
+	if ( !pa_planeFlying ) {
+		if ( now < pa_planeNextMs || !pa_numPlaneSurfs ) return;
+		if ( r_pa_plane_route->integer >= 1 &&
+		     r_pa_plane_route->integer <= 3 ) {
+			pa_planeRoute = r_pa_plane_route->integer - 1;
+		}
+		if ( pa_routeNumNodes[pa_planeRoute] < 2 ) {
+			pa_planeRoute = ( pa_planeRoute + 1 ) % 3;
+			pa_planeNextMs = now + 1000;
+			return;
+		}
+		pa_planeFlying = qtrue;
+		pa_planeDist = 0.0f;
+		pa_planeLogMs = now;
+		ri.Printf( PRINT_ALL,
+			"PA_ShellAmb: plane flyby route=%s speed=2500 "
+			"len=%.0f\n", pa_routeNames[pa_planeRoute],
+			pa_routeLen[pa_planeRoute] );
+		/* Dauntless_By01 on $shell_camera: bridge to audio */
+		ri.Cvar_SetValue( "pa_plane_flyby_seq",
+			pa_planeFlybySeq->value + 1.0f );
+	}
+	pa_planeDist += 2500.0f * dt;
+	pa_propAngle += dt * 25.0f;
+	if ( pa_planeDist >= pa_routeLen[pa_planeRoute] ) {
+		float waitSec = r_pa_plane_wait->value > 0.0f ?
+			r_pa_plane_wait->value :
+			25.0f + PA_AmbRandf() * 10.0f;
+		pa_planeFlying = qfalse;
+		pa_planeRoute = ( pa_planeRoute + 1 ) % 3;
+		pa_planeNextMs = now + (int)( waitSec * 1000.0f );
+		ri.Printf( PRINT_ALL,
+			"PA_ShellAmb: plane done, next route=%s in %.0fs\n",
+			pa_routeNames[pa_planeRoute], waitSec );
+		return;
+	}
+	PA_RoutePoint( pa_planeRoute, pa_planeDist, pa_planePos, fwd );
+	VectorCopy( fwd, pa_planeFwd );
+	if ( now - pa_planeLogMs >= 2000 ) {
+		pa_planeLogMs = now;
+		ri.Printf( PRINT_ALL,
+			"PA_ShellAmb: plane %s at (%.0f %.0f %.0f) "
+			"dist %.0f/%.0f\n", pa_routeNames[pa_planeRoute],
+			pa_planePos[0], pa_planePos[1], pa_planePos[2],
+			pa_planeDist, pa_routeLen[pa_planeRoute] );
+	}
+	/* basis: model nose +X, span Y, up Z (hag setsize x longest);
+	   bank into the turn from tangent change */
+	{
+		vec3_t ahead, aheadFwd;
+		float yawNow = atan2f( fwd[1], fwd[0] );
+		float yawAhead, dyaw;
+		PA_RoutePoint( pa_planeRoute, pa_planeDist + 1500.0f,
+			ahead, aheadFwd );
+		yawAhead = atan2f( aheadFwd[1], aheadFwd[0] );
+		dyaw = yawAhead - yawNow;
+		while ( dyaw > M_PI ) dyaw -= 2.0f * M_PI;
+		while ( dyaw < -M_PI ) dyaw += 2.0f * M_PI;
+		roll = dyaw * 1.2f;
+		if ( roll > 0.6f ) roll = 0.6f;
+		if ( roll < -0.6f ) roll = -0.6f;
+	}
+	CrossProduct( fwd, worldUp, right );
+	if ( VectorNormalize( right ) < 0.001f ) {
+		VectorSet( right, 0, -1, 0 );
+	}
+	/* right here is -Y (span direction); model +Y is left */
+	CrossProduct( right, fwd, up );
+	VectorNormalize( up );
+	{
+		/* apply roll around fwd to right/up */
+		float c = cosf( roll ), s = sinf( roll );
+		vec3_t r2, u2;
+		VectorScale( right, c, r2 );
+		VectorMA( r2, s, up, r2 );
+		VectorScale( up, c, u2 );
+		VectorMA( u2, -s, right, u2 );
+		VectorCopy( r2, right );
+		VectorCopy( u2, up );
+	}
+	for ( si = 0; si < pa_numPlaneSurfs; si++ ) {
+		paAmbSurf_t *as = &pa_planeSurfs[si];
+		float pc = cosf( pa_propAngle ), ps = sinf( pa_propAngle );
+		for ( v = 0; v < as->surf->numVerts; v++ ) {
+			const float *sp = &as->srcPos[v * 3];
+			const float *sn = &as->srcNrm[v * 3];
+			drawVert_t *dv = &as->surf->verts[v];
+			float lx = sp[0], ly = sp[1], lz = sp[2];
+			float nx = sn[0], ny = sn[1], nz = sn[2];
+			float d;
+			int ch;
+			if ( as->isProp ) {
+				/* spin around fuselage X through prop centre */
+				float dy = ly - as->propCenter[1];
+				float dz = lz - as->propCenter[2];
+				ly = as->propCenter[1] + dy * pc - dz * ps;
+				lz = as->propCenter[2] + dy * ps + dz * pc;
+				dy = ny; dz = nz;
+				ny = dy * pc - dz * ps;
+				nz = dy * ps + dz * pc;
+			}
+			/* local +X nose -> fwd, +Y left -> -right, +Z -> up */
+			dv->xyz[0] = pa_planePos[0] + fwd[0]*lx
+				- right[0]*ly + up[0]*lz;
+			dv->xyz[1] = pa_planePos[1] + fwd[1]*lx
+				- right[1]*ly + up[1]*lz;
+			dv->xyz[2] = pa_planePos[2] + fwd[2]*lx
+				- right[2]*ly + up[2]*lz;
+			dv->normal[0] = fwd[0]*nx - right[0]*ny + up[0]*nz;
+			dv->normal[1] = fwd[1]*nx - right[1]*ny + up[1]*nz;
+			dv->normal[2] = fwd[2]*nx - right[2]*ny + up[2]*nz;
+			d = dv->normal[0] * pa_toSun[0] +
+				dv->normal[1] * pa_toSun[1] +
+				dv->normal[2] * pa_toSun[2];
+			if ( d < 0.0f ) d = 0.0f;
+			for ( ch = 0; ch < 3; ch++ ) {
+				dv->color[ch] = PA_Graded(
+					pa_ambient[ch] + pa_sunColor[ch] * d,
+					ch );
+			}
+			dv->color[3] = 255;
+		}
+		VectorCopy( pa_planePos, as->surf->localOrigin );
+		R_AddDrawSurf( (surfaceType_t *)as->surf, as->shader, 0 );
+	}
+}
+
+static void PA_AmbSteamFrame( float dt ) {
+	vec3_t fwd, right, up;
+	int i, alive = 0;
+	if ( !pa_steamOk || !pa_steamSurf ) return;
+	/* spawnrate 2/s */
+	pa_steamAccum += dt * 2.0f;
+	while ( pa_steamAccum >= 1.0f ) {
+		pa_steamAccum -= 1.0f;
+		for ( i = 0; i < PA_AMB_MAX_STEAM; i++ ) {
+			if ( !pa_steam[i].alive ) {
+				paSteam_t *p = &pa_steam[i];
+				p->alive = qtrue;
+				p->age = 0.0f;
+				p->life = PA_STEAM_LIFE;
+				VectorCopy( pa_steamOrigin, p->pos );
+				/* .tik has no velocity: AA emitter
+				   default is zero, accel/friction
+				   authored below do all the motion */
+				VectorClear( p->vel );
+				p->angle = ( PA_AmbRandf() * 2.0f - 1.0f )
+					* 24.0f * M_PI / 180.0f;
+				p->avel = ( PA_AmbRandf() * 2.0f - 1.0f )
+					* 6.0f * M_PI / 180.0f;
+				p->scale = 0.004f;
+				p->scaleY = 0.002f;
+				break;
+			}
+		}
+	}
+	VectorCopy( tr.refdef.viewaxis[0], fwd );
+	VectorCopy( tr.refdef.viewaxis[2], up );
+	CrossProduct( fwd, up, right );
+	VectorNormalize( right );
+	CrossProduct( right, fwd, up );
+	VectorNormalize( up );
+	for ( i = 0; i < PA_AMB_MAX_STEAM; i++ ) {
+		paSteam_t *p = &pa_steam[i];
+		float sizeX, sizeY, alpha, c, s;
+		int k;
+		static const float corner[4][2] = {
+			{ -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 }
+		};
+		static const float uv[4][2] = {
+			{ 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 }
+		};
+		if ( !p->alive ) {
+			/* collapse dead puff to a point */
+			for ( k = 0; k < 4; k++ ) {
+				drawVert_t *dv = &pa_steamSurf->verts[i*4+k];
+				VectorCopy( pa_steamOrigin, dv->xyz );
+				dv->color[3] = 0;
+			}
+			continue;
+		}
+		p->age += dt;
+		if ( p->age >= p->life ) {
+			p->alive = qfalse;
+			continue;
+		}
+		alive++;
+		p->vel[2] += PA_STEAM_ACCEL_Z * dt;
+		{
+			float damp = 1.0f - PA_STEAM_FRICTION * dt;
+			if ( damp < 0.0f ) damp = 0.0f;
+			VectorScale( p->vel, damp, p->vel );
+		}
+		VectorMA( p->pos, dt, p->vel, p->pos );
+		p->angle += p->avel * dt;
+		p->scale += 0.08f * dt;			/* scalerate */
+		p->scaleY += 0.06f * dt;		/* scaleratey */
+		sizeX = p->scale;
+		if ( sizeX < 0.01f ) sizeX = 0.01f;	/* scalemin */
+		if ( sizeX > PA_STEAM_SCALEMAX ) sizeX = PA_STEAM_SCALEMAX;
+		sizeY = p->scaleY;
+		if ( sizeY < 0.01f ) sizeY = 0.01f;	/* scaleminy */
+		if ( sizeY > PA_STEAM_SCALEMAX ) sizeY = PA_STEAM_SCALEMAX;
+		/* AA sprite mapping: half-extent =
+		   (128px texture / 2) * scale, spritescale 1.
+		   Full width 1.28 -> 7.68 units: small wisp. */
+		sizeX *= PA_STEAM_TEX_PX * 0.5f;
+		sizeY *= PA_STEAM_TEX_PX * 0.5f;
+		alpha = 0.252f;
+		if ( p->age < 1.0f ) alpha *= p->age;	/* fadein 1 */
+		if ( p->life - p->age < 1.0f ) {
+			alpha *= p->life - p->age;	/* fadedelay 1 */
+		}
+		c = cosf( p->angle );
+		s = sinf( p->angle );
+		for ( k = 0; k < 4; k++ ) {
+			drawVert_t *dv = &pa_steamSurf->verts[i*4+k];
+			float lx = corner[k][0] * c - corner[k][1] * s;
+			float ly = corner[k][0] * s + corner[k][1] * c;
+			dv->xyz[0] = p->pos[0] + right[0]*lx*sizeX
+				+ up[0]*ly*sizeY;
+			dv->xyz[1] = p->pos[1] + right[1]*lx*sizeX
+				+ up[1]*ly*sizeY;
+			dv->xyz[2] = p->pos[2] + right[2]*lx*sizeX
+				+ up[2]*ly*sizeY;
+			dv->st[0] = uv[k][0];
+			dv->st[1] = uv[k][1];
+			dv->lightmap[0] = uv[k][0];
+			dv->lightmap[1] = uv[k][1];
+			dv->color[0] = PA_Graded( 1.0f, 0 );
+			dv->color[1] = PA_Graded( 1.0f, 1 );
+			dv->color[2] = PA_Graded( 1.0f, 2 );
+			dv->color[3] = (byte)( alpha * 255.0f );
+		}
+	}
+	(void)alive;
+	VectorCopy( pa_steamOrigin, pa_steamSurf->localOrigin );
+	R_AddDrawSurf( (surfaceType_t *)pa_steamSurf, pa_steamShader, 0 );
+}
+
+static void PA_ShellAmbient( void ) {
+	int now;
+	float dt;
+	if ( !r_pa_shellambient ) {
+		r_pa_shellambient = ri.Cvar_Get( "r_pa_shellambient", "1", 0 );
+		r_pa_plane_route = ri.Cvar_Get( "r_pa_plane_route", "0",
+			CVAR_CHEAT );
+		r_pa_plane_wait = ri.Cvar_Get( "r_pa_plane_wait", "0",
+			CVAR_CHEAT );
+		pa_planeFlybySeq = ri.Cvar_Get( "pa_plane_flyby_seq", "0", 0 );
+	}
+	if ( !r_pa_shellambient->integer || !R_PA_WorldActive() ) {
+		return;
+	}
+	if ( !PA_ShellEnsureEnts() ) {
+		return;
+	}
+	now = ri.Milliseconds();
+	if ( !pa_ambInit || pa_ambHash != pa_shellEntHash ) {
+		pa_ambHash = pa_shellEntHash;
+		PA_AmbInit();
+		pa_ambLastMs = now;
+	}
+	dt = ( now - pa_ambLastMs ) * 0.001f;
+	pa_ambLastMs = now;
+	if ( dt < 0.0f ) dt = 0.0f;
+	if ( dt > 0.25f ) dt = 0.25f;	/* hitches: don't teleport */
+	PA_AmbPlaneFrame( dt, now );
+	PA_AmbSteamFrame( dt );
 }

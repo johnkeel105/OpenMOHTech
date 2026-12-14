@@ -51,7 +51,7 @@ list(APPEND SERVER_LIBRARIES m)
 if(COMPILER_OUTPUT MATCHES "musl|freebsd|openbsd|netbsd")
     list(APPEND CLIENT_LIBRARIES execinfo)
     list(APPEND SERVER_LIBRARIES execinfo)
-elseif (NOT APPLE AND NOT NINTENDO_SWITCH)
+elseif (NOT APPLE AND NOT NINTENDO_SWITCH AND NOT WIN32)
     # For when using GLIBC versions older than 2.34. libnx folds the
     # realtime API into libc, so -lrt does not exist on Switch.
     # (NINTENDO_SWITCH is set by the toolchain before our SWITCH var,

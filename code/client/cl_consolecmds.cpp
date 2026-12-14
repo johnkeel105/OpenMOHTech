@@ -161,6 +161,10 @@ CL_InitConsoleCommands
 */
 void CL_InitConsoleCommands(void)
 {
+    // Pacific Assault multiplayer menu commands (no-login flow).
+    extern void CL_PA_MP_InitCommands(void);
+    CL_PA_MP_InitCommands();
+
     Cmd_AddCommand("cl_eventlist", CL_EventList_f);
     Cmd_AddCommand("cl_eventhelp", CL_EventHelp_f);
     Cmd_AddCommand("cl_dumpevents", CL_DumpEventHelp_f);

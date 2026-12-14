@@ -727,6 +727,7 @@ UIWidget::UIWidget()
     m_virtualDim[1]            = 0;
     m_childVirtualDim[0]       = 0;
     m_childVirtualDim[1]       = 0;
+    m_panelScale               = 1.0f;
     m_direction                = D_NONE;
     m_fadetime                 = 0.0f;
     m_alpha                    = 1.0f;
@@ -1116,9 +1117,10 @@ void UIWidget::AlignPosition(void)
 
         scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
     } else if (uid.bHighResScaling) {
-        scaleFrameVirtualRes(m_frame, m_vVirtualScale, uid.scaleRes);
+        vec2_t vNewVirtualScale = {uid.scaleRes[0] * m_panelScale, uid.scaleRes[1] * m_panelScale};
+        scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
     } else {
-        vec2_t vNewVirtualScale = {1.0, 1.0};
+        vec2_t vNewVirtualScale = {m_panelScale, m_panelScale};
         scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
     }
 
@@ -1392,8 +1394,14 @@ void UIWidget::LayoutVirtualDim(Event *ev)
         m_bVirtual = true;
         // Siblings that omit virtualdim inherit the container's authored
         // resolution; the container itself keeps the 640x480 scale its
-        // own rect was authored in.
-        if (m_parent) {
+        // own rect was authored in. Exception: a full-canvas 640-wide
+        // menu (the PA multiplayer screens) authors its widgets in
+        // 640x480 and only the background texture label carries
+        // virtualdim 1024x768 -- inheriting that shrank every MP
+        // widget to 62.5% in the top-left of the panel. Those menus
+        // keep the default 640x480 scale; sub-640 panels (shell
+        // submenus, 441 wide) still inherit.
+        if (m_parent && m_parent->m_frame.size.width < 640.0f) {
             m_parent->m_childVirtualDim[0] = m_virtualDim[0];
             m_parent->m_childVirtualDim[1] = m_virtualDim[1];
         }
@@ -2335,10 +2343,11 @@ void UIWidget::Realign(void)
         scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
         bScaled = true;
     } else if (uid.bHighResScaling) {
-        scaleFrameVirtualRes(m_frame, m_vVirtualScale, uid.scaleRes);
+        vec2_t vNewVirtualScale = {uid.scaleRes[0] * m_panelScale, uid.scaleRes[1] * m_panelScale};
+        scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
         bScaled = true;
     } else {
-        vec2_t vNewVirtualScale = {1.0, 1.0};
+        vec2_t vNewVirtualScale = {m_panelScale, m_panelScale};
         bScaled                 = scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
     }
 
@@ -2590,7 +2599,7 @@ bool UIWidget::isVirtual() const
 
 const vec2_t& UIWidget::getVirtualScale() const
 {
-    if (m_bVirtual) {
+    if (m_bVirtual || m_panelScale != 1.0f) {
         return m_vVirtualScale;
     } else {
         return uid.scaleRes;
@@ -2631,6 +2640,8 @@ void UIWidget::SetVirtualScale(vec2_t out)
         out[0] = uid.vidWidth / 640.0;
         out[1] = uid.vidHeight / 480.0;
     }
+    out[0] *= m_panelScale;
+    out[1] *= m_panelScale;
 }
 
 void UIWidget::SetDontLocalize(Event *ev)
@@ -2680,9 +2691,10 @@ void UIWidgetContainer::AlignPosition(void)
 
         scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
     } else if (uid.bHighResScaling) {
-        scaleFrameVirtualRes(m_frame, m_vVirtualScale, uid.scaleRes);
+        vec2_t vNewVirtualScale = {uid.scaleRes[0] * m_panelScale, uid.scaleRes[1] * m_panelScale};
+        scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
     } else {
-        vec2_t vNewVirtualScale = {1.0, 1.0};
+        vec2_t vNewVirtualScale = {m_panelScale, m_panelScale};
         scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
     }
 

@@ -246,6 +246,152 @@ cLocalization::cLocalization()
     }
 
     FS_FreeFileList(ppszFiles);
+
+    // Pacific Assault keeps its string table in Westwood .csf files
+    // (localization/mohpa.csf, 6,510 labels) instead of
+    // global/localization*.txt; its .urc titles are CSF labels
+    // ("Stats:ShotsFired"). No labels overlap the txt table, and
+    // Allied Assault data has no .csf, so this is inert there.
+    ppszFiles = FS_ListFilteredFiles("localization", "csf", "*.csf", qfalse, &iFileCount, qtrue);
+    if (iFileCount > 0) {
+        Com_Printf("-- Localization: I see %d csf files\n", iFileCount);
+        qsort(ppszFiles, iFileCount, sizeof(char *), compare_strings);
+        for (i = 0; i < iFileCount; i++) {
+            Com_sprintf(szFilename, sizeof(szFilename), "localization/%s", ppszFiles[i]);
+            Com_Printf("--- Localization: reading file %s\n", szFilename);
+            LoadCSFFile(szFilename);
+        }
+    }
+    FS_FreeFileList(ppszFiles);
+}
+
+//
+// Westwood .csf string table (Pacific Assault localization/mohpa.csf).
+// Clean-room from the shipped file's structure, verified by parsing
+// it to EOF: header " FSC", u32 version (3), u32 label count, u32
+// string count, two u32 zeroes; then per label " LBL", u32 value
+// count, u32 label length, label bytes; per value a tag (" RTS" =
+// STR, "WRTS" = STRW with a trailing extra string), u32 character
+// count, that many u16 code units each XORed with 0xFFFF. STRW then
+// carries u32 extra length + that many bytes (7 in mohpa.csf).
+// Tags are stored byte-reversed. Everything bounds-checked; a
+// malformed file stops loading that file, keeping entries read.
+//
+static unsigned int CSF_ReadU32(const unsigned char *p)
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+void cLocalization::LoadCSFFile(const char *name)
+{
+    unsigned char *data;
+    long           len;
+    long           off;
+    unsigned int   numLabels;
+    unsigned int   i;
+    int            added = 0;
+
+    len = FS_ReadFile(name, (void **)&data);
+    if (len < 24 || memcmp(data, " FSC", 4)) {
+        Com_Printf("--- Error: %s is not a csf file\n", name);
+        if (len >= 0) {
+            FS_FreeFile(data);
+        }
+        return;
+    }
+
+    numLabels = CSF_ReadU32(data + 8);
+    off       = 24;
+    for (i = 0; i < numLabels; i++) {
+        unsigned int numValues, labelLen, v;
+        char         label[256];
+        loc_entry_t  new_entry;
+        qboolean     ok = qtrue;
+
+        if (off + 12 > len || memcmp(data + off, " LBL", 4)) {
+            Com_Printf("--- Error: csf %s desync at label %u/%u\n", name, i, numLabels);
+            break;
+        }
+        numValues = CSF_ReadU32(data + off + 4);
+        labelLen  = CSF_ReadU32(data + off + 8);
+        off += 12;
+        if (labelLen >= sizeof(label) || off + (long)labelLen > len) {
+            Com_Printf("--- Error: csf %s bad label length at %u\n", name, i);
+            break;
+        }
+        memcpy(label, data + off, labelLen);
+        label[labelLen] = 0;
+        off += labelLen;
+
+        for (v = 0; v < numValues && ok; v++) {
+            qboolean     wide;
+            unsigned int chars, c;
+            char         value[MAX_LOCALIZATION_LENGTH];
+            unsigned int out = 0;
+
+            if (off + 8 > len || (memcmp(data + off, " RTS", 4) && memcmp(data + off, "WRTS", 4))) {
+                ok = qfalse;
+                break;
+            }
+            wide  = !memcmp(data + off, "WRTS", 4);
+            chars = CSF_ReadU32(data + off + 4);
+            off += 8;
+            if (off + (long)chars * 2 > len) {
+                ok = qfalse;
+                break;
+            }
+            for (c = 0; c < chars && out < sizeof(value) - 1; c++) {
+                unsigned int cp = (data[off + c * 2] | (data[off + c * 2 + 1] << 8)) ^ 0xFFFF;
+                // The font/draw path is byte-based; mohpa.csf is
+                // ASCII plus cp1252 quotes and one e-acute.
+                if (cp == 0x91 || cp == 0x92 || cp == 0x2018 || cp == 0x2019) {
+                    cp = '\'';
+                } else if (cp == 0x93 || cp == 0x94 || cp == 0x201C || cp == 0x201D) {
+                    cp = '"';
+                } else if (cp > 0xFF) {
+                    cp = '?';
+                }
+                value[out++] = (char)cp;
+            }
+            value[out] = 0;
+            off += chars * 2;
+            if (wide) {
+                unsigned int extraLen;
+                if (off + 4 > len) {
+                    ok = qfalse;
+                    break;
+                }
+                extraLen = CSF_ReadU32(data + off);
+                off += 4 + extraLen;
+                if (off > len) {
+                    ok = qfalse;
+                    break;
+                }
+            }
+
+            // First value wins, as in LoadFile; later values of a
+            // multi-value label are variants we do not select.
+            if (v == 0) {
+                new_entry.m_refName = label;
+                new_entry.m_locName = value;
+                new_entry.m_r1_rep  = (intptr_t)strlen(label);
+                new_entry.m_r2_rep  = -1;
+                new_entry.m_r3_rep  = -1;
+                new_entry.m_l1_rep  = (intptr_t)strlen(value);
+                new_entry.m_l2_rep  = -1;
+                new_entry.m_l3_rep  = -1;
+                m_entries.AddObject(new_entry);
+                added++;
+            }
+        }
+        if (!ok) {
+            Com_Printf("--- Error: csf %s desync in label %s\n", name, label);
+            break;
+        }
+    }
+
+    Com_Printf("Loaded %d csf entries from %s (%d total)\n", added, name, m_entries.NumObjects());
+    FS_FreeFile(data);
 }
 
 void cLocalization::LoadFile(const char *name)
@@ -686,6 +832,23 @@ const char *cLocalization::ConvertString(const char *var)
             buf[n2] = 0;
             bjb_rebreak(var, buf, n2);
             return buf;
+        }
+    }
+
+    // Pacific Assault .urc titles do not always match the .csf
+    // label's case ("shell:PearlHarbor" vs "SHELL:PearlHarbor",
+    // "Shell:yes" vs "Shell:Yes"); retail resolves them, so retry
+    // plain entries case-insensitively before giving up. Exact
+    // matches above still win, so Allied Assault is unchanged
+    // unless its text only differed by case from an entry.
+    if (!(m + n)) {
+        for (i = 1; i <= m_entries.NumObjects(); i++) {
+            entry = &m_entries.ObjectAt(i);
+            if (entry->m_r2_rep < 0 && entry->m_r1_rep == o && !Q_stricmpn(pVar, entry->m_refName.c_str(), o)) {
+                strncpy(buf, entry->m_locName, MAX_LOCALIZATION_LENGTH);
+                buf[MAX_LOCALIZATION_LENGTH - 1] = 0;
+                return buf;
+            }
         }
     }
 

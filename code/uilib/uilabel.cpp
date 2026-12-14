@@ -299,13 +299,16 @@ void UILabel::Draw(void)
         } else {
             string = "";
         }
-#if defined(__vita__) || defined(__SWITCH__)
-        // Label titles (HUD "Health", menu captions) were drawn as written in the
-        // .urc; translate them too so the Vita's Text Language covers them.
-        if (*string) {
+        // Label titles are localization keys in Pacific Assault
+        // ("Stats:ShotsFired", "SHELL:AccountLoginField1") and plain
+        // source text in Allied Assault; either way they go through
+        // the table like button titles already do, unless the .urc
+        // said dontlocalize. (Was Vita/Switch-only, so PA labels
+        // drew their raw keys on desktop.) Cvar-bound labels above
+        // keep the localizableVars whitelist: values are data.
+        if (*string && !(m_flags & WF_DONTLOCALIZE)) {
             string = Sys_LV_CL_ConvertString(string);
         }
-#endif
     }
 
     if (*string) {

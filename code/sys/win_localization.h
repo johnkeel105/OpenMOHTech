@@ -56,6 +56,7 @@ public:
 
 private:
     void LoadFile(const char *name);
+    void LoadCSFFile(const char *name);
     void GenerateMissing(const char *file_name);
 };
 #endif

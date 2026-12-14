@@ -37,6 +37,11 @@ typedef struct paGr2Mesh_s {
 	int				alphaTest;		// embedded alpha_test_enable
 	int				alphaRef;		// embedded alpha_ref (0-255)
 	int				cullMode;		// embedded cull_mode
+	int				fogEnable;		// external fog_enable, -1 unknown
+	float			uvScroll[2];	// external UV scroll consts
+	float			uvRotateSpeed;	// external UV rotation const
+	qboolean		throb;			// external throbbing template
+	float			throbColor[3];
 	qboolean		hull;			// master hull binding (skip draw)
 	float			*tangents;		// numVerts * 3, may be NULL
 	float			*binormals;		// numVerts * 3, may be NULL
@@ -47,6 +52,16 @@ typedef struct paGr2Mesh_s {
 	qboolean		skinned;		// vertex BoneWeights/BoneIndices present
 } paGr2Mesh_t;
 
+/* Skeleton bone/tag, bind pose.  worldPos is model-space in game
+   axes/units (basis + unit scale applied, like vertex positions),
+   composed through the parent chain -- the gettagposition source
+   for script tags (e.g. tent tag_coffee for coffee steam). */
+typedef struct paGr2Bone_s {
+	char			name[PA_GR2_MAX_NAME];
+	int				parent;			// index into bones, -1 = root
+	float			worldPos[3];
+} paGr2Bone_t;
+
 typedef struct paGr2Model_s {
 	char			path[PA_GR2_MAX_PATH];
 	qboolean		failed;			// placeholder: missing/malformed/compressed
@@ -56,6 +71,8 @@ typedef struct paGr2Model_s {
 	int				totalIndices;
 	int				numSkeletons;
 	int				totalBones;
+	paGr2Bone_t		*bones;			// all skeletons, parent indices
+	int				numBones;		//   offset per skeleton
 	int				numSkinnedMeshes;
 	int				numModels;
 	int				numAnimations;

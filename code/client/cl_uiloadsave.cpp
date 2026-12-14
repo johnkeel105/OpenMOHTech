@@ -144,6 +144,11 @@ void UIFAKKLoadGameClass::SetupFiles(void)
         savegamestruct_t save;
 
         filename = filenames[i];
+        // Pacific Assault shell-map checkpoints are not loadable
+        // campaign saves.
+        if (!Q_stricmpn(filename, "shell_", 6)) {
+            continue;
+        }
         work     = searchFolder;
         work += "/";
         work += filename;

@@ -148,8 +148,17 @@ bool AbstractScript::GetSourceAt(size_t sourcePos, str *sourceLine, int& column,
         }
     }
 
-    while (*p != '\0' && (*p != '\r' && *p != '\n')) {
+    // Bounded scan: never walk past the source buffer looking for
+    // end-of-line (exception printing crashed here on shell_pearl).
+    while (p < m_SourceBuffer + m_SourceLength && *p != '\0' && (*p != '\r' && *p != '\n')) {
         p++;
+    }
+
+    if (p >= m_SourceBuffer + m_SourceLength) {
+        if (sourceLine) {
+            *sourceLine = (m_SourceBuffer + posLine);
+        }
+        return true;
     }
 
     old_token = *p;
@@ -186,6 +195,10 @@ void AbstractScript::PrintSourcePos(sourceinfo_t *sourcePos, bool dev)
     int line;
     int column;
     str sourceLine;
+
+    if (!sourcePos) {
+        return;
+    }
 
     if (GetSourceAt(sourcePos->sourcePos, &sourceLine, column, line)) {
         PrintSourcePos(sourceLine, column, line, dev);

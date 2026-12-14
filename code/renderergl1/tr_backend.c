@@ -230,9 +230,50 @@ void GL_TexEnv( int env )
 ** This routine is responsible for setting the most commonly changed state
 ** in Q3.
 */
+/* Fog enable/colour actually applied to GL, tracked apart from
+   glStateBits: externalSetState carries GLS_FOG whenever farplane
+   fog is active, and the stage "nofog" token is the same bit, so
+   diff = old ^ (external | state) masks the token out entirely --
+   a nofog stage (PA skybox, authored fog_enable=0) could never
+   turn fog off, and the sky baked at ~7500 units against a 10000
+   farplane rendered ~74% fog colour (flat blue-grey, no clouds).
+   -1 = unknown (RB_SetupFog resets it each view, which also
+   covers the 2D path disabling GL_FOG behind our back). */
+static int gl_fogApplied = -1;	/* 0 off, 1 global, 2 black, 3 white */
+
 void GL_State( unsigned long stateBits )
 {
 	unsigned long diff = glState.glStateBits ^ (glState.externalSetState | stateBits);
+	int fogWant = 0;	/* off unless foggable stage + farplane fog */
+
+	if ( ( glState.externalSetState & GLS_FOG ) &&
+	     !( stateBits & GLS_FOG ) &&	/* stage "nofog" token */
+	     ( stateBits & GLS_FOG_ENABLED ) )
+	{
+		if ( stateBits & GLS_FOG_BLACK )
+			fogWant = 2;
+		else if ( stateBits & GLS_FOG_WHITE )
+			fogWant = 3;
+		else
+			fogWant = 1;
+	}
+	if ( fogWant != gl_fogApplied )
+	{
+		if ( fogWant == 0 )
+		{
+			qglDisable( GL_FOG );
+		}
+		else
+		{
+			vec4_t fogColor = { 0, 0, 0, 1 };
+			qglEnable( GL_FOG );
+			if ( fogWant == 3 )
+				fogColor[0] = fogColor[1] = fogColor[2] = 1;
+			qglFogfv( GL_FOG_COLOR,
+				fogWant == 1 ? glState.fFogColor : fogColor );
+		}
+		gl_fogApplied = fogWant;
+	}
 
 	if ( !diff )
 	{
@@ -507,72 +548,7 @@ void GL_State( unsigned long stateBits )
 		}
 	}
 	
-	if (diff & GLS_FOG)
-	{
-		if (stateBits & GLS_FOG)
-		{
-			/* stage authored "nofog" (sky): GLS_FOG stage bit
-			   is the nofog token, not a fog enable */
-			qglDisable(GL_FOG);
-		}
-		else if (glState.externalSetState & GLS_FOG)
-		{
-			qglEnable(GL_FOG);
-
-			if (stateBits & GLS_FOG_BLACK)
-			{
-				vec4_t fBlackFogColor = { 0, 0, 0, 1 };
-				qglFogfv(GL_FOG_COLOR, fBlackFogColor);
-			}
-			else if (stateBits & GLS_FOG_WHITE)
-			{
-				vec4_t fWhiteFogColor = { 1, 1, 1, 1 };
-				qglFogfv(GL_FOG_COLOR, fWhiteFogColor);
-			}
-			else
-			{
-				//
-				// Use the global fog
-				qglFogfv(GL_FOG_COLOR, glState.fFogColor);
-			}
-		}
-		else
-		{
-			qglDisable(GL_FOG);
-		}
-	}
-	else if (glState.externalSetState & GLS_FOG)
-	{
-		if (diff & GLS_FOG_ENABLED)
-		{
-			if (stateBits & GLS_FOG_ENABLED) {
-				qglEnable(GL_FOG);
-			}
-			else {
-				qglDisable(GL_FOG);
-			}
-		}
-
-		if (diff & GLS_FOG_COLOR)
-		{
-			if (stateBits & GLS_FOG_BLACK)
-			{
-				vec4_t fBlackFogColor = { 0, 0, 0, 1 };
-				qglFogfv(GL_FOG_COLOR, fBlackFogColor);
-			}
-			else if (stateBits & GLS_FOG_WHITE)
-			{
-				vec4_t fWhiteFogColor = { 1, 1, 1, 1 };
-				qglFogfv(GL_FOG_COLOR, fWhiteFogColor);
-			}
-			else
-            {
-                //
-                // Use the global fog
-                qglFogfv(GL_FOG_COLOR, glState.fFogColor);
-            }
-		}
-	}
+	/* fog handled at top of GL_State (gl_fogApplied) */
 
 	glState.glStateBits = stateBits | glState.externalSetState;
 }
@@ -1514,6 +1490,7 @@ RB_SetupFog
 =============
 */
 void RB_SetupFog() {
+	gl_fogApplied = -1;	/* re-apply on next GL_State (see above) */
 	if (!backEnd.viewParms.farplane_distance) {
 		glState.externalSetState &= ~GLS_FOG;
 	} else if (r_farplane_nofog->integer) {

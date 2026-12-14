@@ -493,6 +493,22 @@ static int CG_CalcFov(void)
     int   inwater;
     float fov_ratio;
 
+    // Pacific Assault setup FOV: r_first_person_fov_y (MOHAACL
+    // widescreen 50 at 16:9, 40 at ultrawide), when set, pins the
+    // vertical FOV; fov_x follows from aspect. Unset = cg_fov path.
+    {
+        static cvar_t *paFovY;
+        if (!paFovY) {
+            paFovY = cgi.Cvar_Get("r_first_person_fov_y", "0", CVAR_ARCHIVE);
+        }
+        if (paFovY->value > 10.0f && paFovY->value < 170.0f) {
+            fov_y = paFovY->value;
+            fov_x = RAD2DEG(atan(tan(DEG2RAD(fov_y / 2.0)) *
+                                 (float)cg.refdef.width / (float)cg.refdef.height)) * 2.0;
+            goto pa_fov_done;
+        }
+    }
+
     fov_ratio = (float)cg.refdef.width / (float)cg.refdef.height * (3.0 / 4.0);
     if (fov_ratio == 1) {
         fov_x = cg.camera_fov;
@@ -503,6 +519,7 @@ static int CG_CalcFov(void)
     x = cg.refdef.width / tan(fov_x / 360 * M_PI);
     fov_y = atan2(cg.refdef.height, x);
     fov_y = fov_y * 360 / M_PI;
+pa_fov_done:;
 
     // warp if underwater
     contents = CG_PointContents(cg.refdef.vieworg, -1);

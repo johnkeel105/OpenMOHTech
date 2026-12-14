@@ -1932,10 +1932,14 @@ HandleScriptException
 */
 void ScriptVM::HandleScriptException(ScriptException& exc)
 {
-    if (m_ScriptClass) {
+    // Print the error first: source-pos printing must never lose it
+    // (shell_pearl spawn looped in here with the text never shown).
+    gi.DPrintf2("^~^~^ Script Error : %s\n", exc.string.c_str());
+
+    if (m_ScriptClass && m_ScriptClass->GetScript()) {
         m_ScriptClass->GetScript()->PrintSourcePos(m_PrevCodePos, true);
     } else {
-        gi.DPrintf("unknown source pos");
+        gi.DPrintf("unknown source pos\n");
     }
 
     if (exc.bAbort) {
@@ -1948,9 +1952,7 @@ void ScriptVM::HandleScriptException(ScriptException& exc)
         throw e;
     }
 
-    gi.DPrintf2("^~^~^ Script Error : %s\n\n", exc.string.c_str());
-
-    if (m_ScriptClass->GetScript()->ScriptCheck()) {
+    if (m_ScriptClass && m_ScriptClass->GetScript() && m_ScriptClass->GetScript()->ScriptCheck()) {
         if (g_scriptcheck->integer != 2 || !exc.bIsForAnim) {
             ScriptException e("Script check failed");
 

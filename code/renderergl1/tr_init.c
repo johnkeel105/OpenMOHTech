@@ -148,6 +148,8 @@ cvar_t	*r_textureMode;
 cvar_t	*r_offsetFactor;
 cvar_t	*r_offsetUnits;
 cvar_t	*r_gamma;
+cvar_t	*r_brightness;
+cvar_t	*r_contrast;
 cvar_t	*r_intensity;
 cvar_t	*r_lockpvs;
 cvar_t	*r_noportals;
@@ -1445,6 +1447,12 @@ void R_Register( void )
 #else
 	r_gamma = ri.Cvar_Get( "r_gamma", "1", CVAR_ARCHIVE );
 #endif
+	// Pacific Assault Video panel sliders (options_video.inc):
+	// brightness/contrast 0-1 with 0.5 neutral, folded into the
+	// gamma table in R_SetColorMappings. Retail name is r_Contrast;
+	// cvar lookup is case-insensitive, register lowercase.
+	r_brightness = ri.Cvar_Get( "r_brightness", "0.5", CVAR_ARCHIVE );
+	r_contrast = ri.Cvar_Get( "r_contrast", "0.5", CVAR_ARCHIVE );
 	r_facePlaneCull = ri.Cvar_Get ("r_facePlaneCull", "1", CVAR_ARCHIVE );
 	//	Added in OPM
 	//	 Make archivable
@@ -1644,6 +1652,44 @@ void R_Register( void )
     r_screenshotJpegQuality = ri.Cvar_Get("r_screenshotJpegQuality", "90", CVAR_ARCHIVE);
 
 	ri.Cmd_AddCommand( "ter_crater", R_TerrainCrater_f );
+
+	// Pacific Assault setup absorption (CONFIG_ABSORPTION.md):
+	// mohpa_setup.exe / settings.ini / MOHAACL write PA names;
+	// honour them here, before GLimp_Init reads mode/vsync/MSAA.
+	// PA name wins only when set (sentinels: 0 or -1 = unset), so
+	// Allied Assault configs are unaffected. Runtime changes to
+	// the PA names apply on vid_restart, like the latched engine
+	// cvars they feed.
+	{
+		cvar_t *paW = ri.Cvar_Get( "r_screenwidth", "0", CVAR_ARCHIVE );
+		cvar_t *paH = ri.Cvar_Get( "r_screenheight", "0", CVAR_ARCHIVE );
+		cvar_t *paVsync = ri.Cvar_Get( "r_vsync", "-1", CVAR_ARCHIVE );
+		cvar_t *paRefresh = ri.Cvar_Get( "r_refreshrate", "0", CVAR_ARCHIVE );
+		cvar_t *paMsaa = ri.Cvar_Get( "r_multisample_quality", "-1", CVAR_ARCHIVE );
+
+		if ( paW->integer > 0 && paH->integer > 0 ) {
+			ri.Cvar_Set( "r_customwidth", paW->string );
+			ri.Cvar_Set( "r_customheight", paH->string );
+			ri.Cvar_Set( "r_mode", "-1" );
+			ri.Printf( PRINT_ALL, "PA config: r_screenwidth/height %dx%d -> r_customwidth/height, r_mode -1\n",
+				paW->integer, paH->integer );
+		}
+		if ( paVsync->integer >= 0 ) {
+			ri.Cvar_Set( "r_swapInterval", paVsync->integer ? "1" : "0" );
+			ri.Printf( PRINT_ALL, "PA config: r_vsync %d -> r_swapInterval %d\n",
+				paVsync->integer, r_swapInterval->integer );
+		}
+		if ( paRefresh->integer > 0 ) {
+			ri.Cvar_Set( "r_displayRefresh", paRefresh->string );
+			ri.Printf( PRINT_ALL, "PA config: r_refreshrate %d -> r_displayRefresh\n",
+				paRefresh->integer );
+		}
+		if ( paMsaa->integer >= 0 ) {
+			ri.Cvar_Set( "r_ext_multisample", paMsaa->string );
+			ri.Printf( PRINT_ALL, "PA config: r_multisample_quality %d -> r_ext_multisample\n",
+				paMsaa->integer );
+		}
+	}
 }
 
 void R_InitExtensions() {

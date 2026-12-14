@@ -22,6 +22,7 @@ Section compression: 0 = raw (44/45 pak8 models); 2 = Oodle1
 #endif
 #include "pa_gr2.h"
 #include "pa_wld.h"
+#include "pa_xmat.h"
 
 #define PA_GR2_MAX_SECTIONS 64
 #define PA_GR2_MAX_MESHES 4096
@@ -1317,6 +1318,144 @@ static int PA_ParseBindings( const char *xml, paBinding_t *binds,
 	return count;
 }
 
+/* Bones/tags: name + parent + bind-pose world position, composed
+   through the parent chain from each bone's Granny transform
+   (type 9, 68 bytes: u32 flags [1=position 2=orientation
+   4=scaleShear], position[3], orientation quat[4] xyzw,
+   scaleShear[3][3]).  Positions converted to game axes/units
+   like vertices.  This is the gettagposition source for script
+   tags (tent tag_coffee); animation tracks remain skipped. */
+static void PA_ExtractBones( paGr2File_t *gf, paGr2Model_t *model,
+		int nSkel, paLoc_t skelArr, paLoc_t skelType ) {
+	int s, cap = 0;
+	/* world matrices (3x4, column-vector) parallel to model->bones */
+	float *world = NULL;
+	for ( s = 0; s < nSkel; s++ ) {
+		paLoc_t skelLoc, bp;
+		paMember_t bonesMem, nameMem, parentMem, xformMem;
+		int nb, b, boneSize, boneAlign, base;
+		if ( !PA_RefArrayElem( gf, skelArr, s, &skelLoc ) ) continue;
+		if ( !PA_FindMember( gf, skelType, "Bones", &bonesMem ) ||
+		     !bonesMem.hasRefType ) continue;
+		if ( !PA_GetCountPtr( gf, skelLoc, &bonesMem, &nb, &bp ) ||
+		     nb <= 0 || nb > 8192 ) continue;
+		if ( !PA_TypeSizeAlign( gf, bonesMem.refType, &boneSize,
+				&boneAlign, 0 ) || boneSize <= 0 ) continue;
+		if ( !PA_FindMember( gf, bonesMem.refType, "Name", &nameMem ) ||
+		     !PA_FindMember( gf, bonesMem.refType, "ParentIndex",
+				&parentMem ) ||
+		     !PA_FindMember( gf, bonesMem.refType, "Transform",
+				&xformMem ) ) {
+			Com_Printf( S_COLOR_YELLOW
+				"PA_Gr2: %s: bone members not found\n",
+				model->path );
+			continue;
+		}
+		if ( model->numBones + nb > cap ) {
+			int newCap = model->numBones + nb;
+			paGr2Bone_t *grown = (paGr2Bone_t *)Z_Malloc(
+				sizeof( paGr2Bone_t ) * newCap );
+			float *grownW = (float *)Z_Malloc(
+				sizeof( float ) * 12 * newCap );
+			if ( model->bones ) {
+				memcpy( grown, model->bones,
+					sizeof( paGr2Bone_t ) * model->numBones );
+				memcpy( grownW, world,
+					sizeof( float ) * 12 * model->numBones );
+				Z_Free( model->bones );
+				Z_Free( world );
+			}
+			model->bones = grown;
+			world = grownW;
+			cap = newCap;
+		}
+		base = model->numBones;
+		for ( b = 0; b < nb; b++ ) {
+			paLoc_t boneLoc = { bp.section,
+				bp.offset + b * boneSize };
+			paGr2Bone_t *bone = &model->bones[base + b];
+			const byte *p;
+			float local[12];
+			float *w = &world[( base + b ) * 12];
+			int parent = -1, r, c, k;
+			memset( bone, 0, sizeof( *bone ) );
+			PA_GetString( gf, boneLoc, &nameMem, bone->name,
+				sizeof( bone->name ) );
+			p = PA_Gr2_At( gf, (paLoc_t){ boneLoc.section,
+				boneLoc.offset + parentMem.offset }, 4 );
+			if ( p ) parent = (int)PA_Rd32( p );
+			bone->parent = ( parent >= 0 && parent < b ) ?
+				base + parent : -1;
+			/* local matrix = T * R(quat) * scaleShear */
+			for ( r = 0; r < 12; r++ ) local[r] = 0.0f;
+			local[0] = local[5] = local[10] = 1.0f;
+			p = PA_Gr2_At( gf, (paLoc_t){ boneLoc.section,
+				boneLoc.offset + xformMem.offset }, 68 );
+			if ( p && xformMem.type == 9 ) {
+				unsigned int flags = PA_Rd32( p );
+				float rot[9] = { 1,0,0, 0,1,0, 0,0,1 };
+				float ss[9] = { 1,0,0, 0,1,0, 0,0,1 };
+				if ( flags & 2 ) {
+					float x = PA_RdFloat( p + 16 );
+					float y = PA_RdFloat( p + 20 );
+					float z = PA_RdFloat( p + 24 );
+					float qw = PA_RdFloat( p + 28 );
+					rot[0] = 1 - 2 * ( y*y + z*z );
+					rot[1] = 2 * ( x*y - z*qw );
+					rot[2] = 2 * ( x*z + y*qw );
+					rot[3] = 2 * ( x*y + z*qw );
+					rot[4] = 1 - 2 * ( x*x + z*z );
+					rot[5] = 2 * ( y*z - x*qw );
+					rot[6] = 2 * ( x*z - y*qw );
+					rot[7] = 2 * ( y*z + x*qw );
+					rot[8] = 1 - 2 * ( x*x + y*y );
+				}
+				if ( flags & 4 ) {
+					for ( k = 0; k < 9; k++ )
+						ss[k] = PA_RdFloat( p + 32 + k * 4 );
+				}
+				for ( r = 0; r < 3; r++ )
+					for ( c = 0; c < 3; c++ ) {
+						float sum = 0.0f;
+						for ( k = 0; k < 3; k++ )
+							sum += rot[r*3+k] * ss[k*3+c];
+						local[r*4+c] = sum;
+					}
+				if ( flags & 1 ) {
+					local[3]  = PA_RdFloat( p + 4 );
+					local[7]  = PA_RdFloat( p + 8 );
+					local[11] = PA_RdFloat( p + 12 );
+				}
+			}
+			if ( bone->parent >= 0 ) {
+				const float *pw = &world[bone->parent * 12];
+				for ( r = 0; r < 3; r++ ) {
+					for ( c = 0; c < 3; c++ ) {
+						float sum = 0.0f;
+						for ( k = 0; k < 3; k++ )
+							sum += pw[r*4+k] * local[k*4+c];
+						w[r*4+c] = sum;
+					}
+					w[r*4+3] = pw[r*4+0] * local[3] +
+						pw[r*4+1] * local[7] +
+						pw[r*4+2] * local[11] + pw[r*4+3];
+				}
+			} else {
+				memcpy( w, local, sizeof( local ) );
+			}
+			bone->worldPos[0] = w[3];
+			bone->worldPos[1] = w[7];
+			bone->worldPos[2] = w[11];
+			PA_BasisConvert( gf, bone->worldPos );
+			bone->worldPos[0] *= gf->unitScale;
+			bone->worldPos[1] *= gf->unitScale;
+			bone->worldPos[2] *= gf->unitScale;
+		}
+		model->numBones += nb;
+	}
+	if ( world ) Z_Free( world );
+}
+
 static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 		const char *path ) {
 	int nVD = 0, nTopo = 0, nMesh = 0, nMat = 0, nSkel = 0;
@@ -1353,19 +1492,10 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 	model->numModels = nModel;
 	model->numAnimations = nAnim;
 
-	// bones: counted, skipped (bind pose)
-	for ( i = 0; i < nSkel; i++ ) {
-		paLoc_t skelLoc;
-		paMember_t bones;
-		int nb;
-		paLoc_t bp;
-		if ( PA_RefArrayElem( gf, skelArr, i, &skelLoc ) &&
-				PA_FindMember( gf, skelType, "Bones", &bones ) &&
-				PA_GetCountPtr( gf, skelLoc, &bones, &nb, &bp ) &&
-				nb > 0 && nb < 100000 ) {
-			model->totalBones += nb;
-		}
-	}
+	// bones/tags: name + parent + bind-pose world position
+	// (animation tracks still skipped)
+	PA_ExtractBones( gf, model, nSkel, skelArr, skelType );
+	model->totalBones = model->numBones;
 
 	if ( nVD > 0 ) vds = (paVertexData_t *)Z_Malloc(
 		nVD * sizeof( paVertexData_t ) );
@@ -1404,6 +1534,7 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 		paTopology_t *topo = NULL;
 		int j;
 		mesh->meshId = -1;
+		mesh->fogEnable = -1;
 		if ( !PA_RefArrayElem( gf, meshArr, i, &meshLoc ) ) goto fail;
 		if ( PA_FindMember( gf, meshType, "Name", &mem ) ) {
 			PA_GetString( gf, meshLoc, &mem, mesh->name,
@@ -1520,13 +1651,16 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 	}
 
 	// Embedded materials: master Model_Data bindings first, then
-	// per-Granny-material ExtendedData fallback by material name.
+	// per-Granny-material ExtendedData fallback by material name,
+	// then external materials/<name>.xmat where embedded is
+	// absent (campaign/MP models; pa_xmat.h stage semantics).
 	{
 		paXMat_t *xmats = (paXMat_t *)Z_Malloc(
 			sizeof( paXMat_t ) * PA_GR2_MAX_XMATS );
 		paBinding_t *binds = (paBinding_t *)Z_Malloc(
 			sizeof( paBinding_t ) * PA_GR2_MAX_BINDINGS );
 		int nX = 0, nB = 0, assigned = 0, hulls = 0;
+		int extAssigned = 0, extMissed = 0;
 		// master XML from skeleton bones (Model_Info_Node)
 		for ( i = 0; i < nSkel; i++ ) {
 			paLoc_t skelLoc;
@@ -1658,11 +1792,55 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 				mesh->cullMode = xm->cullMode;
 				assigned++;
 			}
+			/* External .xmat where embedded is absent, or
+			   embedded carries no diffuse (skin placeholder
+			   swapped via .hag; external skin/clothes defs
+			   name the real diffuse at stage 3).  Embedded
+			   lightmap/blend/cull win when present. */
+			if ( !mesh->hull && mesh->materialName[0] &&
+					( !xm || !mesh->diffuseTex[0] ) ) {
+				const paXMatDef_t *ext =
+					PA_XMat_Load( mesh->materialName );
+				if ( ext ) {
+					if ( !mesh->diffuseTex[0] )
+						Q_strncpyz( mesh->diffuseTex,
+							ext->diffuse,
+							sizeof( mesh->diffuseTex ) );
+					if ( !mesh->lightmapTex[0] )
+						Q_strncpyz( mesh->lightmapTex,
+							ext->lightmap,
+							sizeof( mesh->lightmapTex ) );
+					if ( !xm ) {
+						Q_strncpyz( mesh->metamaterial,
+							ext->metamaterial,
+							sizeof( mesh->metamaterial ) );
+						mesh->alphaBlend = ext->alphaBlend;
+						mesh->alphaTest = ext->alphaTest;
+						mesh->alphaRef = ext->alphaRef;
+						mesh->cullMode =
+							ext->cullMode > 0 ?
+							ext->cullMode : 0;
+					}
+					mesh->fogEnable = ext->fogEnable;
+					mesh->uvScroll[0] = ext->uvScroll[0];
+					mesh->uvScroll[1] = ext->uvScroll[1];
+					mesh->uvRotateSpeed = ext->uvRotateSpeed;
+					mesh->throb = ext->throb;
+					mesh->throbColor[0] = ext->throbColor[0];
+					mesh->throbColor[1] = ext->throbColor[1];
+					mesh->throbColor[2] = ext->throbColor[2];
+					extAssigned++;
+				} else if ( !xm ) {
+					extMissed++;
+				}
+			}
 		}
-		if ( nX > 0 || nB > 0 ) {
+		if ( nX > 0 || nB > 0 || extAssigned > 0 || extMissed > 0 ) {
 			Com_Printf( "PA_Gr2: %s: %i embedded materials, "
-				"%i bindings, %i meshes assigned, %i hull\n",
-				path, nX, nB, assigned, hulls );
+				"%i bindings, %i meshes assigned, %i hull, "
+				"%i external .xmat, %i external miss\n",
+				path, nX, nB, assigned, hulls,
+				extAssigned, extMissed );
 		}
 		Z_Free( xmats );
 		Z_Free( binds );
@@ -1693,6 +1871,7 @@ static void PA_Gr2_FreeModel( paGr2Model_t *model ) {
 		if ( m->indices ) Z_Free( m->indices );
 	}
 	if ( model->meshes ) Z_Free( model->meshes );
+	if ( model->bones ) Z_Free( model->bones );
 	Z_Free( model );
 }
 

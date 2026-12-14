@@ -167,6 +167,16 @@ static size_t GetLongestClientCmdAllFramesLength(dtiki_t *tiki, int animnum, int
 
 Animate::Animate()
 {
+    // Pacific Assault shell NPCs spawn as plain "animate" entities
+    // (retail .hag init would make them Actors, which accept these).
+    // Without animdone, their script loops (anim + waittill animdone,
+    // no wait) throw every iteration and spin forever at spawn --
+    // shell_pearl/tarawa never finished SpawnEntities. Accepting the
+    // waittill parks the thread until real animation lands.
+    AddWaitTill("animdone");
+    AddWaitTill("upperanimdone");
+    AddWaitTill("flaggedanimdone");
+
     entflags |= ECF_ANIMATE;
 
     syncTime = 0.0f;

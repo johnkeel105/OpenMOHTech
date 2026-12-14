@@ -23,6 +23,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "ui_local.h"
 #include "../script/scriptexception.h"
 
+#include <initializer_list>
+
 Event EV_Layout_Menu
 (
     "menu",
@@ -229,11 +231,89 @@ void UILayout::ProcessCommands(bool bFullLoad)
         Load(postinclude, bFullLoad);
         m_script = m_scriptstack.Pop();
     }
+
+    // Pacific Assault config absorption: the retail Settings panel
+    // (options_settings.inc, rows end at y=337) has no menu-models
+    // toggle -- that is ours, a user-facing performance option
+    // (r_pa_bodies, archived; applies at PA world bake). Inject
+    // one row below Invert Mouse Flight instead of shipping a
+    // modified copy of the retail .inc.
+    if (m_currentcontainer
+        && !stricmp(m_currentcontainer->getName(),
+                    "shell_mainmenu_option_settings")) {
+        static UIWidgetContainer *injectedFor = NULL;
+        if (injectedFor != m_currentcontainer) {
+            injectedFor = m_currentcontainer;
+            auto makeWidget = [this](const char *clsName) -> UIWidget * {
+                ClassDef *cls = getClass(clsName);
+                if (!cls) {
+                    return NULL;
+                }
+                UIWidget *widget = (UIWidget *)cls->newInstance();
+                widget->InitFrame(m_currentcontainer, 0, 0, 128, 64, -1,
+                                  "verdana-12");
+                if (m_currentcontainer->m_bVirtual) {
+                    Event *ev = new Event(EV_Layout_VirtualRes);
+                    ev->AddInteger(1);
+                    widget->ProcessEvent(ev);
+                }
+                return widget;
+            };
+            auto send = [](UIWidget *widget, const char *name,
+                           std::initializer_list<const char *> args) {
+                if (!widget || !widget->ValidEvent(name)) {
+                    return;
+                }
+                Event *ev = new Event(name);
+                for (const char *arg : args) {
+                    ev->AddToken(arg);
+                }
+                widget->ProcessEvent(ev);
+            };
+
+            UIWidget *label = makeWidget("UILabel");
+            send(label, "name", {"MenuModelsText"});
+            send(label, "title", {"Menu Models"});
+            send(label, "rect", {"45", "371", "160", "16"});
+            send(label, "fgcolor", {"1.00", "1.00", "1.00", "1.00"});
+            send(label, "bgcolor", {"1.00", "1.00", "1.00", "0.00"});
+            send(label, "borderstyle", {"NONE"});
+            send(label, "font", {"Arial-12"});
+            send(label, "textalign", {"left"});
+
+            UIWidget *box = makeWidget("UISelectionLabel");
+            send(box, "name", {"MenuModelsBox"});
+            send(box, "rect", {"262", "371", "118", "15"});
+            send(box, "fgcolor", {"1.00", "1.00", "1.00", "1.00"});
+            send(box, "bgcolor", {"0.50", "0.50", "0.50", "0.00"});
+            send(box, "borderstyle", {"NONE"});
+            send(box, "shader", {"textures/shell/text_box_off"});
+            send(box, "hovershader", {"textures/shell/text_box_sel"});
+            send(box, "hoversound", {"sound/menu/scroll.wav"});
+            send(box, "clicksound", {"sound/menu/apply.wav"});
+            send(box, "font", {"Arial-12"});
+            send(box, "selectioncvar", {"r_pa_bodies"});
+            send(box, "addselection", {"Shell:Off", "0"});
+            send(box, "addselection", {"Shell:On", "1"});
+            Com_Printf("UI: injected Menu Models (r_pa_bodies) row "
+                       "into shell_mainmenu_option_settings\n");
+        }
+    }
 }
 
 void UILayout::Load(const char *filename, bool bFullLoad)
 {
     m_bLoaded = true;
+
+    // Pacific Assault .urc files include .inc files that live in a
+    // different pak than the includer (e.g. pak9 menus include
+    // ui/mp_background.inc from pak5). A missing include must not
+    // drop the client: warn and skip it, like unknown widgets.
+    if (FS_ReadFileEx(filename, NULL, qtrue) == -1) {
+        Com_Printf("UI: skipping missing layout file '%s'\n", filename);
+        m_bLoaded = bFullLoad;
+        return;
+    }
 
     m_script = new Script;
     m_script->LoadFile(filename);

@@ -3158,32 +3158,49 @@ void R_SetColorMappings( void ) {
 	}
 
 	g = r_gamma->value;
-	if (!glConfig.deviceSupportsGamma && g != 1.0) {
-		tr.needsLightScale = qtrue;
-	}
-	else if (r_intensity->value != 1.0) {
-		tr.needsLightScale = qtrue;
-	}
-	else {
-		tr.needsLightScale = qfalse;
-	}
+	// Pacific Assault Video panel: brightness/contrast sliders
+	// 0-1, 0.5 neutral. Contrast scales around mid-grey
+	// (0.5 -> x1), brightness offsets. Null-safe: R_SetColorMappings
+	// can run before R_Register on some paths.
+	{
+		float bright = r_brightness ? r_brightness->value : 0.5f;
+		float contrast = r_contrast ? r_contrast->value : 0.5f;
+		if ( bright < 0.0f ) bright = 0.0f;
+		if ( bright > 1.0f ) bright = 1.0f;
+		if ( contrast < 0.0f ) contrast = 0.0f;
+		if ( contrast > 1.0f ) contrast = 1.0f;
+		if (!glConfig.deviceSupportsGamma &&
+			(g != 1.0 || bright != 0.5f || contrast != 0.5f)) {
+			tr.needsLightScale = qtrue;
+		}
+		else if (r_intensity->value != 1.0) {
+			tr.needsLightScale = qtrue;
+		}
+		else {
+			tr.needsLightScale = qfalse;
+		}
 
-	shift = tr.overbrightBits;
+		shift = tr.overbrightBits;
 
-	for ( i = 0; i < 256; i++ ) {
-		if ( g == 1 ) {
-			inf = i;
-		} else {
-			inf = 255 * pow ( i/255.0f, 1.0f / g ) + 0.5f;
+		for ( i = 0; i < 256; i++ ) {
+			float v;
+			if ( g == 1 ) {
+				v = i / 255.0f;
+			} else {
+				v = pow ( i/255.0f, 1.0f / g );
+			}
+			v = ( v - 0.5f ) * ( contrast * 2.0f ) + 0.5f
+				+ ( bright - 0.5f );
+			inf = (int)( v * 255.0f + 0.5f );
+			inf <<= shift;
+			if (inf < 0) {
+				inf = 0;
+			}
+			if (inf > 255) {
+				inf = 255;
+			}
+			s_gammatable[i] = inf;
 		}
-		inf <<= shift;
-		if (inf < 0) {
-			inf = 0;
-		}
-		if (inf > 255) {
-			inf = 255;
-		}
-		s_gammatable[i] = inf;
 	}
 
 	for (i=0 ; i<256 ; i++) {

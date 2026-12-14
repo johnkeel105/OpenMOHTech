@@ -66,17 +66,11 @@ END
        IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/openmohaa.ico"
 #  endif
 #else
-#  ifdef TARGET_GAME
-#    if TARGET_GAME == 1
-       IDI_ICON1               ICON    DISCARDABLE     "misc/windows/openmohaas.ico"
-#    elif TARGET_GAME == 2
-       IDI_ICON1               ICON    DISCARDABLE     "misc/windows/openmohaab.ico"
-#    else
-       IDI_ICON1               ICON    DISCARDABLE     "misc/windows/openmohaa.ico"
-#    endif
-#  else
-       IDI_ICON1               ICON    DISCARDABLE     "misc/windows/openmohaa.ico"
-#  endif
+// MinGW windres resolves relative paths from the build directory,
+// so use the absolute WINDOWS_ICON_PATH passed by CMake.
+#define RC_STR2(x) #x
+#define RC_STR(x) RC_STR2(x)
+       IDI_ICON1               ICON    DISCARDABLE     RC_STR(WINDOWS_ICON_PATH)
 #endif
 
 

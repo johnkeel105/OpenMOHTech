@@ -472,8 +472,12 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 	//
 	// gamma stuff
 	//
-	if ( r_gamma->modified ) {
+	if ( r_gamma->modified ||
+		( r_brightness && r_brightness->modified ) ||
+		( r_contrast && r_contrast->modified ) ) {
 		r_gamma->modified = qfalse;
+		if ( r_brightness ) r_brightness->modified = qfalse;
+		if ( r_contrast ) r_contrast->modified = qfalse;
 
 		R_IssuePendingRenderCommands();
 		R_SetColorMappings();

@@ -3959,7 +3959,14 @@ static void CreateInternalShaders( void ) {
 // with shaded exterior canvas (near-black, 2026-12-14).
 shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 		image_t *lightmap, qboolean blend, qboolean alphaTest,
-		qboolean nofog, int cullMode ) {
+		qboolean nofog, int cullMode, float specular,
+		float uvScrollS, float uvScrollT, float uvRotateSpeed,
+		qboolean throb ) {
+	/* authored UV animation from external .xmat consts
+	   (uvscroll/uvrotation templates): texMods must outlive
+	   FinishShader, so they come from a fixed pool */
+	static texModInfo_t paMatTexMods[1024];
+	static int paMatTexModCount;
 	shader_t *result;
 	Com_Memset( &shader, 0, sizeof( shader ) );
 	Com_Memset( &unfoggedStages, 0, sizeof( unfoggedStages ) );
@@ -3978,10 +3985,11 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 	unfoggedStages[0].alphaGen = AGEN_VERTEX;
 	unfoggedStages[0].stateBits = GLS_DEFAULT;
 	if ( nofog ) {
-		/* skybox: environment sort, no depth test/write.
-		   Baked small (tr_pa_world) so farplane fog factor
-		   is negligible; GLS_FOG nofog bit alone does not
-		   disable GL fog in this backend. */
+		/* skybox (authored fog_enable=0): GLS_FOG is the
+		   stage "nofog" token; GL_State honours it via
+		   gl_fogApplied tracking (tr_backend.c).  Cards bake
+		   ~7500 units out, so fog would wash clouds to the
+		   farplane colour without this. */
 		unfoggedStages[0].stateBits = GLS_DEFAULT | GLS_FOG;
 	}
 	if ( blend ) {
@@ -3993,6 +4001,42 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 		unfoggedStages[0].stateBits |= GLS_ATEST_GE_80;
 		shader.sort = SS_SEE_THROUGH;
 	}
+	if ( ( uvScrollS != 0.0f || uvScrollT != 0.0f ||
+			uvRotateSpeed != 0.0f ) &&
+			paMatTexModCount < 1022 ) {
+		texModInfo_t *mods = &paMatTexMods[paMatTexModCount];
+		int nMods = 0;
+		if ( uvScrollS != 0.0f || uvScrollT != 0.0f ) {
+			Com_Memset( &mods[nMods], 0, sizeof( texModInfo_t ) );
+			mods[nMods].type = TMOD_SCROLL;
+			mods[nMods].scroll[0] = uvScrollS;
+			mods[nMods].scroll[1] = uvScrollT;
+			nMods++;
+		}
+		if ( uvRotateSpeed != 0.0f ) {
+			Com_Memset( &mods[nMods], 0, sizeof( texModInfo_t ) );
+			mods[nMods].type = TMOD_ROTATE;
+			mods[nMods].rotateSpeed = uvRotateSpeed;
+			nMods++;
+		}
+		unfoggedStages[0].bundle[0].numTexMods = nMods;
+		unfoggedStages[0].bundle[0].texMods = mods;
+		paMatTexModCount += nMods;
+		shader.flags |= 2;	/* time-dependent */
+	}
+	if ( throb && blend ) {
+		/* throbbing template: authored colour const + time
+		   register; GL1 approximation is an alpha pulse over
+		   the vertex-lit diffuse (rgbGen waveform would drop
+		   sun shading).  SDL_GPU gets the exact grade. */
+		unfoggedStages[0].alphaGen = AGEN_WAVEFORM;
+		unfoggedStages[0].alphaWave.func = GF_SIN;
+		unfoggedStages[0].alphaWave.base = 0.82f;
+		unfoggedStages[0].alphaWave.amplitude = 0.18f;
+		unfoggedStages[0].alphaWave.phase = 0.0f;
+		unfoggedStages[0].alphaWave.frequency = 0.5f;
+		shader.flags |= 2;
+	}
 	if ( lightmap ) {
 		unfoggedStages[1].bundle[0].image[0] = lightmap;
 		unfoggedStages[1].bundle[0].tcGen = TCGEN_LIGHTMAP;
@@ -4002,6 +4046,25 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 		unfoggedStages[1].alphaGen = AGEN_IDENTITY;
 		unfoggedStages[1].stateBits = GLS_SRCBLEND_DST_COLOR |
 			GLS_DSTBLEND_ZERO | GLS_DEPTHFUNC_EQUAL;
+	}
+	if ( specular > 0.0f && !blend ) {
+		/* Fresnel env sheen standing in for the authored
+		   bump/metallic specular (normal maps discarded):
+		   white env, CGEN_ONE_MINUS_DOT gives grazing-angle
+		   lift so jeep/DUKW/weapons read as painted metal
+		   instead of flat diffuse.  Additive at equal
+		   depth, after diffuse/lightmap stages. */
+		int s = lightmap ? 2 : 1;
+		unfoggedStages[s].bundle[0].image[0] = tr.whiteImage;
+		unfoggedStages[s].bundle[0].tcGen =
+			TCGEN_ENVIRONMENT_MAPPED;
+		unfoggedStages[s].active = qtrue;
+		unfoggedStages[s].rgbGen = CGEN_ONE_MINUS_DOT;
+		unfoggedStages[s].alphaGen = AGEN_IDENTITY;
+		unfoggedStages[s].alphaMin = 0.0f;
+		unfoggedStages[s].alphaMax = specular;
+		unfoggedStages[s].stateBits = GLS_SRCBLEND_ONE |
+			GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
 	}
 	currentShader = FindShaderText( shader.name );
 	result = FinishShader();
@@ -4041,6 +4104,34 @@ shader_t *R_PA_CreateLayerShader( const char *name, image_t *image,
 	} else if ( mode == 3 ) {
 		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
 			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+	} else if ( mode == 6 ) {
+		/* ocean specular glint: additive waves2 normal-map
+		   sparkle, counter-scroll vs mode 2 detail layer */
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
+			GLS_DSTBLEND_ONE;
+		Com_Memset( &paTexMod, 0, sizeof( paTexMod ) );
+		paTexMod.type = TMOD_SCROLL;
+		paTexMod.scroll[0] = -0.021f;
+		paTexMod.scroll[1] = 0.013f;
+		unfoggedStages[0].bundle[0].numTexMods = 1;
+		unfoggedStages[0].bundle[0].texMods = &paTexMod;
+		shader.flags |= 2;
+		shader.sort = SS_BLEND1;
+	} else if ( mode == 5 ) {
+		/* surf foam (ocean_shore): alpha blend, no depth write,
+		   tcMod scroll along authored Direction (-0.25, 0) --
+		   scaled to UV/sec so foam drifts shoreward slowly;
+		   offset 0.5 is phase, not speed. */
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
+			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+		Com_Memset( &paTexMod, 0, sizeof( paTexMod ) );
+		paTexMod.type = TMOD_SCROLL;
+		paTexMod.scroll[0] = -0.025f;
+		paTexMod.scroll[1] = 0.0f;
+		unfoggedStages[0].bundle[0].numTexMods = 1;
+		unfoggedStages[0].bundle[0].texMods = &paTexMod;
+		shader.flags |= 2;
+		shader.sort = SS_BLEND1;
 	} else {
 		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
 			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;

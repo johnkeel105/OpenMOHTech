@@ -2693,6 +2693,22 @@ void CL_Frame ( int msec ) {
 		return;
 	}
 
+	// r_pa_bodies is a user-facing performance setting (archived,
+	// Settings panel), but the PA world bake registers it
+	// CVAR_CHEAT (tr_pa_world.c), which would block the menu
+	// widget's non-force Cvar_Set. Clear the flag once seen;
+	// remove when the bake registration drops CVAR_CHEAT.
+	{
+		static cvar_t *paBodies;
+		if ( !paBodies ) {
+			paBodies = Cvar_Get( "r_pa_bodies", "0", CVAR_ARCHIVE );
+		}
+		if ( paBodies->flags & CVAR_CHEAT ) {
+			paBodies->flags &= ~CVAR_CHEAT;
+			paBodies->flags |= CVAR_ARCHIVE;
+		}
+	}
+
 #ifdef USE_CURL
 	if(clc.downloadCURLM) {
 		CL_cURL_PerformDownload();
@@ -3768,11 +3784,39 @@ void CL_Init( void ) {
 	Cvar_Get( "cl_maxPing", "800", CVAR_ARCHIVE );
 	Cvar_Get( "cl_forceModel", "0", CVAR_ARCHIVE );
 
-	if( m_pitch->value >= 0.0 ) {
-		Cvar_Set( "m_invert_pitch", "0" );
-	} else {
-		Cvar_Set( "m_invert_pitch", "1" );
-	}
+	// Pacific Assault config/setup absorption (CONFIG_ABSORPTION.md):
+	// mohpa_setup.exe is not ported; its settings and the shell
+	// Options panels' cvars are registered archived here so the
+	// retail widgets bind, persist in omconfig.cfg, and (where an
+	// engine consumer exists) apply. Gameplay toggles with no
+	// consumer yet still bind+persist for when those systems land.
+	// PA invert-mouse is a sign (Off=1, On=-1), applied in cl_input.
+	Cvar_Get( "m_invert_pitch", "1", CVAR_ARCHIVE );
+	Cvar_Get( "ui_enableSquadCommands", "1", CVAR_ARCHIVE );
+	Cvar_Get( "ui_enablePlayerBleeding", "1", CVAR_ARCHIVE );
+	Cvar_Get( "g_aimtoggle", "0", CVAR_ARCHIVE );
+	Cvar_Get( "cg_draw_allies_icon", "1", CVAR_ARCHIVE );
+	Cvar_Get( "ui_hud", "1", CVAR_ARCHIVE );
+	Cvar_Get( "g_flight_invert_controls", "0", CVAR_ARCHIVE );
+	// Setup/launcher names (settings.ini / MOHAACL Apply All);
+	// translated to engine cvars at renderer init (tr_init.c).
+	// -1 = unset sentinel where 0 is a real value.
+	Cvar_Get( "r_screenwidth", "0", CVAR_ARCHIVE );
+	Cvar_Get( "r_screenheight", "0", CVAR_ARCHIVE );
+	Cvar_Get( "r_vsync", "-1", CVAR_ARCHIVE );
+	Cvar_Get( "r_refreshrate", "0", CVAR_ARCHIVE );
+	Cvar_Get( "r_multisample_quality", "-1", CVAR_ARCHIVE );
+	Cvar_Get( "r_first_person_fov_x", "0", CVAR_ARCHIVE );
+	Cvar_Get( "r_first_person_fov_y", "0", CVAR_ARCHIVE );
+	Cvar_Get( "r_largetextures", "0", CVAR_ARCHIVE );
+	Cvar_Get( "r_dds", "1", CVAR_ARCHIVE );
+	Cvar_Get( "r_drawdecals", "1", CVAR_ARCHIVE );
+	Cvar_Get( "r_postfx_enable", "1", CVAR_ARCHIVE );
+	// Menu character models: user-facing performance option
+	// (Settings panel row injected in uilayout.cpp), archived.
+	// The renderer bake still registers it CVAR_CHEAT in
+	// tr_pa_world.c; CL_Frame clears that flag (see there).
+	Cvar_Get( "r_pa_bodies", "0", CVAR_ARCHIVE );
 
 	// ~ and `, as keys and characters
 	cl_consoleKeys = Cvar_Get( "cl_consoleKeys", "~ ` 0x7e 0x60", CVAR_ARCHIVE );

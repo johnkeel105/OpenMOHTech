@@ -212,6 +212,12 @@ void CG_RegisterCvars(void)
     //
 
     cg_fov = cgi.Cvar_Get("cg_fov", "80", CVAR_ARCHIVE);
+    // Pacific Assault setup FOV (MOHAACL widescreen values):
+    // r_first_person_fov_y, when set, is the vertical FOV and
+    // fov_x is derived from aspect in CG_CalcFov. 0 = unset,
+    // Allied Assault cg_fov behaviour unchanged.
+    cgi.Cvar_Get("r_first_person_fov_x", "0", CVAR_ARCHIVE);
+    cgi.Cvar_Get("r_first_person_fov_y", "0", CVAR_ARCHIVE);
     cg_cheats = cgi.Cvar_Get("cheats", "0", CVAR_USERINFO | CVAR_SERVERINFO | CVAR_LATCH);
 }
 /*

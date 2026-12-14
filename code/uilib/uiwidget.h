@@ -146,6 +146,7 @@ protected:
     str                   m_disabledCvar;
     float                 m_virtualDim[2];      // own virtualdim, 0 = none
     float                 m_childVirtualDim[2]; // container: dim children inherit
+    float                 m_panelScale;         // extra scale on virtual scale, 1 = authored
     direction_t           m_direction;
     direction_t           m_direction_orig;
     motion_t              m_motiontype;
@@ -309,6 +310,12 @@ public:
     void               setOrigin(const UIPoint2D& neworigin);
     void               setName(str name);
     const char        *getName(void);
+    const char        *getCvarName(void) { return m_cvarname.c_str(); }
+    // Shader name of the widget's material, "" when it has none.
+    str                getMaterialName(void)
+    {
+        return m_material ? m_material->GetName() : str("");
+    }
     void               setTitle(str title);
     const char        *getTitle(void);
     void               setDirection(direction_t dir);
@@ -375,6 +382,12 @@ public:
     // Added in OPM
     UIFont       *getFont() const;
     bool          isVirtual() const;
+    // Scale this widget (frame + font) relative to its authored
+    // virtual resolution; caller realigns the menu afterwards.
+    // Used by the PA name-only MP login panel (0.5, centered by
+    // the container's AlignPosition).
+    void          setPanelScale(float scale) { m_panelScale = scale; }
+    float         getPanelScale() const { return m_panelScale; }
     const vec2_t& getVirtualScale() const;
     const vec2_t& getHighResScale() const;
 };

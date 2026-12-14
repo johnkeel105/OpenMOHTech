@@ -32,6 +32,7 @@ set(COMMON_SOURCES
     ${SOURCE_DIR}/qcommon/net_chan.c
     ${SOURCE_DIR}/qcommon/pa_wld.c
     ${SOURCE_DIR}/qcommon/pa_gr2.c
+    ${SOURCE_DIR}/qcommon/pa_xmat.c
     ${SOURCE_DIR}/qcommon/q_math.c
     ${SOURCE_DIR}/qcommon/q_shared.c
     ${SOURCE_DIR}/qcommon/unzip.c

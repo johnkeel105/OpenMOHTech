@@ -704,7 +704,21 @@ StateMap::StateMap(const char *file_name, Condition<Class> *conditions, Containe
 
     this->current_conditionals = conditionals;
 
-    script.LoadFile(filename);
+    if (gi.FS_ReadFile(filename.c_str(), NULL, qtrue) == -1) {
+        // Pacific Assault ships global/player_legs.st + player_Torso.st,
+        // not Allied Assault's global/mike_*.st (the g_statefile
+        // default), and its conditions are not implemented yet. Spawn
+        // with a built-in minimal STAND statemap instead of dropping
+        // the server; real PA statemap support is character work.
+        static const char *minimal = "state STAND\n{\n}\n";
+        gi.Printf(
+            "StateMap: %s not found, using built-in minimal STAND statemap\n",
+            filename.c_str()
+        );
+        script.LoadFile(filename.c_str(), (int)strlen(minimal), minimal);
+    } else {
+        script.LoadFile(filename);
+    }
 
     while (script.TokenAvailable(true)) {
         cmd = script.GetToken(true);

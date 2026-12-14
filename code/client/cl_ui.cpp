@@ -1818,9 +1818,13 @@ UI_Update
 Updates the UI.
 ====================
 */
+static void UI_PA_PollShellCvars(void);
+
 void UI_Update(void)
 {
     Menu    *currentMenu;
+
+    UI_PA_PollShellCvars();
     UIRect2D frame;
 
     re.SetRenderTime(cls.realtime);
@@ -2930,6 +2934,8 @@ name of the one submenu currently shown in that slot, recorded in a
 cvar of the slot's name. showmenucvar swaps a slot; "back" clears it.
 ====================
 */
+static void UI_PA_RefreshShellProfile(void);
+
 void UI_ShowMenuCvar_f(void)
 {
     if (Cmd_Argc() <= 2) {
@@ -2950,8 +2956,15 @@ void UI_ShowMenuCvar_f(void)
         return;
     }
 
+    if (menuManager.FindMenu("shell_mainmenu")) {
+        UI_PA_RefreshShellProfile();
+        // Save is disabled from the shell (loadsave.urc
+        // disabledcvar); it is only meaningful in-game.
+        Cvar_SetValue("cv_shell_running", 1);
+    }
     UI_ShowMenu(name, qfalse);
     Cvar_Set(slot, name);
+    Com_Printf("showmenucvar: %s -> %s\n", name, slot);
 }
 
 void UI_SetSelected_f(void)
@@ -2979,17 +2992,499 @@ void UI_SetSelected_f(void)
     Com_Printf("setselected: %s/%s (%d widget(s))\n", Cmd_Argv(1), Cmd_Argv(2), selected);
 }
 
-// Stubs for Pacific Assault shell verbs whose systems (profile, welcome
-// screen, campaign start) do not exist yet. They log instead of
-// erroring as unknown commands so menu clicks degrade gracefully.
+/*
+====================
+Pacific Assault profile / personal-records state
+
+There is no PA profile file format in the clone yet, so the profile
+is the archived cvars below (ui_name is the call-sign field in
+ui/mp_setup_initial.urc; ui_profile_created is ours and records that
+first-time setup ran). Stats/medals/hero screens are pure linkcvar /
+enabledcvar displays in the retail .urc data: with no campaign data
+behind them yet they must show the zeroed / unearned state, so every
+cvar they read is registered here with that default instead of
+leaving widgets to render empty or placeholder values. Medal cvars
+hold shader names; the unearned variant of each badge ships in
+pak4 as textures/shell/Medals/<name>_empty.
+====================
+*/
+static void UI_PA_SetDefaultCvar(const char *name, const char *value)
+{
+    cvar_t *var = Cvar_Get(name, value, 0);
+    if (!var->string || !*var->string) {
+        Cvar_Set(name, value);
+    }
+}
+
+/*
+Profile persistence (ours; retail format is not in the paks).
+Census (shell_global.scr): retail state is cvars -- g_mission,
+g_missionlevel, g_highestmission(level), g_lastsave (drives
+ui_allowContinue), g_completedBootCamp, g_campaignComplete*,
+skill -- plus an engine stats file behind loadstatsfromfile /
+updateplayerstats / getmedalnumber / hasheromoment, whose format
+ships nowhere in held data. We persist the same cvar set plus
+pa_medal_<name> / pa_hero<N> earned flags (the getmedalnumber /
+hasheromoment equivalents) and the stats.inc linkcvars, as
+seta lines in pa_profile.cfg in the home config dir. Load is
+whitelist-parsed, never exec'd.
+*/
+static const char *paProfileCvars[] = {
+    "ui_name", "ui_profile_created", "skill", "ui_difficulty",
+    "g_mission", "g_missionlevel", "g_highestmission",
+    "g_highestmissionlevel", "g_lastsave", "g_completedBootCamp",
+    "g_campaignCompleteEasy", "g_campaignCompleteMedium",
+    "g_campaignCompleteHard", "g_campaignCompleteRealistic",
+    "ui_numMedicHeals", "ui_NumShotsFired", "ui_NumHits",
+    "ui_Accuracy", "ui_NumHitsTaken", "ui_NumEnemysKilled",
+    "ui_HeadShots", "ui_TorsoShots", "ui_GroinShots",
+    "ui_LeftArmShots", "ui_RightArmShots", "ui_LeftLegShots",
+    "ui_RightLegShots", "ui_gotmedal",
+};
+static const char *paMedalNames[] = {
+    "Primary", "MarksmanBadge", "SharpshooterBadge",
+    "RifleExpertBadge", "Chevron", "MarineCorps",
+    "RaiderCallingCard", "MarineRaiderPatch", "NavyDistService",
+    "DoubleChevron", "GuadalcanalPatch", "LegionOfMerit",
+    "George", "SilverStar", "TripleChevron", "MarineGoodCombat",
+    "NavyCross", "PurpleHeart", "MarineExpeditionary",
+    "AmericanCampaign", "AsiaticPacific", "NavyPresidentialUnit",
+};
+
+static bool UI_PA_IsProfileCvar(const char *name)
+{
+    unsigned i;
+    for (i = 0; i < sizeof(paProfileCvars) / sizeof(paProfileCvars[0]); i++) {
+        if (!Q_stricmp(name, paProfileCvars[i])) {
+            return true;
+        }
+    }
+    if (!Q_stricmpn(name, "pa_medal_", 9) || !Q_stricmpn(name, "pa_hero", 7)) {
+        return true;
+    }
+    return false;
+}
+
+static void UI_PA_LoadShellProfile(void)
+{
+    static bool loaded = false;
+    void       *buf    = NULL;
+    long        len;
+    char       *p;
+    int         applied = 0;
+
+    if (loaded) {
+        return;
+    }
+    loaded = true;
+    len    = FS_ReadFileEx("pa_profile.cfg", &buf, qtrue);
+    if (len <= 0 || !buf) {
+        Com_Printf("UI: no Pacific Assault profile file yet (pa_profile.cfg)\n");
+        return;
+    }
+    p = (char *)buf;
+    while (*p) {
+        char name[128], value[256];
+        char *eol = strchr(p, '\n');
+        if (eol) {
+            *eol = '\0';
+        }
+        if (sscanf(p, " seta %127s \"%255[^\"]\"", name, value) == 2
+            || sscanf(p, " seta %127s %255s", name, value) == 2
+            || sscanf(p, " set %127s \"%255[^\"]\"", name, value) == 2
+            || sscanf(p, " set %127s %255s", name, value) == 2) {
+            if (UI_PA_IsProfileCvar(name)) {
+                Cvar_Set(name, value);
+                applied++;
+            }
+        }
+        if (!eol) {
+            break;
+        }
+        p = eol + 1;
+    }
+    FS_FreeFile(buf);
+    Com_Printf("UI: loaded Pacific Assault profile pa_profile.cfg (%d values)\n", applied);
+}
+
+static void UI_PA_SaveShellProfile(void)
+{
+    fileHandle_t f = FS_FOpenFileWrite_HomeConfig("pa_profile.cfg");
+    unsigned     i;
+    int          n;
+
+    if (!f) {
+        Com_Printf("UI: could not write pa_profile.cfg\n");
+        return;
+    }
+    {
+        const char *hdr = "// OpenMOHTech Pacific Assault profile (ours)\n";
+        FS_Write(hdr, strlen(hdr), f);
+    }
+    for (i = 0; i < sizeof(paProfileCvars) / sizeof(paProfileCvars[0]); i++) {
+        const char *v    = Cvar_VariableString(paProfileCvars[i]);
+        char        line[512];
+        n = Com_sprintf(line, sizeof(line), "seta %s \"%s\"\n", paProfileCvars[i], v ? v : "");
+        FS_Write(line, n, f);
+    }
+    for (i = 0; i < sizeof(paMedalNames) / sizeof(paMedalNames[0]); i++) {
+        char line[256];
+        n = Com_sprintf(
+            line, sizeof(line), "seta pa_medal_%s \"%d\"\n", paMedalNames[i],
+            Cvar_VariableIntegerValue(va("pa_medal_%s", paMedalNames[i]))
+        );
+        FS_Write(line, n, f);
+    }
+    for (i = 1; i <= 11; i++) {
+        char line[128];
+        n = Com_sprintf(
+            line, sizeof(line), "seta pa_hero%u \"%d\"\n", i,
+            Cvar_VariableIntegerValue(va("pa_hero%u", i))
+        );
+        FS_Write(line, n, f);
+    }
+    FS_FCloseFile(f);
+    Com_Printf("UI: saved Pacific Assault profile pa_profile.cfg\n");
+}
+
+void UI_PA_SaveProfile_f(void)
+{
+    UI_PA_LoadShellProfile();
+    UI_PA_SaveShellProfile();
+}
+
+static int UI_PA_CountSaves(char *firstSave, int firstSaveSize)
+{
+    char **filenames;
+    int    numfiles = 0;
+    int    i;
+    int    count = 0;
+
+    if (firstSave && firstSaveSize > 0) {
+        firstSave[0] = '\0';
+    }
+    filenames = FS_ListFiles(Com_GetArchiveFolder(), "ssv", qfalse, &numfiles);
+    for (i = 0; i < numfiles; i++) {
+        // Shell-map checkpoint saves are not campaign progress;
+        // counting them would enable Continue after any shell visit.
+        if (!Q_stricmpn(filenames[i], "shell_", 6)) {
+            continue;
+        }
+        count++;
+        if (firstSave && !firstSave[0]) {
+            Q_strncpyz(firstSave, filenames[i], firstSaveSize);
+            COM_StripExtension(firstSave, firstSave, firstSaveSize);
+        }
+    }
+    FS_FreeFileList(filenames);
+    return count;
+}
+
+// Refresh every cvar the shell profile/stats/medals/hero/loadsave
+// screens read. Cheap enough to run on each submenu swap; the
+// allowContinue log only fires when the value changes.
+static void UI_PA_RefreshShellProfile(void)
+{
+    static const char *medalCvars[][2] = {
+        {"ui_medal_Primary",                   "textures/shell/Medals/primary_empty"},
+        {"ui_medal_MarksmanBadge",             "textures/shell/Medals/MarksmanBadge_EMPTY"},
+        {"ui_medal_SharpshooterBadge",         "textures/shell/Medals/SharpshooterBadge_empty"},
+        {"ui_medal_RifleExpertBadge",          "textures/shell/Medals/RifleExpertBadge_empty"},
+        {"ui_medal_Chevron",                   "textures/shell/Medals/Chevron_empty"},
+        {"ui_medal_DoubleChevron",             "textures/shell/Medals/DoubleChevron_EMPTY"},
+        {"ui_medal_TripleChevron",             "textures/shell/Medals/TripleChevron_EMPTY"},
+        {"ui_medal_MarineCorps",               "textures/shell/Medals/MarineCorps_empty"},
+        {"ui_medal_George",                    "textures/shell/Medals/George_empty"},
+        {"ui_medal_SilverStar",                "textures/shell/Medals/SilverStar_empty"},
+        {"ui_medal_LegionOfMerit",             "textures/shell/Medals/LegionofMerit_empty"},
+        {"ui_medal_GuadalcanalPatch",          "textures/shell/Medals/GuadalcanalPatch_empty"},
+        {"ui_medal_MarineRaiderPatch",         "textures/shell/Medals/MarineRaiderPatch_empty"},
+        {"ui_medal_NavyDistService",           "textures/shell/Medals/NavyDistService_empty"},
+        {"ui_medal_RaiderCallingCard",         "textures/shell/Medals/RaiderCallingCard_empty"},
+        {"ui_medal_MarineGoodCombat",          "textures/shell/Medals/MarineGoodCombat_empty"},
+        {"ui_medal_NavyCross",                 "textures/shell/Medals/NavyCross_empty"},
+        {"ui_medal_PurpleHeart",               "textures/shell/Medals/PurpleHeart_empty"},
+        {"ui_medal_AmericanCampaign",          "textures/shell/Medals/AmericanCampaign_empty"},
+        {"ui_medal_AsiaticPacific",            "textures/shell/Medals/AsiaticPacific_empty"},
+        {"ui_medal_MarineExpeditionary",       "textures/shell/Medals/MarineExpeditionary_empty"},
+        {"ui_medal_NavyPresidentialUnit",      "textures/shell/Medals/NavyPresidentialUnit_empty"},
+        {"ui_medal_purpleHeart_shader",        "textures/shell/Medals/PurpleHeart_empty"},
+        {"ui_medal_americanCampaign_shader",   "textures/shell/Medals/AmericanCampaign_empty"},
+        {"ui_medal_asiaticPacific_shader",     "textures/shell/Medals/AsiaticPacific_empty"},
+        {"ui_medal_navyPresidentialUnit_shader","textures/shell/Medals/NavyPresidentialUnit_empty"},
+    };
+    static int lastAllowContinue = -1;
+    int        i;
+    int        saves;
+    int        allowContinue;
+    int        anyHero = 0;
+    int        shellAll;
+
+    UI_PA_LoadShellProfile();
+    shellAll = Cvar_VariableIntegerValue("shell_all");
+
+    // Profile identity, persisted in the config file.
+    Cvar_Get("ui_name", "", CVAR_ARCHIVE);
+    Cvar_Get("ui_profile_created", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_Welcome_message", "", 0);
+
+    // Statistics values (ui/stats.inc linkcvars). Most are already
+    // registered in CL_InitializeUI; ui_numMedicHeals is PA-only.
+    Cvar_Get("ui_numMedicHeals", "0", 0);
+    Cvar_Get("ui_gotmedal", "0", 0);
+
+    // Medals (SetupMedalsUI): earned flag -> earned shader
+    // (textures/shell/Medals/<name>), else the _empty variant.
+    // shell_all is the retail debug cheat granting every medal.
+    for (i = 0; i < (int)(sizeof(paMedalNames) / sizeof(paMedalNames[0])); i++) {
+        int earned = shellAll || Cvar_VariableIntegerValue(va("pa_medal_%s", paMedalNames[i]));
+        Cvar_Set(
+            va("ui_medal_%s", paMedalNames[i]),
+            va("textures/shell/Medals/%s%s", paMedalNames[i], earned ? "" : "_empty")
+        );
+        if (!Q_stricmp(paMedalNames[i], "PurpleHeart")) {
+            Cvar_SetValue("ui_purpleheart", earned ? 1 : 0);
+        }
+    }
+    for (i = 0; i < (int)(sizeof(medalCvars) / sizeof(medalCvars[0])); i++) {
+        UI_PA_SetDefaultCvar(medalCvars[i][0], medalCvars[i][1]);
+    }
+    // Summary-page shader aliases follow the same earned state.
+    Cvar_Set("ui_medal_purpleHeart_shader", Cvar_VariableString("ui_medal_PurpleHeart"));
+    Cvar_Set("ui_medal_americanCampaign_shader", Cvar_VariableString("ui_medal_AmericanCampaign"));
+    Cvar_Set("ui_medal_asiaticPacific_shader", Cvar_VariableString("ui_medal_AsiaticPacific"));
+    Cvar_Set("ui_medal_navyPresidentialUnit_shader", Cvar_VariableString("ui_medal_NavyPresidentialUnit"));
+    Cvar_Get("ui_medalM1", "", 0);
+    Cvar_Get("ui_medalM2", "", 0);
+    Cvar_Get("ui_medal_textbox", "", 0);
+    UI_PA_SetDefaultCvar("ui_medal_hovered", "none");
+    Cvar_Get("ui_purpleheart", "0", 0);
+    Cvar_Get("ui_PR_Title", "", 0);
+    Cvar_Get("ui_PR_NextArrow", "0", 0);
+    Cvar_Get("ui_PR_PrevArrow", "0", 0);
+
+    // Hero moments: none earned yet, so every memento shows its
+    // disabled variant and the empty-state panel. The Hero Moments
+    // button itself stays visible (ui_displayhero) so the empty
+    // state is reachable; retail gating data does not exist yet.
+    {
+        // SetupHeroUI reach table: mission needed before the
+        // (disabled) button appears; earned (pa_hero<N>, the
+        // hasheromoment equivalent) always enables it.
+        static const int heroMission[12] = {0, 1, 4, 5, 5, 5, 7, 7, 7, 7, 7, 7};
+        int              highest = Cvar_VariableIntegerValue("g_highestmission");
+        int              last    = Cvar_VariableIntegerValue("g_mission");
+        int              reached = highest > last ? highest : last;
+        for (i = 1; i <= 11; i++) {
+            char enabledName[64];
+            char disabledName[64];
+            int  earned = shellAll || Cvar_VariableIntegerValue(va("pa_hero%d", i));
+            Com_sprintf(enabledName, sizeof(enabledName), "ui_shell_hero%d_enabled", i);
+            Com_sprintf(disabledName, sizeof(disabledName), "ui_shell_hero%d_disabled", i);
+            if (earned) {
+                anyHero = 1;
+                Cvar_SetValue(enabledName, 1);
+                Cvar_SetValue(disabledName, 0);
+            } else if (reached >= heroMission[i]
+                       || (i == 1 && Cvar_VariableIntegerValue("g_completedBootCamp"))) {
+                Cvar_SetValue(enabledName, 0);
+                Cvar_SetValue(disabledName, 1);
+            } else {
+                Cvar_SetValue(enabledName, 0);
+                Cvar_SetValue(disabledName, 0);
+            }
+        }
+    }
+    Cvar_SetValue("ui_no_heromoments", anyHero ? 0 : 1);
+    Cvar_SetValue("ui_displayhero", 1);
+
+    // SetupVisibleMission: stats/medals pages unlock by mission.
+    {
+        static const int missions[] = {1, 2, 4, 5, 7};
+        int              last       = Cvar_VariableIntegerValue("g_mission");
+        if (shellAll) {
+            last = 7;
+        }
+        for (i = 0; i < 5; i++) {
+            int vis = last >= missions[i]
+                      || (missions[i] == 1
+                          && (last > 1 || Cvar_VariableIntegerValue("g_completedBootCamp")));
+            Cvar_SetValue(va("ui_visible_mission%d", missions[i]), vis ? 1 : 0);
+        }
+    }
+
+    // Accuracy is derived when shots were fired.
+    if (Cvar_VariableIntegerValue("ui_NumShotsFired") > 0) {
+        Cvar_SetValue(
+            "ui_Accuracy",
+            100 * Cvar_VariableIntegerValue("ui_NumHits")
+                / Cvar_VariableIntegerValue("ui_NumShotsFired")
+        );
+    }
+
+    // Continue/New Game pair on the root menu: ui_allowContinue is
+    // enabledcvar on the Continue variant of SinglePlayer and
+    // disabledcvar on the New Game variant. It is true exactly when
+    // a save exists in the archive folder (same .ssv listing the
+    // load/save screen uses).
+    saves = UI_PA_CountSaves(NULL, 0);
+    // Retail: ui_allowContinue exactly when g_lastsave is set;
+    // a save file on disk also counts (loadsave screen source).
+    {
+        const char *lastSave = Cvar_VariableString("g_lastsave");
+        allowContinue = (saves > 0 || (lastSave && *lastSave && Q_stricmp(lastSave, "0")
+                                      && Q_stricmpn(lastSave, "shell_", 6))) ? 1 : 0;
+    }
+    Cvar_SetValue("ui_allowContinue", allowContinue);
+    if (allowContinue != lastAllowContinue) {
+        lastAllowContinue = allowContinue;
+        Com_Printf(
+            "UI: Pacific Assault profile '%s' (created=%d), %d save(s), ui_allowContinue=%d\n",
+            Cvar_VariableString("ui_name"),
+            Cvar_VariableIntegerValue("ui_profile_created"),
+            saves,
+            allowContinue
+        );
+    }
+}
+
+// Swap a shell slot menu, same model as showmenucvar.
+static void UI_PA_ShowShellSlotMenu(const char *name, const char *slot)
+{
+    const char *current = Cvar_VariableString(slot);
+    if (current && *current && Q_stricmp(current, "back") && Q_stricmp(current, name)) {
+        UI_HideMenu(current, qtrue);
+    }
+    UI_ShowMenu(name, qfalse);
+    Cvar_Set(slot, name);
+}
+
+// The stats/medals arrow buttons and the Continue button only set a
+// cvar in retail data (the shell script consumed it); poll those
+// cvars here. Mission numbers from the .urc arrows: 1 boot camp,
+// 2 Pearl Harbor, 4 Makin, 5 Guadalcanal, 7 Tarawa, 97/10 summary
+// (above the highest mission), 99 back from summary to Tarawa.
+static void UI_PA_PollShellCvars(void)
+{
+    static const struct {
+        int         mission;
+        const char *statsMenu;
+        const char *medalsMenu;
+    } pages[] = {
+        {1,  "ShellStats_boot_nofade", "ShellMedals_Boot_nofade"},
+        {2,  "ShellStats_pearl",       "ShellMedals_Pearl"      },
+        {4,  "ShellStats_makin",       "ShellMedals_Makin"      },
+        {5,  "ShellStats_guadalcanal", "ShellMedals_Guadalcanal"},
+        {7,  "ShellStats_tarawa",      "ShellMedals_Tarawa"     },
+        {97, "ShellStats_summary",     "ShellMedals_Summary"    },
+        {10, "ShellStats_summary",     "ShellMedals_Summary"    },
+        {99, "ShellStats_tarawa",      "ShellMedals_Tarawa"     },
+    };
+    int i;
+    int mission;
+
+    if (!menuManager.FindMenu("shell_mainmenu")) {
+        return;
+    }
+
+    mission = Cvar_VariableIntegerValue("shell_next_stats_mission");
+    if (mission) {
+        Cvar_SetValue("shell_next_stats_mission", 0);
+        for (i = 0; i < (int)(sizeof(pages) / sizeof(pages[0])); i++) {
+            if (pages[i].mission == mission) {
+                UI_PA_RefreshShellProfile();
+                UI_PA_ShowShellSlotMenu(pages[i].statsMenu, "shellmenu_config");
+                Com_Printf("UI: Pacific Assault statistics page %d (%s)\n", mission, pages[i].statsMenu);
+                break;
+            }
+        }
+    }
+
+    mission = Cvar_VariableIntegerValue("shell_next_medal_mission");
+    if (mission) {
+        Cvar_SetValue("shell_next_medal_mission", 0);
+        for (i = 0; i < (int)(sizeof(pages) / sizeof(pages[0])); i++) {
+            if (pages[i].mission == mission) {
+                UI_PA_RefreshShellProfile();
+                UI_PA_ShowShellSlotMenu(pages[i].medalsMenu, "shellmenu_config");
+                Com_Printf("UI: Pacific Assault medals page %d (%s)\n", mission, pages[i].medalsMenu);
+                break;
+            }
+        }
+    }
+
+    if (Cvar_VariableIntegerValue("shell_load_next_map")) {
+        char        firstSave[MAX_QPATH];
+        const char *lastSave;
+        Cvar_SetValue("shell_load_next_map", 0);
+        lastSave = Cvar_VariableString("g_lastsave");
+        if (lastSave && *lastSave) {
+            Com_Printf("UI: Pacific Assault Continue -> loadlastgame (%s)\n", lastSave);
+            Cbuf_AddText("loadlastgame\n");
+        } else if (UI_PA_CountSaves(firstSave, sizeof(firstSave)) > 0 && firstSave[0]) {
+            Com_Printf("UI: Pacific Assault Continue -> loadgame %s\n", firstSave);
+            Cbuf_AddText(va("loadgame %s\n", firstSave));
+        } else {
+            Com_Printf("UI: Pacific Assault Continue pressed but no save exists\n");
+            UI_PA_RefreshShellProfile();
+        }
+    }
+}
+
 void UI_ChooseWelcome_f(void)
 {
-    Com_Printf("choosewelcome: Pacific Assault welcome screen not implemented yet\n");
+    UI_PA_RefreshShellProfile();
+    if (Cvar_VariableIntegerValue("ui_profile_created")) {
+        const char *name = Cvar_VariableString("ui_name");
+        Cvar_Set("ui_Welcome_message", va("Welcome back, %s", name && *name ? name : "Marine"));
+        // The MP welcome/setup screens are fullscreen menus, not
+        // shell slot panels: push them like the quit dialog.
+        // pa_mp_login (cl_pa_mp.cpp) shows the login page first:
+        // name-only by default (name_only_login 1), retail EA
+        // login page when name_only_login is 0.
+        // Direct call, not Cbuf: queued text would run after any
+        // commands already buffered behind choosewelcome.
+        {
+            extern void CL_PA_MP_Login(void);
+            CL_PA_MP_Login();
+        }
+        Com_Printf("choosewelcome: existing profile '%s', showing login page\n", name);
+    } else {
+        // First run: create the default profile from the player
+        // name and show the first-time setup (call sign) screen.
+        const char *name = Cvar_VariableString("ui_name");
+        if (!name || !*name) {
+            name = Cvar_VariableString("name");
+        }
+        if (!name || !*name || !Q_stricmpn(name, "UnnamedSoldier", 14)) {
+            name = "UnnamedSoldier";
+        }
+        Cvar_Set("ui_name", name);
+        Cvar_SetValue("ui_profile_created", 1);
+        Cvar_Set("ui_Welcome_message", va("Welcome, %s", name));
+        UI_PA_SaveShellProfile();
+        Cbuf_AddText("pushmenu mp_setup_initial\n");
+        Com_Printf("choosewelcome: created default profile '%s', showing mp_setup_initial\n", name);
+    }
 }
 
 void UI_SetUIName_f(void)
 {
-    Com_Printf("setuiname: Pacific Assault profile name not implemented yet\n");
+    // Retail stuffcommand passes no argument: copy the player name
+    // into the UI call-sign field. An explicit argument (console
+    // use) sets both, and persists via the archived cvars.
+    if (Cmd_Argc() > 1) {
+        Cvar_Set("ui_name", Cmd_Argv(1));
+        Cvar_Set("name", Cmd_Argv(1));
+        Cvar_SetValue("ui_profile_created", 1);
+    } else {
+        const char *name = Cvar_VariableString("name");
+        if (name && *name && Q_stricmpn(name, "UnnamedSoldier", 14) && !*Cvar_VariableString("ui_name")) {
+            Cvar_Set("ui_name", name);
+        }
+    }
+    UI_PA_SaveShellProfile();
+    Com_Printf("setuiname: profile name '%s'\n", Cvar_VariableString("ui_name"));
 }
 
 void UI_Difficulty_f(void)
@@ -3005,12 +3500,23 @@ void UI_Difficulty_f(void)
     }
     Cvar_SetValue("skill", skill);
     Cvar_Set("ui_difficulty", cmd);
+    UI_PA_SaveShellProfile();
     Com_Printf("%s: skill set to %d\n", cmd, skill);
 }
 
 void UI_NewCampaign_f(void)
 {
-    Com_Printf("newcampaign: Pacific Assault campaign start not implemented yet\n");
+    // Record campaign start in the profile; map launch itself is
+    // campaign work, not shell work.
+    UI_PA_LoadShellProfile();
+    if (Cvar_VariableIntegerValue("g_highestmission") < 1) {
+        Cvar_SetValue("g_highestmission", 1);
+    }
+    Cvar_SetValue("g_mission", 1);
+    Cvar_SetValue("g_missionlevel", 1);
+    UI_PA_SaveShellProfile();
+    UI_PA_RefreshShellProfile();
+    Com_Printf("newcampaign: profile reset to mission 1 (map launch not implemented yet)\n");
 }
 
 /*
@@ -5302,6 +5808,7 @@ void CL_ShutdownUI(void)
     Cmd_RemoveCommand("difficultyHard");
     Cmd_RemoveCommand("difficultyRealistic");
     Cmd_RemoveCommand("newcampaign");
+    Cmd_RemoveCommand("pa_saveprofile");
     Cmd_RemoveCommand("widgetcommand");
     Cmd_RemoveCommand("listmenus");
     Cmd_RemoveCommand("togglemenu");
@@ -5522,6 +6029,7 @@ void CL_InitializeUI(void)
     Cmd_AddCommand("difficultyHard", UI_Difficulty_f);
     Cmd_AddCommand("difficultyRealistic", UI_Difficulty_f);
     Cmd_AddCommand("newcampaign", UI_NewCampaign_f);
+    Cmd_AddCommand("pa_saveprofile", UI_PA_SaveProfile_f);
     Cmd_AddCommand("hidemenu", UI_HideMenu_f);
     Cmd_AddCommand("widgetcommand", UI_WidgetCommand_f);
     Cmd_AddCommand("globalwidgetcommand", UI_GlobalWidgetCommand_f);
@@ -5693,6 +6201,7 @@ void CL_InitializeUI(void)
                 "UI: Pacific Assault shell root 'shell_mainmenu' (%d widgets)\n",
                 mainmenu->m_itemlist.NumObjects()
             );
+            UI_PA_RefreshShellProfile();
         }
     }
 

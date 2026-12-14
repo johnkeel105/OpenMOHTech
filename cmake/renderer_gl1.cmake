@@ -61,7 +61,8 @@ if(USE_RENDERER_DLOPEN)
     # COMMON_SOURCES, so only the dlopen build adds them here.
     list(APPEND RENDERER_GL1_BINARY_SOURCES
         ${SOURCE_DIR}/renderergl1/pa_wld_shim.c
-        ${SOURCE_DIR}/renderergl1/pa_gr2_shim.c)
+        ${SOURCE_DIR}/renderergl1/pa_gr2_shim.c
+        ${SOURCE_DIR}/renderergl1/pa_xmat_shim.c)
     list(APPEND RENDERER_GL1_BINARY_SOURCES ${DYNAMIC_RENDERER_SOURCES})
 
     add_library(${RENDERER_GL1_BINARY} SHARED ${RENDERER_GL1_BINARY_SOURCES})
