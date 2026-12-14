@@ -491,6 +491,7 @@ void RE_RenderScene( const refdef_t *fd ) {
 	VectorCopy( fd->viewaxis[0], tr.refdef.viewaxis[0] );
 	VectorCopy( fd->viewaxis[1], tr.refdef.viewaxis[1] );
 	VectorCopy( fd->viewaxis[2], tr.refdef.viewaxis[2] );
+	R_PA_ApplyCamOverride();
 
 	tr.refdef.time = fd->time;
 	tr.refdef.rdflags = fd->rdflags;
@@ -595,12 +596,13 @@ void RE_RenderScene( const refdef_t *fd ) {
 	parms.fovX = tr.refdef.fov_x;
 	parms.fovY = tr.refdef.fov_y;
 
-	VectorCopy( fd->vieworg, parms.ori.origin );
-	VectorCopy( fd->viewaxis[0], parms.ori.axis[0] );
-	VectorCopy( fd->viewaxis[1], parms.ori.axis[1] );
-	VectorCopy( fd->viewaxis[2], parms.ori.axis[2] );
+	/* tr.refdef == fd unless r_pa_cam cheat override rewrote it */
+	VectorCopy( tr.refdef.vieworg, parms.ori.origin );
+	VectorCopy( tr.refdef.viewaxis[0], parms.ori.axis[0] );
+	VectorCopy( tr.refdef.viewaxis[1], parms.ori.axis[1] );
+	VectorCopy( tr.refdef.viewaxis[2], parms.ori.axis[2] );
 
-	VectorCopy( fd->vieworg, parms.pvsOrigin );
+	VectorCopy( tr.refdef.vieworg, parms.pvsOrigin );
 
 	// copy the farplane data
 	parms.farplane_distance = fd->farplane_distance;
@@ -610,6 +612,22 @@ void RE_RenderScene( const refdef_t *fd ) {
 	parms.farplane_color[2] = fd->farplane_color[2];
 	parms.farplane_cull = fd->farplane_cull;
 	parms.renderTerrain = fd->renderTerrain;
+
+	/* AA maps: R_PA_WorldActive false, untouched.  Fog colour
+	   itself is NOT warm-graded: it must match the ungraded
+	   sky horizon band (authored identical in data). */
+	if ( R_PA_WorldActive() ) {
+		/* PA worldspawn farplane_color is 0..255 ("163 177 188"),
+		   AA authored 0..1: unnormalized it fogs everything
+		   white.  Normalize PA-range values. */
+		if ( parms.farplane_color[0] > 1.0f ||
+			 parms.farplane_color[1] > 1.0f ||
+			 parms.farplane_color[2] > 1.0f ) {
+			parms.farplane_color[0] /= 255.0f;
+			parms.farplane_color[1] /= 255.0f;
+			parms.farplane_color[2] /= 255.0f;
+		}
+	}
 
 	tr.refdef.skybox_farplane = fd->skybox_farplane;
 	tr.refdef.render_terrain = parms.renderTerrain;

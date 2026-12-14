@@ -6,12 +6,19 @@ used, for what, and whether it is reference-only or part of the shipped
 work. Update this file in the same change that adds a tool. Name the tool
 next to any count or claim it produced. Planned tools are listed as planned.
 
-## Ours (written for this project, in `tools/`)
+## Ours (written for this project)
 - `tools/dxt_pak.py`, `tools/snd_pak.py` — pak helpers; `tools/vita-bench/` — Vita benchmark.
-- Pacific Assault work (in progress, not yet in this repo): clean-room REZ
-  lister/decoder (`rez_list.py`, `rez_decompress.py`, verified 2026-12-13
-  against pak0.rez: 2,840/2,840 entries) and the function ledger — move
-  their entries here when they land in the repo.
+- Pacific Assault support in the engine itself (clean-room, shipped):
+  MOPA `.rez` mount with LZSS/RLE decompression (`code/qcommon/files.cpp`),
+  `.wld`/`.lum` world parser (`code/qcommon/pa_wld.c`), Granny `.gr2`
+  static loader incl. clean-room Oodle1 section decompression
+  (`code/qcommon/pa_gr2.c`), PA world renderer draw, terrain/water,
+  shell menu UI/camera and shell audio (`code/renderergl1/tr_pa_world.c`,
+  `code/uilib/`, `code/client/`).
+- Study tools (not shipped): clean-room REZ lister/decoder
+  (`rez_list.py`, `rez_decompress.py`, verified 2026-12-13 against
+  pak0.rez: 2,840/2,840 entries), `.gr2`/`.xmat`/`.ter` dumpers, and the
+  function/system ledger.
 
 ## Reference / research (studied, not copied, not shipped)
 - OpenMoHAA upstream — the foundation this fork diffs against; Pacific
@@ -19,14 +26,25 @@ next to any count or claim it produced. Planned tools are listed as planned.
 - QuickBMS `mohlzss`/`mohrle` and the published Medal of Honor Heroes .rez
   script — reference confirming the compression family only; the REZ
   decoder was derived from known-plaintext files, not copied.
+- opengr2 (Rust, MIT) — clean structural reference for the `.gr2` format;
+  Oodle1 decoder reimplemented from MIT-licensed sources (blendergranny
+  lineage), attributed in `code/qcommon/pa_gr2.c`.
+- Quake3e (GPL-2.0) — Vulkan renderer surveyed as reference/interim
+  option; scaffold only (`BUILD_RENDERER_VULKAN`, off by default).
+  Long-term renderer target is SDL_GPU (SDL3); GL1 remains the baseline
+  and PS Vita path.
 - vita-porting-guide `docs/decompilation.md` — workflow; OpenLT
   `docs/function-counts.md` — ledger/counting method.
 - MOHAACL — later cross-check for Pacific Assault config/settings behaviour.
 - `mohpa_setup.exe` — studied for its options only; not ported, settings
   fold into OpenMOHTech config.
+- Retail Pacific Assault binaries/data — behaviour and format study only;
+  no decompiled EA code, retail data stays untouched and user-supplied.
 
 ## Build / analysis
-- CMake/Ninja, SDL2, OpenAL (Release build verified headless 2026-12-13);
-  PS Vita port (see `VITA.md`, `docs/PORTING-VITA.md`).
-- Planned: Ghidra census of `mohpa.exe`/`mohpa_hag.dll`, PE inventory,
-  reference captures — list as planned until run, then record counts here.
+- CMake/Ninja, SDL2, OpenAL Soft (Release build verified headless
+  2026-12-13/14); PS Vita port (see `VITA.md`, `docs/PORTING-VITA.md`).
+- Headless verification: Xvfb + software GL (llvmpipe), ffmpeg x11grab
+  screenshots, OpenAL Soft wave-file capture for shell audio.
+- Planned: Ghidra census of `mohpa.exe`/`mohpa_hag.dll` for targeted
+  clean-room reimplementation where data/scripts don't carry behaviour.

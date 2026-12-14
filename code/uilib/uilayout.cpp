@@ -139,8 +139,26 @@ void UILayout::ProcessCommands(bool bFullLoad)
                 cl += newname;
                 cls = getClass(cl);
                 if (!cls) {
-                    Com_Printf("Failed to find resource type '%s'\n", token);
-                    break;
+                    // Pacific Assault .urc files use widget classes this
+                    // codebase does not have (PasswordField, ModInfoBox...).
+                    // Skip the one widget block and keep loading the menu
+                    // instead of abandoning the whole file.
+                    Com_Printf("UI: skipping unknown resource type '%s'\n", token);
+                    int depth = 0;
+                    while (m_script->TokenAvailable(true)) {
+                        const char *skip = m_script->GetToken(true);
+                        if (!strcmp(skip, "{")) {
+                            depth++;
+                        } else if (!strcmp(skip, "}")) {
+                            depth--;
+                            if (depth <= 0) {
+                                break;
+                            }
+                        } else if (depth == 0 && !strcmp(skip, "end.")) {
+                            break;
+                        }
+                    }
+                    continue;
                 }
 
                 widget = (UIWidget *)cls->newInstance();

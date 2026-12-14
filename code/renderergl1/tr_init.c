@@ -1524,6 +1524,9 @@ void R_Register( void )
 	r_drawentities = ri.Cvar_Get("r_drawentities", "1", CVAR_CHEAT);
 	r_drawentitypoly = ri.Cvar_Get("r_drawentitypoly", "1", CVAR_CHEAT);
 	r_drawstaticmodels = ri.Cvar_Get("r_drawstaticmodels", "1", CVAR_CHEAT);
+	r_drawpaworld = ri.Cvar_Get("r_drawpaworld", "1", CVAR_CHEAT);
+	r_pa_debugground = ri.Cvar_Get("r_pa_debugground", "1", CVAR_CHEAT);
+	r_pa_cam = ri.Cvar_Get("r_pa_cam", "", CVAR_CHEAT);
 	r_drawstaticmodelpoly = ri.Cvar_Get("r_drawstaticmodelpoly", "1", CVAR_CHEAT);
 	r_drawbrushes = ri.Cvar_Get("r_drawbrushes", "1", CVAR_CHEAT);
 	r_drawbrushmodels = ri.Cvar_Get("r_drawbrushmodels", "1", CVAR_CHEAT);	

@@ -25,6 +25,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "client.h"
 #include "../server/server.h"
 #include "snd_codec.h"
+#include "../qcommon/alias.h"
 
 #ifdef __vita__
 #    include <psp2/kernel/threadmgr.h>
@@ -3634,14 +3635,14 @@ MUSIC_LoadSoundtrackFile
 qboolean MUSIC_LoadSoundtrackFile(const char *filename)
 {
     song_t *psong = NULL;
-    char    args[MAX_MUSIC_SONGS][MAX_RES_NAME];
+    char    args[MAX_MUSIC_SONGS][MAX_SOUND_NAME];
     int     numargs;
     char    com_token[MAX_STRING_CHARS];
     char    alias[128];
     char    file[128];
     char    load_path[128];
     char   *buffer;
-    char    path[MAX_RES_NAME];
+    char    path[MAX_SOUND_NAME];
     int     i;
     byte   *data;
 
@@ -3671,9 +3672,9 @@ qboolean MUSIC_LoadSoundtrackFile(const char *filename)
             break;
         }
 
-        if (strlen(com_token) >= MAX_RES_NAME) {
+        if (strlen(com_token) >= MAX_SOUND_NAME) {
             Com_Printf("MUSIC_LoadSoundtrackFile: argument too long, truncating in %s\n", path);
-            com_token[MAX_RES_NAME - 1] = 0;
+            com_token[MAX_SOUND_NAME - 1] = 0;
         }
 
         numargs = 1;
@@ -3685,9 +3686,9 @@ qboolean MUSIC_LoadSoundtrackFile(const char *filename)
                 break;
             }
 
-            if (strlen(com_token) >= MAX_RES_NAME) {
+            if (strlen(com_token) >= MAX_SOUND_NAME) {
                 Com_Printf("MUSIC_LoadSoundtrackFile: argument too long, truncating in %s\n", path);
-                com_token[MAX_RES_NAME - 1] = 0;
+                com_token[MAX_SOUND_NAME - 1] = 0;
             }
 
             Q_strncpyz(args[numargs], com_token, sizeof(args[numargs]));
@@ -3800,6 +3801,258 @@ qboolean MUSIC_Loaded()
     return music_loaded;
 }
 
+
+/*
+==============
+PA shell audio
+
+Pacific Assault's menu tent gets its sound from Morpheus scripts
+that do not run yet in OpenMOHTech: Shell_Start.scr sets
+level.music and execs global/ambient.scr (soundtrack
+music/<shell>.mus + forcemusic normal), global/ambience.scr
+spawns positional loops (shell_waves at the shoreline, rain set
+on Makin), and shell/shell_global.scr::PlayRadio chains radio
+tracks from shell/shell_radio_playlist.scr (intro -> short ->
+long, waittill sounddone between). Mirroring the renderer-side
+PA_ShellCamera precedent, this reimplements that behaviour
+client-side from the same authored data until Morpheus shell
+scripts execute; remove it then to avoid double ambience.
+s_pa_shellaudio 0 disables. Allied Assault maps never match the
+shell table, so AA audio is untouched.
+==============
+*/
+typedef struct {
+    const char *alias;
+    vec3_t      origin;
+} pa_shell_loop_t;
+
+typedef struct {
+    const char       *map;
+    const char       *soundtrack;
+    pa_shell_loop_t   loops[5];
+    int               num_loops;
+} pa_shell_audio_t;
+
+// Origins verbatim from global/ambience.scr (pak0).
+static const pa_shell_audio_t pa_shell_audio_table[] = {
+    {"shell_start",       "music/shell_start.mus",       {{"shell_waves", {2316, -1119, 471.4f}}}, 1},
+    {"shell_pearl",       "music/shell_pearl.mus",       {{"shell_waves", {2226, -1108, 496}}},    1},
+    {"shell_guadalcanal", "music/shell_guadalcanal.mus", {{"shell_waves", {2293, -1105, 471.5f}}}, 1},
+    {"shell_tarawa",      "music/shell_tarawa.mus",      {{"shell_waves", {2286, -1098, 472}}},    1},
+    {"shell_makin",
+     "music/shell_makin.mus",
+     {{"shell_tent_rain", {2546, -1159, 550}},
+      {"shell_metal_rain", {2377, -1073, 471}},
+      {"shell_dirt_rain", {2375, -1096, 471}},
+      {"shell_storm_wind", {2375, -1096, 471}},
+      {"shell_drips", {2516, -1231, 471}}},
+     5},
+};
+
+static char            pa_shell_active_map[64];
+static sfxHandle_t     pa_shell_loop_handles[5];
+static float           pa_shell_loop_volume[5];
+static float           pa_shell_loop_mindist[5];
+static float           pa_shell_loop_maxdist[5];
+static float           pa_shell_loop_pitch[5];
+static int             pa_shell_radio_stage; // 0 intro, 1 short, 2 long speech, 3 long music
+static int             pa_shell_radio_start_time;
+static qboolean        pa_shell_radio_disabled;
+
+static qboolean PA_ShellAudio_PlayRadioTrack(void)
+{
+    char            alias_name[64];
+    const char     *mission;
+    const char     *level;
+    const char     *file;
+    AliasListNode_t *node = NULL;
+    sfxHandle_t     handle;
+
+    // PlayRadio picks by campaign progress (level.lastMission /
+    // lastLevel); until profiles land, g_mission/g_missionlevel
+    // carry the same values the shell script sets (1 / 1).
+    mission = Cvar_Get("g_mission", "1", 0)->string;
+    level   = Cvar_Get("g_missionlevel", "1", 0)->string;
+    if (!mission[0] || !Q_stricmp(mission, "0")) {
+        mission = "1";
+    }
+    if (!level[0] || !Q_stricmp(level, "0")) {
+        level = "1";
+    }
+
+    switch (pa_shell_radio_stage) {
+    case 0:
+        Com_sprintf(alias_name, sizeof(alias_name), "%s_%s_radio_intro0%d", mission, level, (rand() % 2) + 1);
+        break;
+    case 1:
+        Com_sprintf(alias_name, sizeof(alias_name), "%s_%s_radio_short0%d", mission, level, (rand() % 2) + 1);
+        break;
+    case 2:
+        // Playlist label <m>_<l>_radio_long01 plays the speech
+        // alias, then long_music01 (shell_radio_playlist.scr).
+        Com_sprintf(alias_name, sizeof(alias_name), "%s_%s_radio_long_speech01", mission, level);
+        break;
+    default:
+        Com_sprintf(alias_name, sizeof(alias_name), "%s_%s_radio_long_music01", mission, level);
+        break;
+    }
+
+    file = Alias_FindRandom(alias_name, &node);
+    if (!file || !node) {
+        Com_Printf("PA shell audio: radio alias %s not defined, radio disabled\n", alias_name);
+        pa_shell_radio_disabled = qtrue;
+        return qfalse;
+    }
+
+    handle = S_RegisterSound(file, node->streamed, qtrue);
+    if (!handle) {
+        Com_Printf("PA shell audio: radio file %s failed to load, radio disabled\n", file);
+        pa_shell_radio_disabled = qtrue;
+        return qfalse;
+    }
+
+    // Retail plays radio from $singleplayer_cam_pos_1 on the
+    // alias's local channel (StopRadio: stopsound 5 = CHAN_LOCAL);
+    // local/non-positional here until shell entities are client
+    // visible. Volume/pitch/distances from the alias definition.
+    S_StartSound(
+        NULL,
+        s_iListenerNumber,
+        CHAN_LOCAL,
+        handle,
+        node->volume,
+        node->dist,
+        node->pitch,
+        node->maxDist,
+        node->streamed
+    );
+    pa_shell_radio_start_time = cls.realtime;
+    Com_Printf("PA shell audio: radio track %s (%s)\n", alias_name, file);
+    return qtrue;
+}
+
+static qboolean PA_ShellAudio_RadioPlaying(void)
+{
+    int i;
+
+    for (i = 0; i < MAX_SOUNDSYSTEM_CHANNELS; i++) {
+        openal_channel *channel = openal.channel[i];
+
+        if (channel && channel->iEntNum == s_iListenerNumber && channel->iEntChannel == CHAN_LOCAL
+            && channel->is_playing()) {
+            return qtrue;
+        }
+    }
+    return qfalse;
+}
+
+static void PA_ShellAudio_Update(void)
+{
+    static cvar_t            *s_pa_shellaudio;
+    char                      mapname[64];
+    const char               *base;
+    const pa_shell_audio_t   *shell = NULL;
+    size_t                    i;
+    int                       j;
+
+    if (!s_pa_shellaudio) {
+        s_pa_shellaudio = Cvar_Get("s_pa_shellaudio", "1", 0);
+    }
+    if (!s_pa_shellaudio->integer || clc.state != CA_ACTIVE) {
+        return;
+    }
+
+    base = COM_SkipPath(cl.mapname);
+    Q_strncpyz(mapname, base, sizeof(mapname));
+    COM_StripExtension(mapname, mapname, sizeof(mapname));
+
+    for (i = 0; i < ARRAY_LEN(pa_shell_audio_table); i++) {
+        if (!Q_stricmp(mapname, pa_shell_audio_table[i].map)) {
+            shell = &pa_shell_audio_table[i];
+            break;
+        }
+    }
+
+    if (!shell) {
+        if (pa_shell_active_map[0]) {
+            S_StopSound(s_iListenerNumber, CHAN_LOCAL);
+            pa_shell_active_map[0] = 0;
+        }
+        return;
+    }
+
+    if (Q_stricmp(pa_shell_active_map, shell->map)) {
+        Q_strncpyz(pa_shell_active_map, shell->map, sizeof(pa_shell_active_map));
+        pa_shell_radio_stage    = 0;
+        pa_shell_radio_disabled = qfalse;
+
+        // Ambience: ambient.scr soundtrack + forcemusic normal.
+        // Once per shell entry; if Morpheus later sets its own
+        // soundtrack via CS_MUSIC it replaces this.
+        if (Q_stricmp(current_soundtrack, shell->soundtrack)) {
+            MUSIC_NewSoundtrack(shell->soundtrack);
+        }
+        MUSIC_UpdateMood(mood_normal, mood_normal);
+        Com_Printf("PA shell audio: %s ambience %s\n", shell->map, shell->soundtrack);
+
+        // Positional loops: resolve alias definitions once.
+        for (j = 0; j < 5; j++) {
+            pa_shell_loop_handles[j] = 0;
+        }
+        for (j = 0; j < shell->num_loops; j++) {
+            AliasListNode_t *node = NULL;
+            const char      *file = Alias_FindRandom(shell->loops[j].alias, &node);
+
+            if (!file || !node) {
+                Com_Printf("PA shell audio: loop alias %s not defined\n", shell->loops[j].alias);
+                continue;
+            }
+            pa_shell_loop_handles[j] = S_RegisterSound(file, node->streamed, qtrue);
+            pa_shell_loop_volume[j]  = node->volume;
+            pa_shell_loop_mindist[j] = node->dist;
+            pa_shell_loop_maxdist[j] = node->maxDist;
+            pa_shell_loop_pitch[j]   = node->pitch;
+            Com_Printf(
+                "PA shell audio: loop %s (%s) at %.0f %.0f %.0f\n",
+                shell->loops[j].alias,
+                file,
+                shell->loops[j].origin[0],
+                shell->loops[j].origin[1],
+                shell->loops[j].origin[2]
+            );
+        }
+
+        if (Cvar_Get("shell_playradio", "1", 0)->integer) {
+            PA_ShellAudio_PlayRadioTrack();
+        } else {
+            pa_shell_radio_disabled = qtrue;
+        }
+    }
+
+    // Looping sounds must be re-added every frame to stay alive.
+    for (j = 0; j < shell->num_loops; j++) {
+        if (pa_shell_loop_handles[j]) {
+            S_AddLoopingSound(
+                shell->loops[j].origin,
+                vec_zero,
+                pa_shell_loop_handles[j],
+                pa_shell_loop_volume[j],
+                pa_shell_loop_mindist[j],
+                pa_shell_loop_maxdist[j],
+                pa_shell_loop_pitch[j],
+                0
+            );
+        }
+    }
+
+    // Radio chain: intro -> short -> long -> short ... (PlayRadio).
+    if (!pa_shell_radio_disabled && Cvar_Get("shell_playradio", "1", 0)->integer
+        && cls.realtime - pa_shell_radio_start_time > 1000 && !PA_ShellAudio_RadioPlaying()) {
+        pa_shell_radio_stage = pa_shell_radio_stage >= 3 ? 1 : pa_shell_radio_stage + 1;
+        PA_ShellAudio_PlayRadioTrack();
+    }
+}
+
 /*
 ==============
 Music_Update
@@ -3812,6 +4065,8 @@ void Music_Update()
     if (!s_bSoundStarted) {
         return;
     }
+
+    PA_ShellAudio_Update();
 
     if (!music_active) {
         return;

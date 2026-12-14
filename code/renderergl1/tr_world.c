@@ -450,6 +450,12 @@ static void R_AddWorldSurface( msurface_t *surf, int dlightBits ) {
 	//}
 
 	surf->viewCount = tr.viewCount;
+	/* Pacific BSP is a collision skeleton: clip/notexture
+	   surfaces are nodraw in retail and otherwise cover the
+	   .ter terrain / ocean with a white plane. */
+	if ( R_PA_WorldActive() ) {
+		return;
+	}
 	// FIXME: bmodel fog?
 
 	// try to cull before dlighting or adding
@@ -912,6 +918,7 @@ void R_AddWorldSurfaces (void) {
 		R_AddStaticModelSurfaces();
 		VP_END( VP_STATIC, vpStatic );
 	}
+	R_AddPAWorldSurfaces();
 
 	if (g_bInfostaticmodels) {
 		g_bInfostaticmodels = 0;

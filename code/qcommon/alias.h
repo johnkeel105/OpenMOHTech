@@ -57,6 +57,12 @@ typedef struct AliasListNode_s {
     float    maxDist;
     int      channel;
     int      streamed;
+    // Pacific Assault ubersound: "Mult <weight> <rand> <delay>" sets
+    // weight (above) plus these, and a trailing ducking/noducking
+    // token marks sounds that duck the music/ambience bus.
+    float    mult_rand;
+    float    mult_delay;
+    qboolean ducking;
     qboolean forcesubtitle;
     char    *subtitle;
 } AliasListNode_t;
@@ -67,8 +73,8 @@ typedef struct AliasList_s {
     int               num_in_list;
     AliasListNode_t **sorted_list;
     AliasListNode_t  *data_list;
-    // Lazily-built hash index (by alias_name) for O(1) dup detection on
-    // insert. NULL until the list grows past ALIAS_HASH_THRESHOLD, so the
+    // Lazily-built hash index (by alias_name). NULL until the list
+    // grows past ALIAS_HASH_THRESHOLD, so the
     // many tiny per-tiki lists stay zero-overhead; only big lists like the
     // global ubersound table (thousands of entries) build one. hash_size
     // is the bucket count (power of two), hash_mask = hash_size - 1.

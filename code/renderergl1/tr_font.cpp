@@ -822,6 +822,12 @@ fontheader_t* R_LoadFont(const char* name) {
                     break;
                 }
             }
+            else if (!token[0])
+            {
+                // Pacific Assault RitFontList files end after CharTable;
+                // the empty EOF token is not a format error.
+                break;
+            }
             else
             {
                 ri.Printf(PRINT_WARNING, "LoadFont: Bad Token %s\n", name);
@@ -908,6 +914,12 @@ void R_LoadFontShader(fontheader_sgl_t* font)
             {
                 fontshader->unfoggedStages[0]->rgbGen = CGEN_GLOBAL_COLOR;
                 fontshader->unfoggedStages[0]->alphaGen = AGEN_GLOBAL_ALPHA;
+                // The fast-path iterator was chosen for the shader's
+                // original rgbGen; Pacific Assault has no font shader
+                // script, so the default lighting-grid rgbGen selected
+                // the vertex-lit iterator, which dereferences the 3D
+                // lighting sphere that does not exist for 2D text.
+                fontshader->optimalStageIteratorFunc = RB_StageIteratorGeneric;
             }
         }
 

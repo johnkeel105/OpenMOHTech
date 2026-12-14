@@ -312,11 +312,12 @@ void UILabel::Draw(void)
         float nr, ng, nb;
         float alpha;
 
-        nr = m_foreground_color.r;
-        ng = m_foreground_color.g;
-        nb = m_foreground_color.b;
+        UColor titleColor = getTitleColor();
+        nr = titleColor.r;
+        ng = titleColor.g;
+        nb = titleColor.b;
 
-        m_font->setColor(UColor(nr, ng, nb, m_foreground_color.a * m_local_alpha));
+        m_font->setColor(UColor(nr, ng, nb, titleColor.a * m_local_alpha));
 
         if (m_bOutlinedText) {
             // print the text
@@ -427,5 +428,91 @@ void UILabel::ProcessSounds()
         default:
             break;
         }
+    }
+}
+
+CLASS_DECLARATION(UILabel, UILabelWordWrap, NULL) {
+    {NULL, NULL}
+};
+
+UILabelWordWrap::UILabelWordWrap() {}
+
+void UILabelWordWrap::Draw(void)
+{
+    const char *string;
+
+    if (m_cvarname.length()) {
+        string = uii.Cvar_GetString(m_cvarname, "");
+    } else if (label.length()) {
+        string = label;
+    } else {
+        string = m_title;
+    }
+
+    if (!string || !*string) {
+        return;
+    }
+
+    if (!(m_flags & WF_DONTLOCALIZE)) {
+        string = Sys_LV_CL_ConvertString(string);
+    }
+
+    const float *scale    = getVirtualScale();
+    float        maxWidth = m_frame.size.width / (scale[0] > 0 ? scale[0] : 1.0f);
+    float        lineH    = m_font->getHeight(" ", -1);
+    if (lineH <= 0) {
+        lineH = 12;
+    }
+
+    UColor color = getTitleColor();
+    m_font->setColor(UColor(color.r, color.g, color.b, color.a * m_local_alpha));
+
+    // Greedy word wrap; explicit newlines are honored.
+    str         line;
+    const char *p = string;
+    float       y = 0;
+    while (true) {
+        // next word (or newline / end)
+        while (*p == ' ') {
+            p++;
+        }
+        bool  eol = (*p == '\n' || *p == '\0');
+        const char *wordStart = p;
+        while (*p && *p != ' ' && *p != '\n') {
+            p++;
+        }
+        str word(wordStart, p - wordStart);
+
+        if (!eol && line.length()) {
+            str trial = line + " " + word;
+            if (m_font->getWidth(trial, -1) > maxWidth) {
+                UIRect2D rect(0, y * scale[1], m_frame.size.width, lineH * scale[1]);
+                m_font->PrintJustified(
+                    rect, m_iFontAlignmentHorizontal, FONT_JUSTVERT_TOP, line, scale
+                );
+                y += lineH;
+                line = word;
+                continue;
+            }
+            line = trial;
+            continue;
+        }
+
+        if (!eol) {
+            line = word;
+            continue;
+        }
+
+        // flush
+        if (line.length()) {
+            UIRect2D rect(0, y * scale[1], m_frame.size.width, lineH * scale[1]);
+            m_font->PrintJustified(rect, m_iFontAlignmentHorizontal, FONT_JUSTVERT_TOP, line, scale);
+            y += lineH;
+            line = "";
+        }
+        if (*p == '\0') {
+            break;
+        }
+        p++; // skip newline
     }
 }

@@ -357,6 +357,8 @@ typedef struct {
 
 #define BSP_IDENT	(('5'<<24)+('1'<<16)+('0'<<8)+'2')
 		// little-endian "2015"
+#define BSP_IDENT_EALA	(('A'<<24)+('L'<<16)+('A'<<8)+'E')
+		// little-endian "EALA" (Pacific Assault, BSP version 21)
 
 #define BSP_BETA_VERSION	17	// Beta Allied Assault
 #define BSP_MIN_VERSION		17	// Beta Allied Assault

@@ -248,6 +248,42 @@ Event EV_Layout_PressedShader
     "Set the shader to on the background of the widget when it is pressed in"
 );
 
+Event EV_Layout_SelectedShader
+(
+    "selectedshader",
+    EV_DEFAULT,
+    "s",
+    "shaderName",
+    "Pacific Assault: shader drawn while this widget is the selected one in its menu"
+);
+
+Event EV_Layout_FGHighlightColor
+(
+    "fghighlightcolor",
+    EV_DEFAULT,
+    "ffff",
+    "red green blue alpha",
+    "Pacific Assault: title color while hovered or selected"
+);
+
+Event EV_Layout_VirtualDim
+(
+    "virtualdim",
+    EV_DEFAULT,
+    "ff",
+    "width height",
+    "Pacific Assault: virtual resolution this widget was authored at (1024x768); default is 640x480"
+);
+
+Event EV_Widget_DisabledCvar
+(
+    "disabledcvar",
+    EV_DEFAULT,
+    "s",
+    "cvar_name",
+    "Pacific Assault: widget is disabled while this cvar is nonzero"
+);
+
 Event EV_Layout_FadeIn
 (
     "fadein",
@@ -481,6 +517,10 @@ CLASS_DECLARATION(USignal, UIWidget, NULL) {
     {&EV_Layout_TileShader,         &UIWidget::LayoutTileShader        },
     {&EV_Layout_HoverShader,        &UIWidget::LayoutHoverShader       },
     {&EV_Layout_PressedShader,      &UIWidget::LayoutPressedShader     },
+    {&EV_Layout_SelectedShader,     &UIWidget::LayoutSelectedShader    },
+    {&EV_Layout_FGHighlightColor,   &UIWidget::LayoutFgHighlightColor  },
+    {&EV_Layout_VirtualDim,         &UIWidget::LayoutVirtualDim        },
+    {&EV_Widget_DisabledCvar,       &UIWidget::SetDisabledCvar         },
     {&EV_Layout_FadeIn,             &UIWidget::LayoutFadeIn            },
     {&EV_Layout_StopSound,          &UIWidget::LayoutStopSound         },
     {&EV_Layout_ClickSound,         &UIWidget::LayoutClickSound        },
@@ -678,6 +718,15 @@ UIWidget::UIWidget()
     m_pressedmaterial          = NULL;
     m_hovermaterial_active     = false;
     m_pressedmaterial_active   = false;
+    m_selectedmaterial         = NULL;
+    m_selected                 = false;
+    m_fghighlight_color        = UColor(1.0f, 1.0f, 0.0f, 1.0f);
+    m_has_fghighlight          = false;
+    m_disabledCvar             = "";
+    m_virtualDim[0]            = 0;
+    m_virtualDim[1]            = 0;
+    m_childVirtualDim[0]       = 0;
+    m_childVirtualDim[1]       = 0;
     m_direction                = D_NONE;
     m_fadetime                 = 0.0f;
     m_alpha                    = 1.0f;
@@ -793,7 +842,8 @@ void UIWidget::PropogateCoordinateSystem(void)
         m_clippedorigin.y   = -m_origin.y;
     }
 
-    if (m_parent && !(m_flags & WF_DIRECTED)) {
+    if (m_parent && !(m_flags & WF_DIRECTED) && m_virtualDim[0] <= 0
+        && m_parent->m_childVirtualDim[0] <= 0) {
         if (m_parent->m_clippedframe.pos.x > m_clippedframe.pos.x) {
             m_clippedframe.size.width -= (m_parent->m_clippedframe.pos.x - m_clippedframe.pos.x);
 
@@ -883,7 +933,10 @@ void UIWidget::FrameInitialized(void)
 
 void UIWidget::DrawTitle(float x, float y)
 {
-    m_font->setColor(m_foreground_color);
+    if (!m_font) {
+        return;
+    }
+    m_font->setColor(getTitleColor());
     m_font->Print(x, y, Sys_LV_CL_ConvertString(m_title), -1, getVirtualScale());
 }
 
@@ -1320,6 +1373,61 @@ void UIWidget::LayoutPressedShader(Event *ev)
     setPressedMaterial(uWinMan.RegisterShader(ev->GetString(1)));
 }
 
+void UIWidget::LayoutSelectedShader(Event *ev)
+{
+    setSelectedMaterial(uWinMan.RegisterShader(ev->GetString(1)));
+}
+
+void UIWidget::LayoutFgHighlightColor(Event *ev)
+{
+    m_fghighlight_color = UColor(ev->GetFloat(1), ev->GetFloat(2), ev->GetFloat(3), ev->GetFloat(4));
+    m_has_fghighlight   = true;
+}
+
+void UIWidget::LayoutVirtualDim(Event *ev)
+{
+    m_virtualDim[0] = ev->GetFloat(1);
+    m_virtualDim[1] = ev->GetFloat(2);
+    if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
+        m_bVirtual = true;
+        // Siblings that omit virtualdim inherit the container's authored
+        // resolution; the container itself keeps the 640x480 scale its
+        // own rect was authored in.
+        if (m_parent) {
+            m_parent->m_childVirtualDim[0] = m_virtualDim[0];
+            m_parent->m_childVirtualDim[1] = m_virtualDim[1];
+        }
+    }
+}
+
+void UIWidget::SetDisabledCvar(Event *ev)
+{
+    m_disabledCvar = ev->GetString(1);
+}
+
+void UIWidget::setSelectedMaterial(UIReggedMaterial *mat)
+{
+    m_selectedmaterial = mat;
+}
+
+void UIWidget::setSelected(bool selected)
+{
+    m_selected = selected;
+}
+
+bool UIWidget::isSelected(void)
+{
+    return m_selected;
+}
+
+UColor UIWidget::getTitleColor(void)
+{
+    if (m_has_fghighlight && (m_hovermaterial_active || m_selected)) {
+        return m_fghighlight_color;
+    }
+    return m_foreground_color;
+}
+
 void UIWidget::LayoutFadeIn(Event *ev)
 {
     m_fadetime = ev->GetFloat(1);
@@ -1631,6 +1739,19 @@ void UIWidget::Disable(void)
 
 bool UIWidget::isEnabled(void)
 {
+    if (m_disabledCvar.length()) {
+        // Pacific Assault inverse of enabledcvar (Continue/New Game pair)
+        bool disabled;
+        if (m_disabledCvar[0] == '!') {
+            disabled = !UI_GetCvarInt(m_disabledCvar.c_str() + 1, 0);
+        } else {
+            disabled = UI_GetCvarInt(m_disabledCvar.c_str(), 0) != 0;
+        }
+        if (disabled) {
+            return false;
+        }
+    }
+
     if (!strcmp(m_enabledCvar.c_str(), "")) {
         return m_enabled;
     }
@@ -1991,6 +2112,10 @@ void UIWidget::Display(const UIRect2D& drawframe, float parent_alpha)
     } else if (m_hovermaterial_active && m_hovermaterial != NULL) {
         uii.Rend_DrawPicStretched(
             0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, m_hovermaterial->GetMaterial()
+        );
+    } else if (m_selected && m_selectedmaterial != NULL) {
+        uii.Rend_DrawPicStretched(
+            0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, m_selectedmaterial->GetMaterial()
         );
     }
 
@@ -2496,6 +2621,12 @@ void UIWidget::SetVirtualScale(vec2_t out)
 
         out[0] = uid.vidWidth / minWidth * m_scaleCvar->value;
         out[1] = uid.vidHeight / minHeight * m_scaleCvar->value;
+    } else if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
+        out[0] = uid.vidWidth / m_virtualDim[0];
+        out[1] = uid.vidHeight / m_virtualDim[1];
+    } else if (m_parent && m_parent->m_childVirtualDim[0] > 0 && m_parent->m_childVirtualDim[1] > 0) {
+        out[0] = uid.vidWidth / m_parent->m_childVirtualDim[0];
+        out[1] = uid.vidHeight / m_parent->m_childVirtualDim[1];
     } else {
         out[0] = uid.vidWidth / 640.0;
         out[1] = uid.vidHeight / 480.0;

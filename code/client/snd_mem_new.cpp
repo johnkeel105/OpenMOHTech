@@ -470,7 +470,7 @@ qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean fo
 {
     int          size;
     fileHandle_t file_handle;
-    char         tempName[MAX_RES_NAME + 1];
+    char         tempName[MAX_SOUND_NAME + 1];
     int          realKhz;
 
     sfx->buffer = 0;

@@ -145,7 +145,7 @@ public:
 
 struct openal_channel_two_d_stream : public openal_channel {
 private:
-    char         fileName[64];
+    char         fileName[MAX_SOUND_NAME];
     void        *streamHandle;
     unsigned int buffers[MAX_STREAM_BUFFERS];
     unsigned int currentBuf;

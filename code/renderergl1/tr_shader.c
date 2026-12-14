@@ -3923,12 +3923,139 @@ static void CreateInternalShaders( void ) {
     currentShader = FindShaderText(shader.name);
 	FinishShader();
 
+    // Pacific flat vertex-color shader (tr_pa_world.c pass 1)
+    Q_strncpyz(shader.name, "<pa_flat>", sizeof(shader.name));
+    shader.sort = SS_OPAQUE;
+    shader.lightmapIndex = LIGHTMAP_NONE;
+    unfoggedStages[0].bundle[0].image[0] = tr.whiteImage;
+    unfoggedStages[0].active = qtrue;
+    unfoggedStages[0].stateBits = GLS_DEFAULT;
+    unfoggedStages[0].rgbGen = CGEN_VERTEX;
+    unfoggedStages[0].alphaGen = AGEN_VERTEX;
+    currentShader = FindShaderText(shader.name);
+	tr.paFlatShader = FinishShader();
+    unfoggedStages[0].rgbGen = 0;
+    unfoggedStages[0].alphaGen = 0;
+
 	// shadow shader is just a marker
 	Q_strncpyz( shader.name, "<stencil shadow>", sizeof( shader.name ) );
     shader.sort = SS_STENCIL_SHADOW;
     shader.lightmapIndex = LIGHTMAP_NONE;
 	currentShader = FindShaderText(shader.name);
 	tr.shadowShader = FinishShader();
+}
+
+
+// Pacific embedded-XMaterial generated shader (tr_pa_world.c):
+// diffuse stage (+ lightmap multiply stage, collapsed to
+// multitexture by FinishShader), vertex-colour shading, optional
+// alpha blend (alpha_blend_func 1).  Cull from embedded cull_mode:
+// 3 = two-sided (measured: Generic_Water2_2sided, CARD_MAN_*,
+// tank treads carry 3 in external .xmat), 0/absent = default
+// backface cull.  Tent ships separate in/out meshes and the shell
+// idle camera sits just outside the east canvas, so retail must
+// cull the wall's back face for the interior to be visible from
+// the authored stop; two-sided here filled the default menu frame
+// with shaded exterior canvas (near-black, 2026-12-14).
+shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
+		image_t *lightmap, qboolean blend, qboolean alphaTest,
+		qboolean nofog, int cullMode ) {
+	shader_t *result;
+	Com_Memset( &shader, 0, sizeof( shader ) );
+	Com_Memset( &unfoggedStages, 0, sizeof( unfoggedStages ) );
+	Q_strncpyz( shader.name, name, sizeof( shader.name ) );
+	shader.sort = blend ? SS_BLEND0 : SS_OPAQUE;
+	shader.lightmapIndex = LIGHTMAP_NONE;
+	/* PA winding (Max/Maya art axes, det+1 conversion) is opposite
+	   AA BSP winding: CT_FRONT_SIDED culled the tent's exterior
+	   walls (verified screenshot), CT_BACK_SIDED is backface cull
+	   for these meshes. */
+	shader.cullType = ( cullMode == 3 ) ? CT_TWO_SIDED : CT_BACK_SIDED;
+	unfoggedStages[0].bundle[0].image[0] = diffuse ? diffuse : tr.whiteImage;
+	unfoggedStages[0].bundle[0].tcGen = TCGEN_TEXTURE;
+	unfoggedStages[0].active = qtrue;
+	unfoggedStages[0].rgbGen = CGEN_VERTEX;
+	unfoggedStages[0].alphaGen = AGEN_VERTEX;
+	unfoggedStages[0].stateBits = GLS_DEFAULT;
+	if ( nofog ) {
+		/* skybox: environment sort, no depth test/write.
+		   Baked small (tr_pa_world) so farplane fog factor
+		   is negligible; GLS_FOG nofog bit alone does not
+		   disable GL fog in this backend. */
+		unfoggedStages[0].stateBits = GLS_DEFAULT | GLS_FOG;
+	}
+	if ( blend ) {
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
+			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+	}
+	if ( alphaTest ) {
+		/* PA alpha_ref is 128 on foliage: GE 0.5 (GLS_ATEST_GE_80) */
+		unfoggedStages[0].stateBits |= GLS_ATEST_GE_80;
+		shader.sort = SS_SEE_THROUGH;
+	}
+	if ( lightmap ) {
+		unfoggedStages[1].bundle[0].image[0] = lightmap;
+		unfoggedStages[1].bundle[0].tcGen = TCGEN_LIGHTMAP;
+		unfoggedStages[1].bundle[0].isLightmap = qtrue;
+		unfoggedStages[1].active = qtrue;
+		unfoggedStages[1].rgbGen = CGEN_IDENTITY;
+		unfoggedStages[1].alphaGen = AGEN_IDENTITY;
+		unfoggedStages[1].stateBits = GLS_SRCBLEND_DST_COLOR |
+			GLS_DSTBLEND_ZERO | GLS_DEPTHFUNC_EQUAL;
+	}
+	currentShader = FindShaderText( shader.name );
+	result = FinishShader();
+	Com_Memset( &unfoggedStages, 0, sizeof( unfoggedStages ) );
+	return result;
+}
+
+
+/* Pacific terrain layer / water shader: single diffuse stage,
+   vertex colour+alpha.  Mode 1 = alpha blend at equal depth
+   (terrain blend layers over base pass), mode 2 = water:
+   alpha blend, no depth write, tcMod scroll. */
+shader_t *R_PA_CreateLayerShader( const char *name, image_t *image,
+		int mode ) {
+	shader_t *result;
+	static texModInfo_t paTexMod;
+	Com_Memset( &shader, 0, sizeof( shader ) );
+	Com_Memset( &unfoggedStages, 0, sizeof( unfoggedStages ) );
+	Q_strncpyz( shader.name, name, sizeof( shader.name ) );
+	shader.sort = mode ? SS_BLEND0 : SS_OPAQUE;
+	shader.lightmapIndex = LIGHTMAP_NONE;
+	shader.cullType = CT_TWO_SIDED;
+	unfoggedStages[0].bundle[0].image[0] = image ? image : tr.whiteImage;
+	unfoggedStages[0].bundle[0].tcGen = TCGEN_TEXTURE;
+	unfoggedStages[0].active = qtrue;
+	unfoggedStages[0].rgbGen = CGEN_VERTEX;
+	unfoggedStages[0].alphaGen = AGEN_VERTEX;
+	if ( mode == 0 ) {
+		unfoggedStages[0].stateBits = GLS_DEFAULT;
+	} else if ( mode == 1 ) {
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
+			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA | GLS_DEPTHFUNC_EQUAL;
+	} else if ( mode == 4 ) {
+		/* terrain lightmap inset: multiply at equal depth */
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_DST_COLOR |
+			GLS_DSTBLEND_ZERO | GLS_DEPTHFUNC_EQUAL;
+	} else if ( mode == 3 ) {
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
+			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+	} else {
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
+			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+		Com_Memset( &paTexMod, 0, sizeof( paTexMod ) );
+		paTexMod.type = TMOD_SCROLL;
+		paTexMod.scroll[0] = 0.01f;
+		paTexMod.scroll[1] = 0.02f;
+		unfoggedStages[0].bundle[0].numTexMods = 1;
+		unfoggedStages[0].bundle[0].texMods = &paTexMod;
+		shader.flags |= 2;
+	}
+	currentShader = FindShaderText( shader.name );
+	result = FinishShader();
+	Com_Memset( &unfoggedStages, 0, sizeof( unfoggedStages ) );
+	return result;
 }
 
 static void CreateExternalShaders( void ) {

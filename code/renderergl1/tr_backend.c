@@ -509,7 +509,13 @@ void GL_State( unsigned long stateBits )
 	
 	if (diff & GLS_FOG)
 	{
-		if (glState.externalSetState & GLS_FOG)
+		if (stateBits & GLS_FOG)
+		{
+			/* stage authored "nofog" (sky): GLS_FOG stage bit
+			   is the nofog token, not a fog enable */
+			qglDisable(GL_FOG);
+		}
+		else if (glState.externalSetState & GLS_FOG)
 		{
 			qglEnable(GL_FOG);
 

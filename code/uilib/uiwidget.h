@@ -138,6 +138,14 @@ protected:
     UIReggedMaterial     *m_pressedmaterial;
     bool                  m_hovermaterial_active;
     bool                  m_pressedmaterial_active;
+    // Pacific Assault shell props (absent in Allied Assault .urc files)
+    UIReggedMaterial     *m_selectedmaterial;
+    bool                  m_selected;
+    UColor                m_fghighlight_color;
+    bool                  m_has_fghighlight;
+    str                   m_disabledCvar;
+    float                 m_virtualDim[2];      // own virtualdim, 0 = none
+    float                 m_childVirtualDim[2]; // container: dim children inherit
     direction_t           m_direction;
     direction_t           m_direction_orig;
     motion_t              m_motiontype;
@@ -234,6 +242,10 @@ public:
     void LayoutTileShader(Event *ev);
     void LayoutHoverShader(Event *ev);
     void LayoutPressedShader(Event *ev);
+    void LayoutSelectedShader(Event *ev);
+    void LayoutFgHighlightColor(Event *ev);
+    void LayoutVirtualDim(Event *ev);
+    void SetDisabledCvar(Event *ev);
     void LayoutFadeIn(Event *ev);
     void LayoutStopSound(Event *ev);
     void LayoutClickSound(Event *ev);
@@ -310,6 +322,10 @@ public:
     void               setMaterial(UIReggedMaterial *mat);
     void               setHoverMaterial(UIReggedMaterial *mat);
     void               setPressedMaterial(UIReggedMaterial *mat);
+    void               setSelectedMaterial(UIReggedMaterial *mat);
+    void               setSelected(bool selected);
+    bool               isSelected(void);
+    UColor             getTitleColor(void);
     class UIPoint2D    getLocalPoint(const UIPoint2D& pos);
     class UIPoint2D    getGlobalPoint(const UIPoint2D& pos);
     virtual void       setBackgroundAlpha(float f);
@@ -421,6 +437,10 @@ extern Event EV_Layout_Shader;
 extern Event EV_Layout_TileShader;
 extern Event EV_Layout_HoverShader;
 extern Event EV_Layout_PressedShader;
+extern Event EV_Layout_SelectedShader;
+extern Event EV_Layout_FGHighlightColor;
+extern Event EV_Layout_VirtualDim;
+extern Event EV_Widget_DisabledCvar;
 extern Event EV_Layout_FadeIn;
 extern Event EV_Layout_StopSound;
 extern Event EV_Layout_ClickSound;

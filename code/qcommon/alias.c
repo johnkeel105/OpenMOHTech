@@ -140,10 +140,20 @@ int S_ChannelNameToNum(const char *pszName)
         return CHAN_DIALOG;
     } else if (!Q_stricmp(pszName, "dialog_secondary")) {
         return CHAN_DIALOG_SECONDARY;
-    } else if (!Q_stricmp(pszName, "weaponidle")) {
+    } else if (!Q_stricmp(pszName, "weaponidle") || !Q_stricmp(pszName, "weapon_idle")) {
+        // Pacific Assault spells the weapon-idle channel with an
+        // underscore; same channel.
         return CHAN_WEAPONIDLE;
     } else if (!Q_stricmp(pszName, "menu")) {
         return CHAN_MENU;
+    } else if (!Q_stricmp(pszName, "bullet_impacts")) {
+        return CHAN_BULLET_IMPACTS;
+    } else if (!Q_stricmp(pszName, "plane_flybys")) {
+        return CHAN_PLANE_FLYBYS;
+    } else if (!Q_stricmp(pszName, "weapon_npc")) {
+        return CHAN_WEAPON_NPC;
+    } else if (!Q_stricmp(pszName, "whizbys")) {
+        return CHAN_WHIZBYS;
     } else {
         return -1;
     }
@@ -172,6 +182,14 @@ const char *S_ChannelNumToName(int iChannel)
         return "weaponidle";
     case CHAN_MENU:
         return "menu";
+    case CHAN_BULLET_IMPACTS:
+        return "bullet_impacts";
+    case CHAN_PLANE_FLYBYS:
+        return "plane_flybys";
+    case CHAN_WEAPON_NPC:
+        return "weapon_npc";
+    case CHAN_WHIZBYS:
+        return "whizbys";
     default:
         return NULL;
     }
@@ -195,6 +213,21 @@ void Alias_ListAddParms(AliasListNode_t *node, const char *parameters)
 
         if (!Q_stricmp(token, "stop")) {
             node->stop_flag = 1;
+        } else if (!Q_stricmp(token, "Mult")) {
+            // Pacific Assault ubersound variant-pool weighting:
+            // Mult <weight> <rand> <delay>. Weight is relative
+            // (authored 10..100); Alias_ListFindRandom already
+            // picks proportionally to node->weight.
+            temp_float = getTokenFloat(&parameters, "Mult weight", node);
+            if (temp_float > 0.0f) {
+                node->weight = temp_float;
+            }
+            node->mult_rand  = getTokenFloat(&parameters, "Mult rand", node);
+            node->mult_delay = getTokenFloat(&parameters, "Mult delay", node);
+        } else if (!Q_stricmp(token, "ducking")) {
+            node->ducking = qtrue;
+        } else if (!Q_stricmp(token, "noducking")) {
+            node->ducking = qfalse;
         } else if (!Q_stricmp(token, "soundparms")) {
             node->volume    = getTokenFloat(&parameters, "volume", node);
             node->volumeMod = getTokenFloat(&parameters, "volumeMod", node);
@@ -314,7 +347,7 @@ void Alias_ListAddParms(AliasListNode_t *node, const char *parameters)
                 node->channel = CHAN_AUTO;
             }
         } else {
-            Com_Printf("Unknown parameter for %s alias\n", node->alias_name);
+            Com_Printf("Unknown parameter '%s' for %s alias\n", token, node->alias_name);
             continue;
         }
     }
@@ -386,7 +419,6 @@ static AliasListNode_t *Alias_HashFind(AliasList_t *list, const char *alias)
 
 qboolean Alias_ListAdd(AliasList_t *list, const char *alias, const char *name, const char *parameters)
 {
-    AliasListNode_t *ptr = NULL;
     int              i;
     AliasListNode_t *node;
 
@@ -394,54 +426,44 @@ qboolean Alias_ListAdd(AliasList_t *list, const char *alias, const char *name, c
         return qfalse;
     }
 
-    if (list->hash_table) {
-        // O(1) dup detection — the whole point of this fix. Replaces the
-        // O(n) linear scan that made loading ubersound.scr O(n^2) (~21 s
-        // on Vita for thousands of aliases).
-        ptr = Alias_HashFind(list, alias);
-    } else if (list->dirty) {
-        for (node = list->data_list; node != NULL; node = node->next) {
-            if (!strcmp(node->alias_name, alias)) {
-                Com_DPrintf("DUPLICATE ALIASES: %s and %s\n", node->alias_name, alias);
-                return qtrue;
-            }
-        }
-    } else {
-        ptr = Alias_ListFindNode(list, alias);
+    // Repeated alias names are variant pools, not duplicates to drop:
+    // Pacific Assault ubersound.scr has 3,423 rows over 1,477 unique
+    // names (514 names repeat, pools up to 36), each row weighted by
+    // its Mult value, and Alias_ListFindRandom already picks from the
+    // pool proportionally to weight. The previous first-wins dedup
+    // silently discarded ~57% of PA ubersound rows. Exact repeats are
+    // kept too -- PA uses repeated sound/null.wav rows as deliberate
+    // silence weighting in a pool. (Allied Assault numbered variants,
+    // e.g. foo1/foo2 matched by prefix in Alias_ListFindRandomRange,
+    // are unaffected.)
+    node = AliasListNode_New();
+    strncpy(node->alias_name, alias, sizeof(node->alias_name));
+
+    for (i = 0; i < MAX_ALIASLIST_NAME_LENGTH; i++) {
+        node->alias_name[i] = tolower(node->alias_name[i]);
     }
 
-    if (!ptr) {
-        node = AliasListNode_New();
-        strncpy(node->alias_name, alias, sizeof(node->alias_name));
+    strncpy(node->real_name, name, sizeof(node->real_name));
+    node->stop_flag = 0;
+    Alias_ListAddParms(node, parameters);
+    list->dirty = qtrue;
+    list->num_in_list++;
+    node->next      = list->data_list;
+    list->data_list = node;
 
-        for (i = 0; i < MAX_ALIASLIST_NAME_LENGTH; i++) {
-            node->alias_name[i] = tolower(node->alias_name[i]);
+    // Maintain / build the hash index.
+    if (list->hash_table) {
+        if (list->num_in_list > list->hash_size) {
+            Alias_HashRebuild(list, list->hash_size * 2); // also inserts node
+        } else {
+            Alias_HashInsertNode(list, node);
         }
-
-        strncpy(node->real_name, name, sizeof(node->real_name));
-        node->stop_flag = 0;
-        Alias_ListAddParms(node, parameters);
-        list->dirty = qtrue;
-        list->num_in_list++;
-        node->next      = list->data_list;
-        list->data_list = node;
-
-        // Maintain / build the hash index.
-        if (list->hash_table) {
-            if (list->num_in_list > list->hash_size) {
-                Alias_HashRebuild(list, list->hash_size * 2); // also inserts node
-            } else {
-                Alias_HashInsertNode(list, node);
-            }
-        } else if (list->num_in_list >= ALIAS_HASH_THRESHOLD) {
-            int sz = 64;
-            while (sz < list->num_in_list * 2) {
-                sz *= 2;
-            }
-            Alias_HashRebuild(list, sz); // builds from data_list, includes node
+    } else if (list->num_in_list >= ALIAS_HASH_THRESHOLD) {
+        int sz = 64;
+        while (sz < list->num_in_list * 2) {
+            sz *= 2;
         }
-    } else if (strcmp(name, ptr->real_name)) {
-        Com_DPrintf("Duplicate Aliases for %s in list %s.\n", alias, name);
+        Alias_HashRebuild(list, sz); // builds from data_list, includes node
     }
 
     return qtrue;

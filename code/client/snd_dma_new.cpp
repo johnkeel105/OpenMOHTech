@@ -194,7 +194,7 @@ qboolean S_NameExists(const char *name)
 {
     int i;
 
-    if (strlen(name) >= MAX_RES_NAME) {
+    if (strlen(name) >= MAX_SOUND_NAME) {
         Com_DPrintf("Sound name too long: %s", name);
         return qfalse;
     }
@@ -228,7 +228,7 @@ sfx_t *S_FindName(const char *name, int sequenceNumber)
         return NULL;
     }
 
-    if (strlen(name) >= MAX_RES_NAME) {
+    if (strlen(name) >= MAX_SOUND_NAME) {
         Com_DPrintf("Sound name too long: %s", name);
         return NULL;
     }

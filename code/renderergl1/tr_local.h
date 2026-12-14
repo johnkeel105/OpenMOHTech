@@ -1387,6 +1387,7 @@ typedef struct {
 	image_t					*dlightImages[DLIGHT_RING];
 
 	shader_t				*defaultShader;
+	shader_t				*paFlatShader;	// Pacific flat vertex-colour (tr_pa_world.c)
 	shader_t				*shadowShader;
 	shader_t				*projectionShadowShader;
 
@@ -1538,6 +1539,9 @@ extern	cvar_t	*r_norefresh;			// bypasses the ref rendering
 extern	cvar_t	*r_drawentities;		// disable/enable entity rendering
 extern	cvar_t	*r_drawentitypoly;
 extern	cvar_t	*r_drawstaticmodels;
+extern	cvar_t	*r_drawpaworld;
+extern	cvar_t	*r_pa_debugground;
+extern	cvar_t	*r_pa_cam;
 extern	cvar_t	*r_drawstaticmodelpoly;
 extern	cvar_t	*r_drawbrushes;
 extern	cvar_t	*r_drawbrushmodels;
@@ -1979,6 +1983,8 @@ qhandle_t		RE_RefreshShaderNoMip(const char* name);
 qhandle_t RE_RegisterShaderFromImage(const char *name, int lightmapIndex, image_t *image, qboolean mipRawImage);
 
 shader_t* R_FindShader(const char* name, int lightmapIndex, qboolean mipRawImage, qboolean picmip, qboolean wrapx, qboolean wrapy);
+shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse, image_t *lightmap, qboolean blend, qboolean alphaTest, qboolean nofog, int cullMode );
+shader_t *R_PA_CreateLayerShader( const char *name, image_t *image, int mode ); /* 0 opaque, 1 blend depth-equal, 2 water blend+scroll */
 shader_t	*R_GetShaderByHandle( qhandle_t hShader );
 shader_t	*R_GetShaderByState( int index, long *cycleTime );
 void R_StartupShaders();
@@ -2399,6 +2405,11 @@ void R_InfoStaticModels_f(void);
 void R_PrintInfoStaticModels();
 void R_AddSkelSurfaces(trRefEntity_t* ent);
 void R_AddStaticModelSurfaces(void);
+void R_InitPAWorld(const char* mapName);
+int R_PA_WorldActive( void );
+void R_PA_Grade( float grade[3] ); /* postfx cc_mul, PA maps only */
+void R_AddPAWorldSurfaces(void);
+void R_PA_ApplyCamOverride(void);
 void R_CountTikiLodTris(dtiki_t* tiki, float lodpercentage, int* render_tris, int* total_tris);
 float R_CalcLod(const vec3_t origin, float radius);
 int GetLodCutoff(struct skelHeaderGame_s* skelmodel, float lod_val, int renderfx);

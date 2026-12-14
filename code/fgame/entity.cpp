@@ -543,6 +543,17 @@ Event EV_StopSound
     "default channel, CHAN_BODY.",
     EV_NORMAL
 );
+Event EV_DuckedVolumeTarget
+(
+    "ducked_volume_target",
+    EV_DEFAULT,
+    "fF",
+    "target_volume fade_time",
+    "Pacific Assault: ramp the ducked (music/ambience) volume to\n"
+    "target_volume over fade_time seconds. Shell scripts duck to\n"
+    "0.3 under hero-moment dialog and restore to 1.0 after.",
+    EV_NORMAL
+);
 
 Event EV_DuckableGlue
 (
@@ -1552,6 +1563,7 @@ CLASS_DECLARATION(SimpleEntity, Entity, NULL) {
     {&EV_TouchTriggers,                &Entity::TouchTriggersEvent       },
     {&EV_Sound,                        &Entity::Sound                    },
     {&EV_StopSound,                    &Entity::StopSound                },
+    {&EV_DuckedVolumeTarget,           &Entity::DuckedVolumeTarget       },
     {&EV_SetSize,                      &Entity::SetSize                  },
     {&EV_SetMins,                      &Entity::SetMins                  },
     {&EV_SetMaxs,                      &Entity::SetMaxs                  },
@@ -3352,6 +3364,24 @@ void Entity::StopSound(Event *ev)
 void Entity::StopSound(int channel)
 {
     gi.StopSound(entnum, channel);
+}
+
+void Entity::DuckedVolumeTarget(Event *ev)
+{
+    float target    = ev->GetFloat(1);
+    float fade_time = ev->NumArgs() >= 2 ? ev->GetFloat(2) : 0.0f;
+
+    // Retail PA scripts issue this on $player around dialog that
+    // must sit over the ambience (shell hero moments: 0.3, then
+    // back to 1.0). The soundtrack/ambience bus is the ducked bus
+    // in this engine, so route through the existing per-player
+    // music-volume fade, which the client already applies.
+    if (isSubclassOf(Player)) {
+        ((Player *)this)->ChangeMusicVolume(target, fade_time);
+    } else {
+        ChangeMusicVolume(target, fade_time);
+    }
+    gi.DPrintf("ducked_volume_target %.2f fade %.2f\n", target, fade_time);
 }
 
 void Entity::SetLight(Event *ev)

@@ -2922,6 +2922,99 @@ void UI_HideMenu_f(void)
 
 /*
 ====================
+Pacific Assault shell menu commands
+
+The PA shell is not a menu stack: the root menu stays up and three
+slots (shellmenu_sub, shellmenu_config, shellmenu_hero) each hold the
+name of the one submenu currently shown in that slot, recorded in a
+cvar of the slot's name. showmenucvar swaps a slot; "back" clears it.
+====================
+*/
+void UI_ShowMenuCvar_f(void)
+{
+    if (Cmd_Argc() <= 2) {
+        Com_Printf("Usage: showmenucvar <menuname|back> <slotcvar>\n");
+        return;
+    }
+
+    const char *name = Cmd_Argv(1);
+    const char *slot = Cmd_Argv(2);
+
+    const char *current = Cvar_VariableString(slot);
+    if (current && *current && Q_stricmp(current, "back")) {
+        UI_HideMenu(current, qtrue);
+    }
+
+    if (!Q_stricmp(name, "back")) {
+        Cvar_Set(slot, "");
+        return;
+    }
+
+    UI_ShowMenu(name, qfalse);
+    Cvar_Set(slot, name);
+}
+
+void UI_SetSelected_f(void)
+{
+    if (Cmd_Argc() <= 2) {
+        Com_Printf("Usage: setselected <menuname> <widgetname>\n");
+        return;
+    }
+
+    Menu *menu = menuManager.FindMenu(Cmd_Argv(1));
+    if (!menu) {
+        Com_Printf("setselected: no menu '%s'\n", Cmd_Argv(1));
+        return;
+    }
+
+    int selected = 0;
+    for (int i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget *wid = menu->m_itemlist.ObjectAt(i);
+        bool      sel = !Q_stricmp(wid->getName(), Cmd_Argv(2));
+        wid->setSelected(sel);
+        if (sel) {
+            selected++;
+        }
+    }
+    Com_Printf("setselected: %s/%s (%d widget(s))\n", Cmd_Argv(1), Cmd_Argv(2), selected);
+}
+
+// Stubs for Pacific Assault shell verbs whose systems (profile, welcome
+// screen, campaign start) do not exist yet. They log instead of
+// erroring as unknown commands so menu clicks degrade gracefully.
+void UI_ChooseWelcome_f(void)
+{
+    Com_Printf("choosewelcome: Pacific Assault welcome screen not implemented yet\n");
+}
+
+void UI_SetUIName_f(void)
+{
+    Com_Printf("setuiname: Pacific Assault profile name not implemented yet\n");
+}
+
+void UI_Difficulty_f(void)
+{
+    const char *cmd = Cmd_Argv(0);
+    int         skill = 1;
+    if (!Q_stricmp(cmd, "difficultyEasy")) {
+        skill = 0;
+    } else if (!Q_stricmp(cmd, "difficultyHard")) {
+        skill = 2;
+    } else if (!Q_stricmp(cmd, "difficultyRealistic")) {
+        skill = 3;
+    }
+    Cvar_SetValue("skill", skill);
+    Cvar_Set("ui_difficulty", cmd);
+    Com_Printf("%s: skill set to %d\n", cmd, skill);
+}
+
+void UI_NewCampaign_f(void)
+{
+    Com_Printf("newcampaign: Pacific Assault campaign start not implemented yet\n");
+}
+
+/*
+====================
 UI_WidgetCommand_f
 ====================
 */
@@ -5199,6 +5292,16 @@ void CL_ShutdownUI(void)
     Cmd_RemoveCommand("forcemenu");
     Cmd_RemoveCommand("popmenu");
     Cmd_RemoveCommand("showmenu");
+    Cmd_RemoveCommand("showmenucvar");
+    Cmd_RemoveCommand("setselected");
+    Cmd_RemoveCommand("selectedshader");
+    Cmd_RemoveCommand("choosewelcome");
+    Cmd_RemoveCommand("setuiname");
+    Cmd_RemoveCommand("difficultyEasy");
+    Cmd_RemoveCommand("difficultyMedium");
+    Cmd_RemoveCommand("difficultyHard");
+    Cmd_RemoveCommand("difficultyRealistic");
+    Cmd_RemoveCommand("newcampaign");
     Cmd_RemoveCommand("widgetcommand");
     Cmd_RemoveCommand("listmenus");
     Cmd_RemoveCommand("togglemenu");
@@ -5409,6 +5512,16 @@ void CL_InitializeUI(void)
     Cmd_AddCommand("forcemenu", UI_ForceMenu_f);
     Cmd_AddCommand("popmenu", UI_PopMenu_f);
     Cmd_AddCommand("showmenu", UI_ShowMenu_f);
+    Cmd_AddCommand("showmenucvar", UI_ShowMenuCvar_f);
+    Cmd_AddCommand("setselected", UI_SetSelected_f);
+    Cmd_AddCommand("selectedshader", UI_SetSelected_f);
+    Cmd_AddCommand("choosewelcome", UI_ChooseWelcome_f);
+    Cmd_AddCommand("setuiname", UI_SetUIName_f);
+    Cmd_AddCommand("difficultyEasy", UI_Difficulty_f);
+    Cmd_AddCommand("difficultyMedium", UI_Difficulty_f);
+    Cmd_AddCommand("difficultyHard", UI_Difficulty_f);
+    Cmd_AddCommand("difficultyRealistic", UI_Difficulty_f);
+    Cmd_AddCommand("newcampaign", UI_NewCampaign_f);
     Cmd_AddCommand("hidemenu", UI_HideMenu_f);
     Cmd_AddCommand("widgetcommand", UI_WidgetCommand_f);
     Cmd_AddCommand("globalwidgetcommand", UI_GlobalWidgetCommand_f);
@@ -5571,6 +5684,17 @@ void CL_InitializeUI(void)
 
     // find the main menu
     mainmenu = menuManager.FindMenu("main");
+    if (!mainmenu) {
+        // Pacific Assault data: the root menu is shell_mainmenu, drawn
+        // over the live shell scene instead of a static backdrop.
+        mainmenu = menuManager.FindMenu("shell_mainmenu");
+        if (mainmenu) {
+            Com_Printf(
+                "UI: Pacific Assault shell root 'shell_mainmenu' (%d widgets)\n",
+                mainmenu->m_itemlist.NumObjects()
+            );
+        }
+    }
 
     IN_MouseOn();
 

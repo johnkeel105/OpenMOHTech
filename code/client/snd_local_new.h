@@ -47,6 +47,11 @@ extern cvar_t *s_ambientVolume;
      + MAX_SOUNDSYSTEM_MISC_CHANNELS)
 #define MAX_SOUNDSYSTEM_LOOP_SOUNDS 64
 
+// Pacific Assault sound paths run to 75 chars (ubersound census),
+// past the Allied Assault MAX_RES_NAME 64 cap; sound names get
+// their own wider limit. Savegame sfx names stay 64.
+#define MAX_SOUND_NAME 128
+
 #define SOUNDSYSTEM_CHANNEL_MP3_ID \
     (MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D + MAX_SOUNDSYSTEM_CHANNELS_2D_STREAM + MAX_SOUNDSYSTEM_SONGS)
 #define SOUNDSYSTEM_CHANNEL_TRIGGER_MUSIC_ID (SOUNDSYSTEM_CHANNEL_MP3_ID + 1)
@@ -71,7 +76,7 @@ typedef struct sfx_s {
     int   length;
     int   width;
     byte *data;
-    char  name[64];
+    char  name[MAX_SOUND_NAME];
 
     int   registration_sequence;
     int   sfx_info_index;
@@ -108,7 +113,7 @@ typedef struct {
 } wavinfo_x_t;
 
 typedef struct {
-    char name[64];
+    char name[MAX_SOUND_NAME];
 
     int loop_start;
     int loop_end;
@@ -126,7 +131,7 @@ typedef struct {
 
 typedef struct {
     char alias[32];
-    char path[64];
+    char path[MAX_SOUND_NAME];
 
     int   mood_num;
     int   flags;

@@ -140,6 +140,7 @@ extern Event EV_BecomeSolid;
 extern Event EV_BecomeNonSolid;
 extern Event EV_Sound;
 extern Event EV_StopSound;
+extern Event EV_DuckedVolumeTarget;
 extern Event EV_Bind;
 extern Event EV_Unbind;
 extern Event EV_Glue;
@@ -489,6 +490,7 @@ public:
     );
     void StopSound(int channel);
     void StopSound(Event *ev);
+    void DuckedVolumeTarget(Event *ev);
     void LoopSound(Event *ev);
     void
     LoopSound(str sound_name, float volume = -1.0, float min_dist = -1.0, float max_dist = -1.0, float pitch = -1.0);

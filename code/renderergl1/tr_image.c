@@ -1608,6 +1608,52 @@ static void LoadDDS(const char* name, byte** pic, int* width, int* height, qbool
 	ddsHeader.numMips = LittleLong(ddsHeader.numMips);
 	ddsHeader.pitchOrFirstMipSize = LittleLong(ddsHeader.pitchOrFirstMipSize);
 	ddsHeader.fourCC = LittleLong(ddsHeader.fourCC);
+	ddsHeader.pixelFormatFlags = LittleLong(ddsHeader.pixelFormatFlags);
+	ddsHeader.rgbBitCount = LittleLong(ddsHeader.rgbBitCount);
+	ddsHeader.caps2 = LittleLong(ddsHeader.caps2);
+
+	// Pacific Assault DDS (XMAT_RESOLUTION.md spec): uncompressed
+	// BGR(A) and L8 (+1024-byte palette) alongside DXT1/3/5.
+	// Cubemaps: first face only.  Decode base mip to RGBA.
+	if (!(ddsHeader.pixelFormatFlags & DDSPF_FOURCC) &&
+			(ddsHeader.rgbBitCount == 24 || ddsHeader.rgbBitCount == 32 ||
+			 (ddsHeader.pixelFormatFlags & DDSPF_LUMINANCE))) {
+		int bpp = ddsHeader.rgbBitCount / 8;
+		int count = ddsHeader.width * ddsHeader.height;
+		byte *raw;
+		int i;
+		if (bpp <= 0 || count <= 0 || count > 64 * 1024 * 1024) {
+			ri.FS_CloseFile(handle);
+			return;
+		}
+		if (ddsHeader.pixelFormatFlags & DDSPF_LUMINANCE) {
+			byte palette[1024];
+			ri.FS_Read(palette, sizeof(palette), handle);
+		}
+		raw = ri.Malloc(count * bpp);
+		ri.FS_Read(raw, count * bpp, handle);
+		ri.FS_CloseFile(handle);
+		*pic = ri.Malloc(count * 4);
+		for (i = 0; i < count; i++) {
+			byte *src = raw + i * bpp;
+			byte *dst = *pic + i * 4;
+			if (ddsHeader.pixelFormatFlags & DDSPF_LUMINANCE) {
+				dst[0] = dst[1] = dst[2] = src[0];
+				dst[3] = 255;
+			} else {
+				dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0];
+				dst[3] = bpp == 4 ? src[3] : 255;
+			}
+		}
+		ri.Free(raw);
+		*width = ddsHeader.width;
+		*height = ddsHeader.height;
+		*hasAlpha = bpp == 4;
+		*glCompressMode = 0;
+		*piMipmapsAvailable = 1;
+		if (*numMipmaps) *numMipmaps = 1;
+		return;
+	}
 
 	//
 	// Convert DXGI format/FourCC into OpenGL format
@@ -1638,18 +1684,11 @@ static void LoadDDS(const char* name, byte** pic, int* width, int* height, qbool
 	minHeight = ddsHeader.height;
 	for (h = 1; h < ddsHeader.height; h *= 2) {}
 
-	if (w != ddsHeader.width || h != ddsHeader.height) {
-		ri.FS_CloseFile(handle);
-		if (w == ddsHeader.width) {
-			ri.Printf(PRINT_DEVELOPER, "LoadDDS: Image %s - height not a power of 2\n", name);
-		} else if (h == ddsHeader.height) {
-			ri.Printf(PRINT_DEVELOPER, "LoadDDS: Image %s - width not a power of 2\n", name);
-		} else {
-			ri.Printf(PRINT_DEVELOPER, "LoadDDS: Image %s - width and height not a powers of 2\n", name);
-		}
-
-		return;
-	}
+	(void)w;
+	(void)h;
+	// Pacific Assault UI art is frequently NPOT (e.g. the 184x104 shell
+	// logo); GL_ARB_texture_non_power_of_two-era drivers accept it, so
+	// pass it through instead of rejecting the image.
 
 	//
 	// Parse width and height
@@ -1676,9 +1715,16 @@ static void LoadDDS(const char* name, byte** pic, int* width, int* height, qbool
 		*numMipmaps = numMips;
 	}
 
-	size = ddsHeader.pitchOrFirstMipSize;
-	if (*piMipmapsAvailable > 1) {
-		size = intSize * ddsHeader.pitchOrFirstMipSize;
+	// pitchOrFirstMipSize is 0 in Pacific Assault DDS; compute chain
+	{
+		int mw = ddsHeader.width, mh = ddsHeader.height, m;
+		int block = (intSize == 2) ? 8 : 16;
+		size = 0;
+		for (m = 0; m < numMips; m++) {
+			size += ((mw + 3) / 4) * ((mh + 3) / 4) * block;
+			mw = mw > 1 ? mw / 2 : 1;
+			mh = mh > 1 ? mh / 2 : 1;
+		}
 	}
 
 	*pic = ri.Malloc(size);
@@ -2617,7 +2663,7 @@ static void R_LoadImage(const char* name, byte** pic, int* width, int* height, q
 
 	strcpy(altname, name);
 	len = strlen(altname);
-	if (glConfig.textureCompression == TC_S3TC || glConfig.textureCompression == TC_S3TC_ARB)
+	if (glConfig.textureCompression == TC_S3TC || glConfig.textureCompression == TC_S3TC_ARB || !Q_stricmp(name + len - 4, ".dds"))
 	{
 		len = strlen(altname);
 		altname[len - 3] = 'd';
@@ -2642,6 +2688,16 @@ static void R_LoadImage(const char* name, byte** pic, int* width, int* height, q
 				altname[len - 2] = 'g';
 				altname[len - 1] = 'a';
 				LoadTGA(altname, pic, width, height);
+			}
+			if (!*pic) {
+				// Pacific Assault ships UI/font art as .dds only; try it even
+				// when the S3TC gate above did not (software GL reports none).
+				strcpy(altname, name);
+				len = strlen(altname);
+				altname[len - 3] = 'd';
+				altname[len - 2] = 'd';
+				altname[len - 1] = 's';
+				LoadDDS(altname, pic, width, height, hasAlpha, glCompressMode, numMipmaps, piMipmapsAvailable);
 			}
 			*piMipmapsAvailable = 1;
 		}

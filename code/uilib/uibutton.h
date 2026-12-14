@@ -67,6 +67,31 @@ public:
     qboolean KeyEvent(int key, unsigned int time) override;
 };
 
+// Pacific Assault SelectionLabel: click cycles a cvar through
+// addselection "label" "value" pairs (options screens).
+class UISelectionLabel : public UIButtonBase
+{
+    struct selection_t {
+        str label;
+        str value;
+    };
+    Container<selection_t *> m_selections;
+    str                      m_selectionCvar;
+
+public:
+    CLASS_PROTOTYPE(UISelectionLabel);
+
+private:
+    void Released(Event *ev);
+    void AddSelection(Event *ev);
+    void SetSelectionCvar(Event *ev);
+    void Draw(void) override;
+    int  CurrentIndex(void);
+
+public:
+    UISelectionLabel();
+};
+
 class ToggleCVar : public USignal
 {
 protected:

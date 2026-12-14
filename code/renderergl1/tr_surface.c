@@ -384,6 +384,9 @@ void RB_SurfaceTriangles( srfTriangles_t *srf ) {
 		tess.vertexDlightBits[ tess.numVertexes + i] = dlightBits;
 	}
 
+	/* drawVert colours were copied above; CGEN_VERTEX stages may use
+	   them (Pacific flat pass, tr_pa_world.c). */
+	tess.vertexColorValid = qtrue;
 	tess.numVertexes += srf->numVerts;
 }
 

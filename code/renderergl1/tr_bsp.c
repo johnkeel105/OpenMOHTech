@@ -2366,6 +2366,11 @@ void RE_LoadWorldMap( const char *name ) {
 
     c_gridVerts = 0;
 
+    if (header.ident != BSP_IDENT && header.ident != BSP_IDENT_EALA) {
+        ri.Error(ERR_DROP, "RE_LoadWorldMap: %s has wrong ident (%08x, should be 2015 or EALA)",
+            name, header.ident);
+    }
+
     i = header.version;
     if (i < BSP_MIN_VERSION || i > BSP_MAX_VERSION) {
         ri.Error(ERR_DROP, "RE_LoadWorldMap: %s has wrong version number (%i should be between %i and %i)",
@@ -2525,6 +2530,7 @@ void RE_LoadWorldMap( const char *name ) {
     R_InitTerrain();
     ri.UI_LoadResource("*113");
     R_InitStaticModels();
+    R_InitPAWorld(name);
     ri.UI_LoadResource("*114");
     R_LevelMarksLoad(name);
     ri.UI_LoadResource("*115");

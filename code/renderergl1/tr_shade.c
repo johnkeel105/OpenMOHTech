@@ -932,7 +932,7 @@ static void ComputeColors( shaderStage_t *pStage )
 			}
 
 			if (!backEnd.currentStaticModel) {
-				if (backEnd.currentSphere->TessFunction) {
+				if (backEnd.currentSphere && backEnd.currentSphere->TessFunction) {
 					backEnd.currentSphere->TessFunction((unsigned char*)tess.svars.colors);
 				}
 				break;
@@ -1773,7 +1773,7 @@ void RB_StageIteratorVertexLitTextureUnfogged( void )
 
 	shader = input->shader;
 
-	if (backEnd.currentSphere->TessFunction && r_drawspherelights->integer)
+	if (backEnd.currentSphere && backEnd.currentSphere->TessFunction && r_drawspherelights->integer)
 	{
 		//
 		// compute colors using the sphere function

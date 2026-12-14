@@ -21,6 +21,7 @@ set(RENDERER_GL1_SOURCES
     ${SOURCE_DIR}/renderergl1/tr_marks_permanent.c
     ${SOURCE_DIR}/renderergl1/tr_marks.c
     ${SOURCE_DIR}/renderergl1/tr_model.cpp
+    ${SOURCE_DIR}/renderergl1/tr_pa_world.c
     ${SOURCE_DIR}/renderergl1/tr_scene.c
     ${SOURCE_DIR}/renderergl1/tr_shade_calc.c
     ${SOURCE_DIR}/renderergl1/tr_shade.c
@@ -55,6 +56,12 @@ list(APPEND RENDERER_GL1_BINARY_SOURCES
     ${RENDERER_LIBRARY_SOURCES})
 
 if(USE_RENDERER_DLOPEN)
+    # Bridge A (RENDER_DRAW.md): compile PA parsers into the renderer
+    # behind pa_shim.h.  Static-renderer builds already link them via
+    # COMMON_SOURCES, so only the dlopen build adds them here.
+    list(APPEND RENDERER_GL1_BINARY_SOURCES
+        ${SOURCE_DIR}/renderergl1/pa_wld_shim.c
+        ${SOURCE_DIR}/renderergl1/pa_gr2_shim.c)
     list(APPEND RENDERER_GL1_BINARY_SOURCES ${DYNAMIC_RENDERER_SOURCES})
 
     add_library(${RENDERER_GL1_BINARY} SHARED ${RENDERER_GL1_BINARY_SOURCES})

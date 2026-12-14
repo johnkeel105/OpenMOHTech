@@ -201,7 +201,7 @@ void UIButton::DrawPressed(void)
         Draw3DBox(clientFrame, true, m_border_color, m_local_alpha);
     }
 
-    m_font->setColor(m_foreground_color);
+    m_font->setColor(getTitleColor());
 
     clientFrame.pos.x += 1;
     clientFrame.pos.y += 1;
@@ -217,7 +217,7 @@ void UIButton::DrawPressed(void)
 
 void UIButton::DrawUnpressed(void)
 {
-    m_font->setColor(m_foreground_color);
+    m_font->setColor(getTitleColor());
     m_font->setAlpha(m_local_alpha);
 
     UIRect2D clientFrame = getClientFrame();
@@ -323,4 +323,93 @@ void ExecCmd::setButton(UIButton *button)
     if (m_button) {
         m_button->Connect(this, W_Button_Pressed, W_Button_Pressed);
     }
+}
+
+Event EV_UISelectionLabel_AddSelection
+(
+    "addselection",
+    EV_DEFAULT,
+    "ss",
+    "label value",
+    "Pacific Assault: add a label/value pair this widget cycles through"
+);
+
+Event EV_UISelectionLabel_SelectionCvar
+(
+    "selectioncvar",
+    EV_DEFAULT,
+    "s",
+    "cvar_name",
+    "Pacific Assault: cvar this widget cycles"
+);
+
+CLASS_DECLARATION(UIButtonBase, UISelectionLabel, NULL) {
+    {&W_LeftMouseUp,                    &UISelectionLabel::Released        },
+    {&EV_UISelectionLabel_AddSelection, &UISelectionLabel::AddSelection    },
+    {&EV_UISelectionLabel_SelectionCvar,&UISelectionLabel::SetSelectionCvar},
+    {NULL,                              NULL                               }
+};
+
+UISelectionLabel::UISelectionLabel()
+{
+    setBorderStyle(border_none);
+}
+
+void UISelectionLabel::AddSelection(Event *ev)
+{
+    selection_t *sel = new selection_t;
+    sel->label       = ev->GetString(1);
+    sel->value       = ev->GetString(2);
+    m_selections.AddObject(sel);
+}
+
+void UISelectionLabel::SetSelectionCvar(Event *ev)
+{
+    m_selectionCvar = ev->GetString(1);
+}
+
+int UISelectionLabel::CurrentIndex(void)
+{
+    if (!m_selections.NumObjects()) {
+        return 0;
+    }
+    const char *value = m_selectionCvar.length() ? uii.Cvar_GetString(m_selectionCvar, "") : "";
+    for (int i = 1; i <= m_selections.NumObjects(); i++) {
+        if (!strcmp(m_selections.ObjectAt(i)->value, value)) {
+            return i;
+        }
+    }
+    return 1;
+}
+
+void UISelectionLabel::Released(Event *ev)
+{
+    bool wasDragging = (m_mouseState == M_DRAGGING);
+    bool inside      = !ev || getClientFrame().contains(MouseEventToClientPoint(ev));
+
+    UIButtonBase::Released(ev);
+
+    if (wasDragging && inside && m_selections.NumObjects() && m_selectionCvar.length()) {
+        int next = CurrentIndex() % m_selections.NumObjects() + 1;
+        uii.Cvar_Set(m_selectionCvar, m_selections.ObjectAt(next)->value);
+    }
+}
+
+void UISelectionLabel::Draw(void)
+{
+    if (!m_selections.NumObjects()) {
+        return;
+    }
+
+    const char *text = m_selections.ObjectAt(CurrentIndex())->label;
+    UColor      color = getTitleColor();
+    m_font->setColor(color);
+    m_font->setAlpha(m_local_alpha);
+    m_font->PrintJustified(
+        getClientFrame(),
+        m_iFontAlignmentHorizontal,
+        m_iFontAlignmentVertical,
+        Sys_LV_CL_ConvertString(text),
+        getVirtualScale()
+    );
 }

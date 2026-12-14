@@ -217,8 +217,10 @@ static const unsigned pak_checksums[] = {
 
 typedef struct fileInPack_s {
 	char					*name;		// name of the file
-    unsigned long			pos;		// file info position in zip
+    unsigned long			pos;		// file info position in zip / data offset in rez
     unsigned long			len;		// uncompress file size
+	unsigned long			compLen;	// rez only: compressed size (0 for pk3)
+	int						rezType;	// rez only: 0 stored, 2 LZSS, 4 RLE
 	struct	fileInPack_s*	next;		// next file in the hash
 } fileInPack_t;
 
@@ -227,7 +229,9 @@ typedef struct {
 	char			pakFilename[MAX_OSPATH];	// c:\quake3\baseq3\pak0.pk3
 	char			pakBasename[MAX_OSPATH];	// pak0
 	char			pakGamename[MAX_OSPATH];	// baseq3
-	unzFile			handle;						// handle to zip file
+	unzFile			handle;						// handle to zip file (NULL for rez)
+	qboolean		isRez;						// MOPA .rez archive (Pacific Assault)
+	FILE			*rezHandle;					// rez only: archive file
 	unsigned int	checksum;					// regular checksum
 	int				pure_checksum;				// checksum for pure
 	int				numfiles;					// number of files in pk3
@@ -296,6 +300,10 @@ typedef struct {
 	int			zipFilePos;
 	int			zipFileLen;
 	qboolean	zipFile;
+	qboolean	rezFile;		// entry decompressed whole into rezBuf on open
+	byte		*rezBuf;
+	int			rezLen;
+	int			rezPos;
 	char		name[MAX_ZPATH];
 #ifdef __vita__
 	// FS_VitaFOpenFileWriteDeferred: FS_Write appends here, FS_FCloseFile hands the
@@ -309,6 +317,9 @@ typedef struct {
 } fileHandleData_t;
 
 static fileHandleData_t	fsh[MAX_FILE_HANDLES];
+
+// MOPA .rez support (Medal of Honor: Pacific Assault), defined below
+static byte *FS_RezReadEntry( pack_t *pak, fileInPack_t *pakFile );
 
 // TTimo - https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=540
 // whether we did a reorder on the current search path when joining the server
@@ -466,7 +477,7 @@ static FILE	*FS_FileForHandle( fileHandle_t f ) {
 	if ( f < 1 || f >= MAX_FILE_HANDLES ) {
 		Com_Error( ERR_DROP, "FS_FileForHandle: out of range" );
 	}
-	if (fsh[f].zipFile == qtrue) {
+	if (fsh[f].zipFile == qtrue || fsh[f].rezFile == qtrue) {
 		Com_Error( ERR_DROP, "FS_FileForHandle: can't get FILE on zip file" );
 	}
 	if ( ! fsh[f].handleFiles.file.o ) {
@@ -514,6 +525,10 @@ size of the file.
 long FS_filelength(fileHandle_t f)
 {
 	FILE	*h;
+
+	if ( fsh[f].rezFile ) {
+		return fsh[f].rezLen;
+	}
 
 	h = FS_FileForHandle(f);
 	
@@ -1171,6 +1186,12 @@ void FS_FCloseFile( fileHandle_t f ) {
 	}
 #endif
 
+	if (fsh[f].rezFile == qtrue) {
+		Z_Free( fsh[f].rezBuf );
+		Com_Memset( &fsh[f], 0, sizeof( fsh[f] ) );
+		return;
+	}
+
 	if (fsh[f].zipFile == qtrue) {
 		unzCloseCurrentFile( fsh[f].handleFiles.file.z );
 		if ( fsh[f].handleFiles.unique ) {
@@ -1788,6 +1809,32 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 					if(strstr(filename, "ui.qvm"))
 						pak->referenced |= FS_UI_REF;
 
+					if(pak->isRez)
+					{
+						// MOPA .rez: decompress the whole entry on open.
+						// Entries are modest and this gives FS_Read/FS_Seek
+						// simple, exact semantics; streaming is future work.
+						byte *buf = FS_RezReadEntry(pak, pakFile);
+						if(!buf)
+						{
+							*file = 0;
+							return -1;
+						}
+						Q_strncpyz(fsh[*file].name, filename, sizeof(fsh[*file].name));
+						fsh[*file].rezFile = qtrue;
+						fsh[*file].rezBuf = buf;
+						fsh[*file].rezLen = (int)pakFile->len;
+						fsh[*file].rezPos = 0;
+						// mark handle occupied (FS_HandleForFile tests .o)
+						fsh[*file].handleFiles.file.o = (FILE *)buf;
+						if(fs_debug->integer)
+						{
+							Com_Printf("FS_FOpenFileRead: %s (found in '%s')\n",
+									filename, pak->pakFilename);
+						}
+						return pakFile->len;
+					}
+
 					if(uniqueFILE)
 					{
 						// open a new file on the pakfile
@@ -1981,6 +2028,16 @@ size_t FS_Read( void *buffer, size_t len, fileHandle_t f ) {
 	buf = (byte *)buffer;
 	fs_readCount += len;
 
+	if (fsh[f].rezFile == qtrue) {
+		size_t avail = (size_t)(fsh[f].rezLen - fsh[f].rezPos);
+		if (len > avail) {
+			len = avail;
+		}
+		memcpy(buf, fsh[f].rezBuf + fsh[f].rezPos, len);
+		fsh[f].rezPos += (int)len;
+		return len;
+	}
+
 	if (fsh[f].zipFile == qfalse) {
 		remaining = len;
 		tries = 0;
@@ -2108,6 +2165,22 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 	if ( !fs_searchpaths ) {
 		Com_Error( ERR_FATAL, "Filesystem call made without initialization" );
 		return -1;
+	}
+
+	if (fsh[f].rezFile == qtrue) {
+		long pos;
+		switch( origin ) {
+			case FS_SEEK_SET: pos = offset; break;
+			case FS_SEEK_CUR: pos = fsh[f].rezPos + offset; break;
+			case FS_SEEK_END: pos = fsh[f].rezLen + offset; break;
+			default:
+				Com_Error( ERR_FATAL, "Bad origin in FS_Seek" );
+				return -1;
+		}
+		if (pos < 0) pos = 0;
+		if (pos > fsh[f].rezLen) pos = fsh[f].rezLen;
+		fsh[f].rezPos = (int)pos;
+		return 0;
 	}
 
 	if (fsh[f].zipFile == qtrue) {
@@ -2677,6 +2750,338 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 	return pack;
 }
 
+
+/*
+==========================================================================
+
+MOPA .REZ FILE LOADING (Medal of Honor: Pacific Assault)
+
+Clean-room implementation from the verified archive format:
+  32-byte header: "MOPA", u32 version, u32 dir_len, "LZSSRLE ",
+  "NONE", u32 unknown, u32 nfiles (all little-endian), then
+  nfiles x 16-byte entries {u32 offset, u32 decompressed_len,
+  u32 field3, u32 compressed_len}, then a sequential NUL-terminated
+  name table in entry order. field3 high nibble is the compression
+  type: 0 stored, 2 LZSS, 4 RLE (PackBits variant). The decoder was
+  derived from known-plaintext files and verified against all 2,840
+  entries of pak0.rez (tools/rez_decompress.py in the study tree).
+
+A .rez mounts exactly like a .pk3: same search-path element, same
+hash table, same case/separator-insensitive lookup. Entries are
+decompressed whole on open (see FS_FOpenFileReadDir).
+
+==========================================================================
+*/
+
+static unsigned int FS_RezU32( const byte *p ) {
+	return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+		((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+// LZSS: flag byte, bits LSB-first; 1 = literal, 0 = 2-byte back-ref
+// b0,b1 with length = (b1>>4)+3, distance = 4096-(b0|((b1&0xF)<<8)).
+static qboolean FS_RezDecodeLZSS( const byte *in, unsigned long inLen,
+		byte *out, unsigned long outLen ) {
+	unsigned long ip = 0, op = 0;
+
+	while ( op < outLen ) {
+		unsigned int flag;
+		int bit;
+
+		if ( ip >= inLen ) {
+			return qfalse;
+		}
+		flag = in[ip++];
+		for ( bit = 0; bit < 8 && op < outLen; bit++ ) {
+			if ( flag & (1u << bit) ) {
+				if ( ip >= inLen ) {
+					return qfalse;
+				}
+				out[op++] = in[ip++];
+			} else {
+				unsigned int b0, b1, length, distance, k;
+
+				if ( ip + 1 >= inLen ) {
+					return qfalse;
+				}
+				b0 = in[ip];
+				b1 = in[ip + 1];
+				ip += 2;
+				length = (b1 >> 4) + 3;
+				distance = 4096 - (b0 | ((b1 & 0x0F) << 8));
+				if ( distance > op || op + length > outLen ) {
+					return qfalse;
+				}
+				for ( k = 0; k < length; k++ ) {
+					out[op] = out[op - distance];
+					op++;
+				}
+			}
+		}
+	}
+	return ip == inLen;
+}
+
+// RLE (PackBits variant): header <128 copies header+1 literals;
+// header >=128 repeats the next byte 257-header times (0x80 = 129,
+// there is no PackBits NOP).
+static qboolean FS_RezDecodeRLE( const byte *in, unsigned long inLen,
+		byte *out, unsigned long outLen ) {
+	unsigned long ip = 0, op = 0;
+
+	while ( op < outLen ) {
+		unsigned int header, count;
+
+		if ( ip >= inLen ) {
+			return qfalse;
+		}
+		header = in[ip++];
+		if ( header < 128 ) {
+			count = header + 1;
+			if ( ip + count > inLen || op + count > outLen ) {
+				return qfalse;
+			}
+			memcpy( out + op, in + ip, count );
+			ip += count;
+			op += count;
+		} else {
+			count = 257 - header;
+			if ( ip >= inLen || op + count > outLen ) {
+				return qfalse;
+			}
+			memset( out + op, in[ip++], count );
+			op += count;
+		}
+	}
+	return ip == inLen;
+}
+
+// Decompress one entry into a fresh Z_Malloc buffer (at least 1 byte
+// so empty files still have a valid handle marker). NULL on error.
+static byte *FS_RezReadEntry( pack_t *pak, fileInPack_t *pakFile ) {
+	byte *comp, *out;
+	qboolean ok;
+
+	comp = (byte *)Z_Malloc( pakFile->compLen ? (int)pakFile->compLen : 1 );
+	if ( fseek( pak->rezHandle, (long)pakFile->pos, SEEK_SET ) != 0 ||
+			(pakFile->compLen &&
+			 fread( comp, 1, pakFile->compLen, pak->rezHandle ) != pakFile->compLen) ) {
+		Com_Printf( S_COLOR_YELLOW "WARNING: short read on %s in %s\n",
+			pakFile->name, pak->pakFilename );
+		Z_Free( comp );
+		return NULL;
+	}
+
+	out = (byte *)Z_Malloc( pakFile->len ? (int)pakFile->len : 1 );
+	switch ( pakFile->rezType ) {
+		case 0:
+			ok = ( pakFile->compLen == pakFile->len );
+			if ( ok && pakFile->len ) {
+				memcpy( out, comp, pakFile->len );
+			}
+			break;
+		case 2:
+			ok = FS_RezDecodeLZSS( comp, pakFile->compLen, out, pakFile->len );
+			break;
+		case 4:
+			ok = FS_RezDecodeRLE( comp, pakFile->compLen, out, pakFile->len );
+			break;
+		default:
+			ok = qfalse;
+			break;
+	}
+	Z_Free( comp );
+
+	if ( !ok ) {
+		Com_Printf( S_COLOR_YELLOW "WARNING: corrupt rez entry %s in %s\n",
+			pakFile->name, pak->pakFilename );
+		Z_Free( out );
+		return NULL;
+	}
+	return out;
+}
+
+/*
+=================
+FS_LoadRezFile
+
+Creates a new pak_t in the search chain for the contents
+of a MOPA .rez file. Returns NULL (with a warning) on any
+malformed archive; never fatal.
+=================
+*/
+static pack_t *FS_LoadRezFile( const char *rezfile, const char *basename )
+{
+	FILE			*f;
+	long			fileSize;
+	byte			header[32];
+	unsigned int	nfiles, i;
+	byte			*dir;
+	size_t			dirBytes, namesLen;
+	fileInPack_t	*buildBuffer;
+	char			*namePtr;
+	pack_t			*pack;
+	int				hashSize;
+	int				*headerLongs;
+	unsigned int	numHeaderLongs;
+
+	f = Sys_FOpen( rezfile, "rb" );
+	if ( !f ) {
+		return NULL;
+	}
+	fileSize = FS_fplength( f );
+	if ( fileSize < 32 || fread( header, 1, 32, f ) != 32 ||
+			memcmp( header, "MOPA", 4 ) != 0 ) {
+		Com_Printf( S_COLOR_YELLOW "WARNING: %s is not a MOPA .rez file\n", rezfile );
+		fclose( f );
+		return NULL;
+	}
+
+	nfiles = FS_RezU32( header + 28 );
+	dirBytes = (size_t)nfiles * 16;
+	if ( nfiles == 0 || nfiles > 1000000 ||
+			32 + dirBytes > (size_t)fileSize ) {
+		Com_Printf( S_COLOR_YELLOW "WARNING: %s has a bad rez directory\n", rezfile );
+		fclose( f );
+		return NULL;
+	}
+
+	dir = (byte *)Z_Malloc( (int)dirBytes );
+	if ( fread( dir, 1, dirBytes, f ) != dirBytes ) {
+		Z_Free( dir );
+		fclose( f );
+		return NULL;
+	}
+
+	// First pass: validate entries and measure the name table, which
+	// follows the directory as sequential NUL-terminated strings.
+	namesLen = 0;
+	for ( i = 0; i < nfiles; i++ ) {
+		const byte *e = dir + (size_t)i * 16;
+		unsigned int offset = FS_RezU32( e );
+		unsigned int decompLen = FS_RezU32( e + 4 );
+		unsigned int type = FS_RezU32( e + 8 ) >> 28;
+		unsigned int compLen = FS_RezU32( e + 12 );
+		long namePos = 32 + (long)dirBytes + (long)namesLen;
+		int c, nameLen = 0;
+
+		if ( (type != 0 && type != 2 && type != 4) ||
+				(type == 0 && compLen != decompLen) ||
+				(unsigned long)offset + compLen > (unsigned long)fileSize ) {
+			Com_Printf( S_COLOR_YELLOW "WARNING: %s rez entry %u is malformed\n",
+				rezfile, i );
+			Z_Free( dir );
+			fclose( f );
+			return NULL;
+		}
+
+		if ( fseek( f, namePos, SEEK_SET ) != 0 ) {
+			Z_Free( dir );
+			fclose( f );
+			return NULL;
+		}
+		while ( (c = fgetc( f )) != EOF && c != 0 ) {
+			nameLen++;
+			if ( nameLen >= MAX_ZPATH ) {
+				break;
+			}
+		}
+		if ( c != 0 || nameLen == 0 || nameLen >= MAX_ZPATH ) {
+			Com_Printf( S_COLOR_YELLOW "WARNING: %s rez name %u is malformed\n",
+				rezfile, i );
+			Z_Free( dir );
+			fclose( f );
+			return NULL;
+		}
+		namesLen += (size_t)nameLen + 1;
+	}
+
+	for ( hashSize = 1; hashSize <= MAX_FILEHASH_SIZE; hashSize <<= 1 ) {
+		if ( hashSize > (int)nfiles ) {
+			break;
+		}
+	}
+
+	pack = (pack_t *)Z_Malloc( sizeof( pack_t ) + hashSize * sizeof( fileInPack_t * ) );
+	pack->hashSize = hashSize;
+	pack->hashTable = (fileInPack_t **)( (char *)pack + sizeof( pack_t ) );
+	pack->isRez = qtrue;
+	pack->rezHandle = f;
+	pack->numfiles = (int)nfiles;
+	Q_strncpyz( pack->pakFilename, rezfile, sizeof( pack->pakFilename ) );
+	Q_strncpyz( pack->pakBasename, basename, sizeof( pack->pakBasename ) );
+	if ( strlen( pack->pakBasename ) > 4 &&
+			!Q_stricmp( pack->pakBasename + strlen( pack->pakBasename ) - 4, ".rez" ) ) {
+		pack->pakBasename[strlen( pack->pakBasename ) - 4] = 0;
+	}
+
+	buildBuffer = (fileInPack_t *)Z_Malloc(
+		(int)( nfiles * sizeof( fileInPack_t ) + namesLen ) );
+	namePtr = (char *)buildBuffer + nfiles * sizeof( fileInPack_t );
+	headerLongs = (int *)Z_Malloc( (int)( (nfiles * 2 + 1) * sizeof( int ) ) );
+	numHeaderLongs = 0;
+	headerLongs[numHeaderLongs++] = LittleLong( fs_checksumFeed );
+
+	// Second pass: names, hash insertion, checksum material.
+	if ( fseek( f, 32 + (long)dirBytes, SEEK_SET ) != 0 ) {
+		Z_Free( headerLongs );
+		Z_Free( buildBuffer );
+		Z_Free( pack );
+		Z_Free( dir );
+		fclose( f );
+		return NULL;
+	}
+	for ( i = 0; i < nfiles; i++ ) {
+		const byte *e = dir + (size_t)i * 16;
+		long hash;
+		char *p;
+
+		buildBuffer[i].name = namePtr;
+		if ( fread( namePtr, 1, 1, f ) != 1 ) {
+			namePtr[0] = 0;
+		}
+		while ( *namePtr ) {
+			namePtr++;
+			if ( fread( namePtr, 1, 1, f ) != 1 ) {
+				*namePtr = 0;
+				break;
+			}
+		}
+		namePtr++;	// step over the NUL
+
+		Q_strlwr( buildBuffer[i].name );
+		for ( p = buildBuffer[i].name; *p; p++ ) {
+			if ( *p == '\\' ) {
+				*p = '/';
+			}
+		}
+
+		buildBuffer[i].pos = FS_RezU32( e );
+		buildBuffer[i].len = FS_RezU32( e + 4 );
+		buildBuffer[i].rezType = (int)( FS_RezU32( e + 8 ) >> 28 );
+		buildBuffer[i].compLen = FS_RezU32( e + 12 );
+
+		hash = FS_HashFileName( buildBuffer[i].name, pack->hashSize );
+		buildBuffer[i].next = pack->hashTable[hash];
+		pack->hashTable[hash] = &buildBuffer[i];
+
+		headerLongs[numHeaderLongs++] = LittleLong( (int)buildBuffer[i].pos );
+		headerLongs[numHeaderLongs++] =
+			LittleLong( (int)( buildBuffer[i].len ^ buildBuffer[i].compLen ) );
+	}
+
+	pack->checksum = LittleLong( Com_BlockChecksum(
+		&headerLongs[1], 4 * ( numHeaderLongs - 1 ) ) );
+	pack->pure_checksum = LittleLong( Com_BlockChecksum(
+		headerLongs, 4 * numHeaderLongs ) );
+	Z_Free( headerLongs );
+	Z_Free( dir );
+
+	pack->buildBuffer = buildBuffer;
+	Com_Printf("FS_LoadRezFile: %s %u files\n", rezfile, nfiles);
+	return pack;
+}
+
 /*
 =================
 FS_FreePak
@@ -2687,7 +3092,13 @@ Frees a pak structure and releases all associated resources
 
 static void FS_FreePak(pack_t *thepak)
 {
-	unzClose(thepak->handle);
+	if (thepak->isRez) {
+		if (thepak->rezHandle) {
+			fclose(thepak->rezHandle);
+		}
+	} else {
+		unzClose(thepak->handle);
+	}
 	Z_Free(thepak->buildBuffer);
 	Z_Free(thepak);
 }
@@ -3564,8 +3975,35 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 	// find all pak files in this directory
 	Q_strncpyz(curpath, FS_BaseDir_BuildOSPath(path, dir), sizeof(curpath));
 
-	// Get .pk3 files
+	// Get .pk3 files, plus MOPA .rez files (Pacific Assault). Both are
+	// merged into one name-sorted list so ordering/priority between
+	// archives follows the same rule as pk3-only installs: later in
+	// sorted order is added later and therefore searched first.
 	pakfiles = Sys_ListFiles(curpath, ".pk3", NULL, &numfiles, qfalse);
+	{
+		int numrez = 0;
+		char **rezfiles = Sys_ListFiles(curpath, ".rez", NULL, &numrez, qfalse);
+
+		if (rezfiles && numrez > 0) {
+			char **merged = (char **)Z_Malloc((numfiles + numrez + 1) * sizeof(char *));
+			int i;
+			for (i = 0; i < numfiles; i++) {
+				merged[i] = pakfiles[i];
+			}
+			for (i = 0; i < numrez; i++) {
+				merged[numfiles + i] = rezfiles[i];
+			}
+			merged[numfiles + numrez] = NULL;
+			if (pakfiles) {
+				Z_Free(pakfiles);
+			}
+			Z_Free(rezfiles);
+			pakfiles = merged;
+			numfiles += numrez;
+		} else if (rezfiles) {
+			Sys_FreeFileList(rezfiles);
+		}
+	}
 
 	if ( pakfiles ) {
 		qsort( pakfiles, numfiles, sizeof(char*), paksort );
@@ -3606,7 +4044,12 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 		if (pakwhich) {
 			// The next .pk3 file is before the next .pk3dir
 			pakfile = FS_BuildOSPath(path, dir, pakfiles[pakfilesi]);
-			if ((pak = FS_LoadZipFile(pakfile, pakfiles[pakfilesi])) == 0) {
+			if (FS_IsExt(pakfiles[pakfilesi], ".rez", strlen(pakfiles[pakfilesi]))) {
+				pak = FS_LoadRezFile(pakfile, pakfiles[pakfilesi]);
+			} else {
+				pak = FS_LoadZipFile(pakfile, pakfiles[pakfilesi]);
+			}
+			if (pak == 0) {
 				// This isn't a .pk3! Next!
 				pakfilesi++;
 				continue;
@@ -4125,7 +4568,6 @@ static void FS_Startup(const char* gameName)
 	// reorder the pure pk3 files according to server order
 	FS_ReorderPurePaks();
 
-	// print the current search paths
 	FS_Path_f();
 
 	fs_gamedirvar->modified = qfalse; // We just loaded, it's not modified
@@ -4705,7 +5147,9 @@ int		FS_FOpenFileByMode( const char *qpath, fileHandle_t *f, fsMode_t mode ) {
 
 int		FS_FTell( fileHandle_t f ) {
 	int pos;
-	if (fsh[f].zipFile == qtrue) {
+	if (fsh[f].rezFile == qtrue) {
+		pos = fsh[f].rezPos;
+	} else if (fsh[f].zipFile == qtrue) {
 		pos = unztell(fsh[f].handleFiles.file.z);
 	} else {
 		pos = ftell(fsh[f].handleFiles.file.o);
@@ -4714,6 +5158,9 @@ int		FS_FTell( fileHandle_t f ) {
 }
 
 void	FS_Flush( fileHandle_t f ) {
+	if (fsh[f].rezFile || fsh[f].zipFile) {
+		return;
+	}
 	fflush(fsh[f].handleFiles.file.o);
 }
 

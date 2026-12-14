@@ -18,6 +18,10 @@ You still need your own copy of the original games. OpenMOHTech replaces only th
 
 *OpenMOHTech is an independent project and is not affiliated with or endorsed by Electronic Arts.*
 
+![Pacific Assault shell menu running in OpenMOHTech](docs/images/pa_menu_default.png)
+
+*The Pacific Assault shell (main menu) tent running in OpenMOHTech, rendered from the retail game data — bring your own copy; no retail assets are included in this repository.*
+
 ## Status
 
 | Game | Status |
@@ -25,7 +29,7 @@ You still need your own copy of the original games. OpenMOHTech replaces only th
 | Allied Assault | Playable (inherited from OpenMoHAA) |
 | Spearhead | Playable (inherited from OpenMoHAA) |
 | Breakthrough | Playable (inherited from OpenMoHAA) |
-| Pacific Assault | Not yet supported. This is the main goal of the project |
+| Pacific Assault | In progress — shell (main menu) scene running: `.rez` mount, `.wld`/`.gr2` world, terrain/water, menu UI/camera, shell audio. Campaign not yet playable. This is the main goal of the project |
 | PS Vita build | Early port merged from [HenryKun55's Vita port](https://github.com/HenryKun55/openmohaa/tree/vita-port), Allied Assault only. See [VITA.md](VITA.md) |
 
 ## Project Goal

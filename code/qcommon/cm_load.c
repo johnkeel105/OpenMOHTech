@@ -23,6 +23,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "vita_prof.h"
 #include "cm_local.h"
+#include "pa_wld.h"
+#include "pa_gr2.h"
 #include "../client/client.h"
 
 #ifdef BSPC
@@ -904,6 +906,10 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 		((int *)&header)[i] = LittleLong ( ((int *)&header)[i]);
 	}
 
+	if ( header.ident != BSP_IDENT && header.ident != BSP_IDENT_EALA ) {
+		Com_Error (ERR_DROP, "CM_LoadMap: %s has wrong ident (%08x, should be 2015 or EALA)", name, header.ident );
+	}
+
 	if ( header.version < BSP_MIN_VERSION || header.version > BSP_MAX_VERSION ) {
 		Com_Error (ERR_DROP, "CM_LoadMap: %s has wrong version number (%i should be between %i and %i)"
 		, name, header.version, BSP_MIN_VERSION, BSP_MAX_VERSION );
@@ -1017,6 +1023,14 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	_R( 49 );
 	CM_FloodAreaConnections();
 	_R( 50 );
+
+	// Pacific Assault companion placement (.wld/.lum); no-op without one
+	if ( header.ident == BSP_IDENT_EALA ) {
+		PA_Wld_LoadForMap( name );
+		PA_Gr2_LoadForWldInstances();
+	} else {
+		PA_Wld_Clear();
+	}
 
 	// allow this to be cached if it is loaded by the server
 	if ( !clientload ) {

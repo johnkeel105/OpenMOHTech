@@ -267,6 +267,10 @@ UIFont::UIFont()
 {
     m_font = uii.Rend_LoadFont("verdana-14");
     if (!m_font) {
+        // Pacific Assault data has no verdana; Arial is its shell font.
+        m_font = uii.Rend_LoadFont("Arial-14");
+    }
+    if (!m_font) {
         uii.Sys_Error(ERR_DROP, "Couldn't load font Verdana\n");
     }
 
@@ -295,6 +299,15 @@ void UIFont::setAlpha(float alpha)
 void UIFont::setFont(const char *fontname)
 {
     m_font = uii.Rend_LoadFont(fontname);
+    if (!m_font) {
+        // Retail Pacific Assault .urc files reference a few fonts that do
+        // not exist (e.g. "`-20" in pak5); fall back instead of dropping.
+        uii.Sys_Printf("UIFont: couldn't load font %s, falling back\n", fontname);
+        m_font = uii.Rend_LoadFont("Arial-14");
+        if (!m_font) {
+            m_font = uii.Rend_LoadFont("verdana-14");
+        }
+    }
     if (!m_font) {
         uii.Sys_Error(ERR_DROP, "Couldn't load font %s\n", fontname);
     }

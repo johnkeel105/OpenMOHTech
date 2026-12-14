@@ -39,7 +39,10 @@ inline linkstring::linkstring(str value, str string)
 
 class UILabel : public UIWidget
 {
+protected:
     str                     label;
+
+private:
     Container<linkstring *> m_linkstrings;
     qboolean                m_bLinkCvarToShader;
     str                     m_sCurrentShaderName;
@@ -84,5 +87,17 @@ public:
     UILabel();
 
     void SetLabel(str lab);
+    void Draw(void) override;
+};
+
+// Pacific Assault LabelWordWrap: a label whose text wraps at the rect width
+// (medal description text boxes). Allied Assault has no such widget.
+class UILabelWordWrap : public UILabel
+{
+public:
+    CLASS_PROTOTYPE(UILabelWordWrap);
+
+    UILabelWordWrap();
+
     void Draw(void) override;
 };

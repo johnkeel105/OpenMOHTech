@@ -107,6 +107,18 @@ Event EV_Bind_SelectForegroundColor(
 Event EV_Bind_SelectBackgroundColor(
     "selectbackgroundcolor", EV_DEFAULT, "ffff", "r g b a", "Set the color for the selected button background"
 );
+Event EV_Bind_InactiveForegroundColorOdd(
+    "inactiveforegroundcolorodd", EV_DEFAULT, "ffff", "r g b a", "Pacific Assault odd-row inactive foreground"
+);
+Event EV_Bind_InactiveForegroundColorEven(
+    "inactiveforegroundcoloreven", EV_DEFAULT, "ffff", "r g b a", "Pacific Assault even-row inactive foreground"
+);
+Event EV_Bind_InactiveBackgroundColorOdd(
+    "inactivebackgroundcolorodd", EV_DEFAULT, "ffff", "r g b a", "Pacific Assault odd-row inactive background"
+);
+Event EV_Bind_InactiveBackgroundColorEven(
+    "inactivebackgroundcoloreven", EV_DEFAULT, "ffff", "r g b a", "Pacific Assault even-row inactive background"
+);
 Event EV_Bind_ChangeSound(
     "changesound", EV_DEFAULT, "s", "soundname", "Set the name of the sound to play when the highlighted item changes"
 );
@@ -134,6 +146,10 @@ CLASS_DECLARATION(Listener, bindlistener, NULL) {
     {&EV_Bind_TitleBackgroundColor,     &bindlistener::TitleBackgroundColor    },
     {&EV_Bind_InactiveForegroundColor,  &bindlistener::InactiveForegroundColor },
     {&EV_Bind_InactiveBackgroundColor,  &bindlistener::InactiveBackgroundColor },
+    {&EV_Bind_InactiveForegroundColorOdd,  &bindlistener::InactiveForegroundColor },
+    {&EV_Bind_InactiveForegroundColorEven, &bindlistener::InactiveForegroundColor },
+    {&EV_Bind_InactiveBackgroundColorOdd,  &bindlistener::InactiveBackgroundColor },
+    {&EV_Bind_InactiveBackgroundColorEven, &bindlistener::InactiveBackgroundColor },
     {&EV_Bind_ActiveForegroundColor,    &bindlistener::ActiveForegroundColor   },
     {&EV_Bind_ActiveBackgroundColor,    &bindlistener::ActiveBackgroundColor   },
     {&EV_Bind_ActiveBorderColor,        &bindlistener::ActiveBorderColor       },
@@ -372,8 +388,17 @@ bool bindlistener::Load(Script& script)
     while (script.TokenAvailable(true)) {
         token = script.GetToken(true);
 
-        if (!token.length() || !ValidEvent(token)) {
-            throw "invalid token";
+        if (!token.length()) {
+            break;
+        }
+        if (!ValidEvent(token)) {
+            // Unknown bind.scr token (Pacific Assault adds some): skip
+            // the rest of the line instead of aborting UI load.
+            Com_Printf("CL_LoadBind: skipping unknown token '%s'\n", token.c_str());
+            while (script.TokenAvailable(false)) {
+                script.GetToken(false);
+            }
+            continue;
         }
 
         Event *event = new Event(token);

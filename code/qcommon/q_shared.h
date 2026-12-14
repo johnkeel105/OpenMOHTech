@@ -1564,6 +1564,13 @@ typedef enum {
 	CHAN_MENU,
 	CHAN_LOCAL_SOUND,	// chat messages, etc
 	CHAN_ANNOUNCER,		// announcer voices, etc
+	// Pacific Assault ubersound channels. Appended after the Allied
+	// Assault values so existing channel numbers (and AA network
+	// behaviour) are unchanged.
+	CHAN_BULLET_IMPACTS,
+	CHAN_PLANE_FLYBYS,
+	CHAN_WEAPON_NPC,
+	CHAN_WHIZBYS,
 	CHAN_MAX
 } soundChannel_t;
 
