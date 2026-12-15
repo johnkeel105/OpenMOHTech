@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "cm_local.h"
+#include "pa_wld.h"
 
 
 /*
@@ -273,7 +274,7 @@ int CM_PointContents( const vec3_t p, clipHandle_t model ) {
 	cmodel_t	*clipm;
 
 	if (!cm.numNodes) {	// map not loaded
-		return 0;
+		return model ? 0 : PA_PointContents( p );
 	}
 
 	if ( model ) {
@@ -306,6 +307,13 @@ int CM_PointContents( const vec3_t p, clipHandle_t model ) {
 		if ( i == b->numsides ) {
 			contents |= b->contents;
 		}
+	}
+
+	/* Pacific Assault world volumes (water/convex) live in the
+	   .wld, not the BSP; no-op on AA maps.  This is what makes
+	   pmove waterlevel (wade/swim) trigger on PA maps. */
+	if ( !model ) {
+		contents |= PA_PointContents( p );
 	}
 
 	return contents;

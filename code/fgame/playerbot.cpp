@@ -76,6 +76,22 @@ BotController::BotController()
 
     m_iNextTauntTime = 0;
 
+    m_fPASkill         = 0;
+    m_iPAWeaponIdx     = -1;
+    m_iPATeam          = -1;
+    m_iPAReactMs       = 0;
+    m_iPAAcquireTime   = 0;
+    m_vPAAimTarget     = vec_zero;
+    m_iPANextTrigger   = 0;
+    m_iPAStrafeTime    = 0;
+    m_iPAKills         = 0;
+    m_iPADeaths        = 0;
+    m_iPALastStatsLog  = 0;
+    m_vAimOffset       = vec_zero;
+    m_iLastAimTime     = 0;
+    m_iAttackStopAimTime = 0;
+    m_iLastFireTime    = 0;
+
     m_StateFlags = 0;
 }
 
@@ -130,6 +146,117 @@ static bool PA_BotMap()
     return cachedPA;
 }
 
+/* DEVIATION (toggleable via sv_maxbots/sv_numbots, default off):
+   retail Pacific Assault had no multiplayer bots at all.  Where
+   retail behaviour exists it is kept exact -- authored .hag
+   damage/delay/clip/spread/range and the retail class/weapon
+   select flow; only bot skill (reaction, aim error, burst
+   discipline, steering) is invented, and tuned conservatively.
+   Pacific Assault bot loadouts.  Retail PA had no bots, so the
+   pool is the retail variable-equip list from the class-select
+   menus (dm_combatclassselect[_axis].urc, mirrored by the
+   secondaryselect names in player.cpp), weighted so rifles are
+   the common spawn and sniper/MG/shotgun stay occasional.
+   delayMs mirrors the authored .hag dm delay (PA_WeaponDef log)
+   and only paces the bot's trigger finger; the fire path still
+   enforces the real delay/clip/reload.  rangeLo/rangeHi is the
+   band the bot tries to fight in, errMul scales aim error. */
+struct PABotWeapon {
+    int         idx;       // pa_weapons[] index
+    const char *select;    // secondaryselect argument
+    int         weight;
+    int         delayMs;
+    bool        automatic;
+    float       rangeLo;
+    float       rangeHi;
+    float       errMul;
+    int         burstMs;   // trigger held/toggled this long...
+    int         pauseMs;   // ...then a discipline pause
+};
+static const PABotWeapon pa_bot_allied[] = {
+    // idx select        wt delay auto  lo    hi    err  burst pause
+    {3,  "garand",       34, 199, false, 450, 1100, 1.0f, 650, 700},
+    {4,  "m1Carbine",    18, 149, false, 350, 900,  1.05f, 600, 600},
+    {5,  "springfield",  8, 1749, false, 800, 2200, 0.55f, 150, 250},
+    {6,  "m1Sniper",     6, 1749, false, 1000, 2600, 0.45f, 150, 350},
+    {10, "thompson50",   14, 99,  true,  150, 550,  1.25f, 800, 550},
+    {12, "reising55",    6, 99,  true,  150, 500,  1.3f, 750, 550},
+    {15, "browning",     8, 149, true,  350, 850,  1.05f, 750, 800},
+    {17, "riot",         6, 749, false, 80,  350,  1.4f, 250, 450},
+};
+static const PABotWeapon pa_bot_axis[] = {
+    {8,  "japan44",      30, 1749, false, 700, 2000, 0.6f, 150, 250},
+    {7,  "arisaka",      30, 1749, false, 800, 2200, 0.55f, 150, 250},
+    {13, "model100smg",  18, 99,  true,  150, 550,  1.25f, 800, 550},
+    {16, "Model96LMG",   14, 149, true,  350, 850,  1.05f, 750, 800},
+    {9,  "JPNsniper",    8, 1990, false, 1000, 2600, 0.45f, 150, 350},
+};
+static const PABotWeapon *PA_BotWeaponFor(int idx)
+{
+    for (const PABotWeapon& w : pa_bot_allied) {
+        if (w.idx == idx) return &w;
+    }
+    for (const PABotWeapon& w : pa_bot_axis) {
+        if (w.idx == idx) return &w;
+    }
+    return &pa_bot_allied[0]; // Garand fallback
+}
+
+/* Roll a retail class + variable-equip weapon for this bot's
+   team and push it through the same console commands the
+   select menus stuff, so EquipWeapons spawns it every life.
+   Without this, Auto_Join_DM_Team gives every bot the side's
+   first gun (Garand / Japan 44) forever. */
+void BotController::PA_RollLoadout(bool force)
+{
+    if (!PA_BotMap() || !controlledEnt || !controlledEnt->client) {
+        return;
+    }
+    const int team = (int)controlledEnt->GetTeam();
+    if (team != TEAM_ALLIES && team != TEAM_AXIS) {
+        return;
+    }
+    if (!force && m_iPAWeaponIdx >= 0 && m_iPATeam == team) {
+        return;
+    }
+    if (m_fPASkill <= 0) {
+        // One skill roll per bot, kept across lives: a named
+        // roster regular is recognisably sharper or sloppier.
+        m_fPASkill = 0.9f + G_Random(0.3f); // conservative spread
+    }
+    const PABotWeapon *pool  = team == TEAM_AXIS ? pa_bot_axis : pa_bot_allied;
+    const int          count = team == TEAM_AXIS
+                                   ? (int)(sizeof(pa_bot_axis) / sizeof(pa_bot_axis[0]))
+                                   : (int)(sizeof(pa_bot_allied) / sizeof(pa_bot_allied[0]));
+    int total = 0;
+    for (int i = 0; i < count; i++) {
+        total += pool[i].weight;
+    }
+    int roll = rand() % total;
+    const PABotWeapon *pick = &pool[0];
+    for (int i = 0; i < count; i++) {
+        if (roll < pool[i].weight) {
+            pick = &pool[i];
+            break;
+        }
+        roll -= pool[i].weight;
+    }
+    // Class is recorded/logged only (backpacks unmodelled), but
+    // keep the roster mixed like a real server: mostly infantry.
+    static const char *classes[] = {"infantry", "infantry", "infantry",
+                                    "corpsman", "engineer", "ammotech"};
+    const char *cls = classes[rand() % 6];
+    m_iPAWeaponIdx  = pick->idx;
+    m_iPATeam       = team;
+    SendCommand(va("combatclassselect %s", cls));
+    SendCommand(va("secondaryselect %s", pick->select));
+    SendCommand("classselectiondone");
+    gi.Printf("PA_BotLoadout: %s team=%s class=%s weapon=%s skill=%.2f\n",
+              controlledEnt->client->pers.netname,
+              team == TEAM_AXIS ? "axis" : "allies", cls, pick->select,
+              m_fPASkill);
+}
+
 void BotController::UpdateBotStates(void)
 {
     m_botCmd.serverTime = level.svsTime;
@@ -152,6 +279,14 @@ void BotController::UpdateBotStates(void)
         }
     }
 
+    if (PA_BotMap() && level.inttime >= m_iPALastStatsLog + 30000) {
+        m_iPALastStatsLog = level.inttime;
+        gi.Printf("PA_BotStats: %s kills=%i deaths=%i weapon=%s skill=%.2f\n",
+                  controlledEnt->client ? controlledEnt->client->pers.netname : "?",
+                  m_iPAKills, m_iPADeaths,
+                  PA_BotWeaponFor(m_iPAWeaponIdx)->select, m_fPASkill);
+    }
+
     if (controlledEnt->IsDead() || controlledEnt->IsSpectator()) {
         // The bot should respawn
         m_botCmd.buttons ^= BUTTON_ATTACKLEFT;
@@ -160,10 +295,14 @@ void BotController::UpdateBotStates(void)
            the respawn event directly, once per death. */
         if (PA_BotMap() && controlledEnt->IsDead()
             && !controlledEnt->EventPending(EV_Player_Respawn)) {
-            controlledEnt->PostEvent(EV_Player_Respawn, 2.0f);
-            gi.Printf("PA_Bot: %s dead, respawn in 2s\n",
+            // Stagger respawns: a fixed 2s for every bot made
+            // whole squads reappear on the same tick.
+            const float delay = 1.5f + G_Random(2.0f);
+            controlledEnt->PostEvent(EV_Player_Respawn, delay);
+            gi.Printf("PA_Bot: %s dead, respawn in %.1fs\n",
                       controlledEnt->client
-                          ? controlledEnt->client->pers.netname : "?");
+                          ? controlledEnt->client->pers.netname : "?",
+                      delay);
         }
         return;
     }
@@ -205,17 +344,44 @@ void BotController::UpdateBotStates(void)
 
     if (PA_BotMap() && controlledEnt->origin.z < -2000) {
         // Fell through a terrain-heightfield hole: put the bot back on
-        // a spawn point instead of falling forever.
+        // a spawn point instead of falling forever.  Pick a spot away
+        // from living players (the first listed spawn could be camped
+        // or occupied), with jitter so bots don't stack on one point.
+        Vector best;
+        float  bestScore = -1;
         for (int i = 1; i <= level.m_SimpleArchivedEntities.NumObjects(); i++) {
             SimpleArchivedEntity *ent = level.m_SimpleArchivedEntities.ObjectAt(i);
-            if (!Q_stricmp(ent->getClassID(), "info_player_deathmatch")) {
-                gi.Printf("PA_Bot: %s fell out of world, respawn teleport\n",
-                    controlledEnt->client ? controlledEnt->client->pers.netname : "?");
-                controlledEnt->setOrigin(ent->origin + Vector(0, 0, 32));
-                controlledEnt->velocity = vec_zero;
-                movement.ClearMove();
-                break;
+            if (Q_stricmp(ent->getClassID(), "info_player_deathmatch")) {
+                continue;
             }
+            float minDistSq = Square(23170.0f);
+            for (int j = 0; j < game.maxclients; j++) {
+                gentity_t *other = &g_entities[j];
+                if (!other->inuse || !other->entity || other->entity == controlledEnt
+                    || !other->entity->IsSubclassOfPlayer()) {
+                    continue;
+                }
+                Player *p = static_cast<Player *>(other->entity);
+                if (p->IsDead() || p->IsSpectator()) {
+                    continue;
+                }
+                const float d = (p->origin - ent->origin).lengthSquared();
+                if (d < minDistSq) {
+                    minDistSq = d;
+                }
+            }
+            const float score = sqrt(minDistSq) * (0.7f + G_Random(0.6f));
+            if (score > bestScore) {
+                bestScore = score;
+                best      = ent->origin;
+            }
+        }
+        if (bestScore >= 0) {
+            gi.Printf("PA_Bot: %s fell out of world, respawn teleport\n",
+                controlledEnt->client ? controlledEnt->client->pers.netname : "?");
+            controlledEnt->setOrigin(best + Vector(0, 0, 32));
+            controlledEnt->velocity = vec_zero;
+            movement.ClearMove();
         }
     }
 
@@ -531,6 +697,7 @@ Clear the bot's enemy
 void BotController::ClearEnemy(void)
 {
     m_iAttackTime   = 0;
+    m_iPAAcquireTime = 0;
     m_pEnemy        = NULL;
     m_iEnemyEyesTag = -1;
     m_vOldEnemyPos  = vec_zero;
@@ -674,9 +841,13 @@ void BotController::State_Idle(void)
             // still goes through the normal Attack state.
             // Spawn points are SimpleArchivedEntities, not g_entities,
             // so G_FindClass cannot see them.
+            // Nearer-biased pick: uniform-over-the-map sent bots
+            // on cross-map treks through hills they cannot path
+            // around; a jittered nearest score keeps legs local
+            // (512..~6000) while still varying the route.
             Vector best;
-            bool   haveBest = false;
-            int     count = 0;
+            bool   haveBest  = false;
+            float  bestScore = 0;
             for (int i = 1; i <= level.m_SimpleArchivedEntities.NumObjects(); i++) {
                 SimpleArchivedEntity *ent = level.m_SimpleArchivedEntities.ObjectAt(i);
                 const char *classname     = ent->getClassID();
@@ -685,13 +856,15 @@ void BotController::State_Idle(void)
                     && Q_stricmp(classname, "info_player_axis")) {
                     continue;
                 }
-                if ((ent->origin - controlledEnt->origin).lengthXYSquared() < Square(512)) {
+                const float distSq = (ent->origin - controlledEnt->origin).lengthXYSquared();
+                if (distSq < Square(512) || distSq > Square(7000)) {
                     continue;
                 }
-                count++;
-                if (!(rand() % count)) {
-                    best     = ent->origin;
-                    haveBest = true;
+                const float score = sqrt(distSq) * (0.35f + G_Random(1.3f));
+                if (!haveBest || score < bestScore) {
+                    best      = ent->origin;
+                    bestScore = score;
+                    haveBest  = true;
                 }
             }
             if (haveBest) {
@@ -918,50 +1091,98 @@ void BotController::State_Attack(void)
         if (!pWeap) {
             /* Pacific Assault: no Weapon entity exists (.hag guns
                fire from Player think on BUTTON_ATTACKLEFT with
-               authored DM stats), so drive the trigger here:
-               reaction delay, burst discipline, distance-scaled
-               aim error.  Authored delay/clip/reload/damage are
-               enforced by the PA fire path itself. */
+               authored DM stats), so drive the trigger here.
+               Feel pass: per-engagement reaction roll, aim error
+               that drifts instead of teleporting every 100ms and
+               is worst on the snap shot, weapon-range bands with
+               strafing instead of a stationary turret, and burst /
+               trigger cadence per weapon class.  Authored delay/
+               clip/reload/damage/spread are still enforced by the
+               PA fire path itself. */
             if (!PA_BotMap()) {
                 return;
             }
-            float fDist = sqrt(fDistanceSquared);
-            if (!m_iLastSeenTime || level.inttime > m_iLastSeenTime + 2000) {
-                if (!m_iLastUnseenTime) {
-                    m_iLastUnseenTime = level.inttime;
-                }
+            const PABotWeapon *bw    = PA_BotWeaponFor(m_iPAWeaponIdx);
+            const float        skill = m_fPASkill > 0 ? m_fPASkill : 1.0f;
+            float              fDist = sqrt(fDistanceSquared);
+            if (!m_iPAAcquireTime || level.inttime > m_iLastSeenTime + 2000) {
+                // New engagement: roll reaction once (the old code
+                // derived it from entnum, so every bot reacted in
+                // exactly the same time, every fight).
+                m_iPAAcquireTime = level.inttime;
+                m_iPAReactMs     = (int)((320 + G_Random(320)
+                                          + Q_min(fDist * 0.12f, 420.0f))
+                                         * skill);
+                m_vAimOffset     = Vector(G_CRandom(48), G_CRandom(48),
+                                          G_CRandom(24));
+                m_vPAAimTarget   = m_vAimOffset;
+                m_iLastAimTime   = 0;
+                m_iLastBurstTime = 0;
+                m_iContinuousFireTime = 0;
             }
-            /* aim at chest with error growing with distance */
-            if (level.inttime >= m_iLastAimTime + 100) {
-                float err = Q_min(fDist * 0.02f, 24.0f)
+            /* Aim error: floor so point-blank is not a laser (old:
+               dist*0.02 capped 24, ~4 units at 200u = guaranteed
+               chest hit, 16/16 shots in the shootback log), growing
+               with distance, weapon and bot skill; snap shots in
+               the first ~0.7s are much worse, then it settles.
+               The offset drifts toward a re-rolled target instead
+               of jumping, so tracking a strafing target lags. */
+            if (level.inttime >= m_iLastAimTime + 300) {
+                const int   age    = level.inttime - m_iPAAcquireTime;
+                const float settle = age >= 700 ? 1.0f
+                                                : 1.7f - age / 1000.0f;
+                float err = Q_min(12.0f + fDist * 0.045f, 68.0f)
+                            * skill * bw->errMul * settle
                             * (g_bot_attack_spreadmult
                                    ? g_bot_attack_spreadmult->value : 1.0f);
-                m_vAimOffset[0] = G_CRandom(err);
-                m_vAimOffset[1] = G_CRandom(err);
-                m_vAimOffset[2] = G_CRandom(err * 0.5f);
-                m_iLastAimTime  = level.inttime;
+                if (controlledEnt->velocity.lengthSquared() > Square(150)) {
+                    err *= 1.35f; // firing on the move
+                }
+                m_vPAAimTarget = Vector(G_CRandom(err), G_CRandom(err),
+                                        G_CRandom(err * 0.55f));
+                m_iLastAimTime = level.inttime;
+            }
+            {
+                const float k = Q_min(1.0f, level.frametime * 7.0f);
+                m_vAimOffset += (m_vPAAimTarget - m_vAimOffset) * k;
             }
             rotation.AimAt(m_pEnemy->origin + Vector(0, 0, 48) + m_vAimOffset);
             m_iAttackTime        = level.inttime + 1000;
             m_iAttackStopAimTime = level.inttime + 3000;
             m_vLastEnemyPos      = m_pEnemy->origin;
-            /* close in when far, hold position to shoot when near */
-            if (fDist > 600 && !movement.IsMoving()) {
-                movement.MoveTo(m_vLastEnemyPos);
-            } else if (fDist <= 600) {
-                movement.ClearMove();
+            /* Fight in the weapon's band: chase when beyond it,
+               back off when a rifle/MG is crowded, otherwise
+               strafe between re-rolled side points.  Move orders
+               are throttled; re-issuing MoveTo every frame reset
+               the blocked checks and made steering jitter. */
+            if (level.inttime >= m_iPAStrafeTime) {
+                Vector toEnemy = m_pEnemy->origin - controlledEnt->origin;
+                toEnemy.z      = 0;
+                toEnemy.normalize();
+                if (fDist > bw->rangeHi) {
+                    movement.MoveTo(m_vLastEnemyPos);
+                    m_iPAStrafeTime = level.inttime + 700;
+                } else if (fDist < bw->rangeLo && bw->rangeLo >= 350) {
+                    const Vector side(-toEnemy.y, toEnemy.x, 0);
+                    movement.MoveTo(controlledEnt->origin - toEnemy * 300
+                                    + side * G_CRandom(180));
+                    m_iPAStrafeTime = level.inttime + 900;
+                } else {
+                    const Vector side(-toEnemy.y, toEnemy.x, 0);
+                    const float  mid = (bw->rangeLo + bw->rangeHi) * 0.5f;
+                    movement.MoveTo(controlledEnt->origin
+                                    + side * (rand() % 2 ? 220 : -220)
+                                    + toEnemy * (fDist > mid ? 120 : -60));
+                    m_iPAStrafeTime = level.inttime + 1000 + (rand() % 700);
+                }
             }
-            /* reaction time: 250-650ms, longer at range */
-            int react = 250 + (controlledEnt->entnum * 137) % 400
-                        + (int)Q_min(fDist * 0.1f, 300.0f);
-            if (m_iLastUnseenTime
-                && level.inttime <= m_iLastUnseenTime + react) {
+            /* reaction gate */
+            if (level.inttime <= m_iPAAcquireTime + m_iPAReactMs) {
                 m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
                 m_iLastSeenTime = level.inttime;
                 return;
             }
-            m_iLastUnseenTime = 0;
-            m_iLastSeenTime   = level.inttime;
+            m_iLastSeenTime = level.inttime;
             /* CanSee traces BSP only; PA terrain is heightfield, so
                verify line of sight or bots shoot hills forever */
             {
@@ -979,29 +1200,37 @@ void BotController::State_Attack(void)
                     return;
                 }
             }
-            if (fDist > 4000) {
+            /* Don't plink across the map with a shotgun/SMG. */
+            if (fDist > Q_max(bw->rangeHi * 1.8f, 900.0f) || fDist > 4000) {
                 m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
                 return;
             }
-            /* bursts: ~0.8s firing, ~0.7s pause (authored semi-auto
-               delay still gates individual shots) */
-            if (m_iLastBurstTime) {
-                if (level.inttime > m_iLastBurstTime + 700) {
-                    m_iLastBurstTime      = 0;
-                    m_iContinuousFireTime = 0;
-                } else {
-                    m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
-                    return;
-                }
+            /* Burst discipline per weapon class; m_iLastBurstTime
+               is the pause end time on this path. */
+            if (m_iLastBurstTime && level.inttime < m_iLastBurstTime) {
+                m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
+                return;
             }
             m_iContinuousFireTime += level.intframetime;
-            if (m_iContinuousFireTime > 800) {
-                m_iLastBurstTime = level.inttime;
+            if (m_iContinuousFireTime > bw->burstMs) {
+                m_iContinuousFireTime = 0;
+                m_iLastBurstTime      = level.inttime
+                                        + (int)(bw->pauseMs * (0.75f + G_Random(0.5f)));
                 m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
                 return;
             }
-            /* toggle: semi-auto fire path needs button edges */
-            m_botCmd.buttons ^= BUTTON_ATTACKLEFT;
+            if (bw->automatic) {
+                m_botCmd.buttons |= BUTTON_ATTACKLEFT;
+            } else if (level.inttime >= m_iPANextTrigger) {
+                /* Semi/bolt: one press, then a human cadence slower
+                   than the authored max rate of fire. */
+                m_botCmd.buttons |= BUTTON_ATTACKLEFT;
+                m_iPANextTrigger  = level.inttime + (bw->delayMs >= 800
+                    ? bw->delayMs + 250 + (int)G_Random(500)
+                    : (int)(bw->delayMs * (1.25f + G_Random(0.55f))));
+            } else {
+                m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
+            }
             m_iLastFireTime = level.inttime;
             return;
         }
@@ -1378,6 +1607,12 @@ void BotController::Spawned(void)
     ClearEnemy();
     m_iCuriousTime   = 0;
     m_botCmd.buttons = 0;
+    m_iPAReactMs     = 0;
+    m_iPAAcquireTime = 0;
+    // First spawn (or a team switch): replace the auto-join
+    // default gun with this bot's rolled loadout.  Later lives
+    // keep it; Killed() re-rolls for the next spawn.
+    PA_RollLoadout(false);
 }
 
 void BotController::Think()
@@ -1418,11 +1653,19 @@ void BotController::Killed(const Event& ev)
         m_vLastDeathPos = vec_zero;
     }
 
-    // Choose a new random primary weapon
-    Event event(EV_Player_PrimaryDMWeapon);
-    event.AddString("auto");
+    m_iPADeaths++;
+    if (PA_BotMap()) {
+        // Next life, new class/weapon roll (applies on respawn
+        // via EquipWeapons; dm_primary marker set by the
+        // select flow, so no PrimaryDMWeapon "auto" here).
+        PA_RollLoadout(true);
+    } else {
+        // Choose a new random primary weapon
+        Event event(EV_Player_PrimaryDMWeapon);
+        event.AddString("auto");
 
-    controlledEnt->ProcessEvent(event);
+        controlledEnt->ProcessEvent(event);
+    }
 
     //
     // This is useful to change nationality in Spearhead and Breakthrough
@@ -1436,6 +1679,7 @@ void BotController::Killed(const Event& ev)
 
 void BotController::GotKill(const Event& ev)
 {
+    m_iPAKills++;
     ClearEnemy();
     m_iCuriousTime = 0;
 

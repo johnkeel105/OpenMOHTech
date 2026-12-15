@@ -224,6 +224,16 @@ static paWldGlobalLight_t pa_globalLight;
 static paConvexBrush_t *pa_convex;
 static int pa_numConvex;
 static int pa_maxConvex;
+/* WaterObjectDesc volumes, built from instances at map load:
+   authored XY bounds + surface z (world_pos, as rendered). */
+typedef struct {
+	float mins[3];
+	float maxs[3];
+	float surfaceZ;
+} paWaterVol_t;
+static paWaterVol_t *pa_waterVols;
+static int pa_numWaterVols;
+static int pa_maxWaterVols;
 static paWdbRecord_t *pa_wdb;
 static int pa_numWdb;
 static int pa_maxWdb;
@@ -437,6 +447,11 @@ int PA_Convex_PointContents( const float point[3] ) {
 	for ( i = 0; i < pa_numConvex; i++ ) {
 		const paConvexBrush_t *br = &pa_convex[i];
 		qboolean inside = br->numFaces > 0;
+		if ( point[0] < br->mins[0] || point[0] > br->maxs[0] ||
+		     point[1] < br->mins[1] || point[1] > br->maxs[1] ||
+		     point[2] < br->mins[2] || point[2] > br->maxs[2] ) {
+			continue;
+		}
 		for ( f = 0; f < br->numFaces && inside; f++ ) {
 			const float *pl = br->planes[f];
 			if ( pl[0] * point[0] + pl[1] * point[1] +
@@ -450,6 +465,123 @@ int PA_Convex_PointContents( const float point[3] ) {
 		}
 	}
 	return contents;
+}
+
+int PA_Water_NumVolumes( void ) { return pa_numWaterVols; }
+
+/* Combined PA point contents for CM_PointContents: ConvexBrush
+   volumes plus WaterObjectDesc water.  The ocean rectangle
+   overlaps shoreline land, so a point under terrain that rises
+   above the surface is land, not water; a point below the
+   seabed inside the bounds still reads water (authored bounds
+   are the only bottom retail gives us). */
+int PA_PointContents( const float point[3] ) {
+	int i, contents = PA_Convex_PointContents( point );
+	for ( i = 0; i < pa_numWaterVols; i++ ) {
+		const paWaterVol_t *w = &pa_waterVols[i];
+		float ground;
+		if ( point[0] < w->mins[0] || point[0] > w->maxs[0] ||
+		     point[1] < w->mins[1] || point[1] > w->maxs[1] ||
+		     point[2] > w->surfaceZ || point[2] < w->mins[2] ) {
+			continue;
+		}
+		if ( PA_Terrain_HeightAt( point[0], point[1], &ground ) &&
+		     ground > w->surfaceZ + 2.0f &&
+		     point[2] < ground ) {
+			continue;	/* land above the waterline */
+		}
+		contents |= 0x20;	/* CONTENTS_WATER */
+		break;
+	}
+	return contents;
+}
+
+/* Swept box vs ConvexBrush volumes: box centre segment against
+   each brush's planes expanded by the box support function
+   (Cyrus-Beck).  Water volumes are not solid. */
+qboolean PA_Convex_Trace( const float start[3], const float end[3],
+		const float mins[3], const float maxs[3], float *fraction,
+		float normal[3], qboolean *startsolid, qboolean *allsolid ) {
+	float centre[3], half[3], dir[3];
+	float bestT = *fraction;
+	const float *bestPlane = NULL;
+	int i, f;
+	if ( !pa_numConvex ) return qfalse;
+	for ( i = 0; i < 3; i++ ) {
+		centre[i] = start[i] + ( mins[i] + maxs[i] ) * 0.5f;
+		half[i] = ( maxs[i] - mins[i] ) * 0.5f;
+		dir[i] = end[i] - start[i];
+	}
+	for ( i = 0; i < pa_numConvex; i++ ) {
+		const paConvexBrush_t *br = &pa_convex[i];
+		float tEnter = 0, tLeave = bestT;
+		const float *enterPlane = NULL;
+		qboolean ok = qtrue;
+		if ( br->isWater || br->numFaces <= 0 ) continue;
+		/* AABB reject (expanded by box) */
+		if ( br->maxs[0] < centre[0] - half[0] &&
+			 br->maxs[0] < centre[0] + dir[0] - half[0] ) continue;
+		if ( br->mins[0] > centre[0] + half[0] &&
+			 br->mins[0] > centre[0] + dir[0] + half[0] ) continue;
+		if ( br->maxs[1] < centre[1] - half[1] &&
+			 br->maxs[1] < centre[1] + dir[1] - half[1] ) continue;
+		if ( br->mins[1] > centre[1] + half[1] &&
+			 br->mins[1] > centre[1] + dir[1] + half[1] ) continue;
+		if ( br->maxs[2] < centre[2] - half[2] &&
+			 br->maxs[2] < centre[2] + dir[2] - half[2] ) continue;
+		if ( br->mins[2] > centre[2] + half[2] &&
+			 br->mins[2] > centre[2] + dir[2] + half[2] ) continue;
+		for ( f = 0; f < br->numFaces; f++ ) {
+			const float *pl = br->planes[f];
+			float support = fabsf( pl[0] ) * half[0] +
+				fabsf( pl[1] ) * half[1] +
+				fabsf( pl[2] ) * half[2];
+			float dist0 = pl[0]*centre[0] + pl[1]*centre[1] +
+				pl[2]*centre[2] - ( pl[3] + support );
+			float denom = pl[0]*dir[0] + pl[1]*dir[1] +
+				pl[2]*dir[2];
+			if ( denom < -0.000001f ) {
+				float t = -dist0 / denom;
+				if ( t > tEnter ) {
+					tEnter = t;
+					enterPlane = pl;
+				}
+			} else if ( denom > 0.000001f ) {
+				float t = -dist0 / denom;
+				if ( t < tLeave ) tLeave = t;
+			} else if ( dist0 > 0 ) {
+				ok = qfalse;
+				break;
+			}
+			if ( tEnter > tLeave ) { ok = qfalse; break; }
+		}
+		if ( !ok || tEnter > bestT ) continue;
+		if ( tEnter <= 0 ) {
+			/* Starting inside the expanded brush.  If the
+			   segment leaves within this trace it is an
+			   escape: do not flag startsolid, or pmove
+			   treats a successful escape as stuck (the
+			   startsolid leak).  Only a segment that stays
+			   inside for the whole trace is allsolid. */
+			if ( tLeave >= bestT && bestT > 0 ) {
+				*startsolid = qtrue;
+				*allsolid = qtrue;
+				*fraction = 0;
+				normal[0] = normal[1] = 0;
+				normal[2] = 1;
+				return qtrue;
+			}
+			continue;
+		}
+		bestT = tEnter;
+		bestPlane = enterPlane;
+	}
+	if ( !bestPlane ) return qfalse;
+	*fraction = bestT;
+	normal[0] = bestPlane[0];
+	normal[1] = bestPlane[1];
+	normal[2] = bestPlane[2];
+	return qtrue;
 }
 
 /* .wdb DBRecord tree walk (separate from PA_Walk: records nest
@@ -760,19 +892,25 @@ static void PA_Terrain_LoadHeightfield( void ) {
 		pa_hfHeights[i] = -1e30f;
 		span[i] = 32767;
 	}
-	for ( off = 0; off + 12 + 3072 + 4 + 289 * 36 <= len; off++ ) {
+	for ( off = 0; off + 12 + 4 + 289 * 36 <= len; off++ ) {
 		const byte *idxp, *vertp;
 		float v[289][3];
 		float pmin[2], pmax[2];
 		int patchSpan, t, gx0, gx1, gy0, gy1, gx, gy;
-		if ( PA_HfRd32( d, off ) != 1536 ||
+		int numIdx = (int)PA_HfRd32( d, off );
+		int idxBytes = (int)PA_HfRd32( d, off + 8 );
+		/* clipped patches ship <1536 indices (30/85 Bataan);
+		   accepting only full patches left collision holes
+		   exactly where the renderer had visual holes */
+		if ( numIdx < 3 || numIdx > 1536 || numIdx % 3 != 0 ||
 			 PA_HfRd32( d, off + 4 ) != 289 ||
-			 PA_HfRd32( d, off + 8 ) != 3072 ) {
+			 idxBytes != numIdx * 2 ||
+			 off + 12 + idxBytes + 4 + 289 * 36 > len ) {
 			continue;
 		}
 		idxp = d + off + 12;
-		vertp = idxp + 3072 + 4;
-		if ( PA_HfRd32( d, off + 12 + 3072 ) != 289 * 36 ) continue;
+		vertp = idxp + idxBytes + 4;
+		if ( PA_HfRd32( d, off + 12 + idxBytes ) != 289 * 36 ) continue;
 		patches++;
 		pmin[0] = pmin[1] = 1e30f;
 		pmax[0] = pmax[1] = -1e30f;
@@ -786,6 +924,12 @@ static void PA_Terrain_LoadHeightfield( void ) {
 			if ( v[i][0] > pmax[0] ) pmax[0] = v[i][0];
 			if ( v[i][1] > pmax[1] ) pmax[1] = v[i][1];
 		}
+		if ( pmin[0] < mins[0] - scale[0] ||
+			 pmax[0] > mins[0] + 2049.0f * scale[0] ||
+			 pmin[1] < mins[1] - scale[1] ||
+			 pmax[1] > mins[1] + 2049.0f * scale[1] ) {
+			continue;	/* byte-scan false hit */
+		}
 		patchSpan = (int)( ( pmax[0] - pmin[0] ) / scale[0] );
 		if ( patchSpan < 1 ) patchSpan = 1;
 		if ( patchSpan > 32766 ) patchSpan = 32766;
@@ -797,7 +941,7 @@ static void PA_Terrain_LoadHeightfield( void ) {
 		if ( gy0 < 0 ) gy0 = 0;
 		if ( gx1 >= PA_HF_N ) gx1 = PA_HF_N - 1;
 		if ( gy1 >= PA_HF_N ) gy1 = PA_HF_N - 1;
-		for ( t = 0; t < 1536; t += 3 ) {
+		for ( t = 0; t < numIdx; t += 3 ) {
 			int ia = idxp[t*2] | ( idxp[t*2+1] << 8 );
 			int ib = idxp[t*2+2] | ( idxp[t*2+3] << 8 );
 			int ic = idxp[t*2+4] | ( idxp[t*2+5] << 8 );
@@ -853,6 +997,39 @@ static void PA_Terrain_LoadHeightfield( void ) {
 	}
 	Z_Free( span );
 	FS_FreeFile( d );
+	if ( patches > 0 && filled > 0 &&
+		 filled < PA_HF_N * PA_HF_N ) {
+		/* Fill holes (patch tiling does not cover the whole
+		   extent: Bataan 77%): dilate nearest heights inward
+		   so HeightAt never drops out mid-map and characters
+		   do not fall through gaps at patch/extent edges. */
+		int pass, remaining = PA_HF_N * PA_HF_N - filled;
+		int holeFilled = 0;
+		for ( pass = 0; pass < PA_HF_N && remaining > 0; pass++ ) {
+			int gx, gy, progressed = 0;
+			for ( gy = 0; gy < PA_HF_N; gy++ ) {
+				for ( gx = 0; gx < PA_HF_N; gx++ ) {
+					int cell = gy * PA_HF_N + gx;
+					float sum = 0;
+					int cnt = 0;
+					if ( pa_hfHeights[cell] > -1e29f ) continue;
+					if ( gx > 0 && pa_hfHeights[cell-1] > -1e29f ) { sum += pa_hfHeights[cell-1]; cnt++; }
+					if ( gx+1 < PA_HF_N && pa_hfHeights[cell+1] > -1e29f ) { sum += pa_hfHeights[cell+1]; cnt++; }
+					if ( gy > 0 && pa_hfHeights[cell-PA_HF_N] > -1e29f ) { sum += pa_hfHeights[cell-PA_HF_N]; cnt++; }
+					if ( gy+1 < PA_HF_N && pa_hfHeights[cell+PA_HF_N] > -1e29f ) { sum += pa_hfHeights[cell+PA_HF_N]; cnt++; }
+					if ( cnt ) {
+						pa_hfHeights[cell] = sum / cnt;
+						progressed++;
+					}
+				}
+			}
+			holeFilled += progressed;
+			remaining -= progressed;
+			if ( !progressed ) break;
+		}
+		Com_Printf( "PA_Terrain: hole-filled %i cells (%i passes)\n",
+			holeFilled, pass );
+	}
 	if ( patches > 0 && filled > 0 ) {
 		pa_hfValid = qtrue;
 		Com_Printf( "PA_Terrain: heightfield %s patches=%i cells=%i/%i "
@@ -872,9 +1049,11 @@ qboolean PA_Terrain_HeightAt( float x, float y, float *height ) {
 	if ( !pa_hfValid ) return qfalse;
 	fx = ( x - pa_hfMins[0] ) / pa_hfCell;
 	fy = ( y - pa_hfMins[1] ) / pa_hfCell;
-	if ( fx < 0 || fy < 0 || fx > PA_HF_N - 1 || fy > PA_HF_N - 1 ) {
-		return qfalse;
-	}
+	/* clamp to extent edge instead of no-ground outside it */
+	if ( fx < 0 ) fx = 0;
+	if ( fy < 0 ) fy = 0;
+	if ( fx > PA_HF_N - 1 ) fx = PA_HF_N - 1;
+	if ( fy > PA_HF_N - 1 ) fy = PA_HF_N - 1;
 	gx = (int)fx; gy = (int)fy;
 	if ( gx >= PA_HF_N - 1 ) gx = PA_HF_N - 2;
 	if ( gy >= PA_HF_N - 1 ) gy = PA_HF_N - 2;
@@ -883,121 +1062,182 @@ qboolean PA_Terrain_HeightAt( float x, float y, float *height ) {
 	h10 = pa_hfHeights[gy * PA_HF_N + gx + 1];
 	h01 = pa_hfHeights[(gy + 1) * PA_HF_N + gx];
 	h11 = pa_hfHeights[(gy + 1) * PA_HF_N + gx + 1];
-	if ( h00 < -1e29f || h10 < -1e29f || h01 < -1e29f || h11 < -1e29f ) {
-		return qfalse;
+	{
+		/* weighted average of filled corners (holes are
+		   filled at load; this is belt-and-braces) */
+		float w[4], sum = 0, wsum = 0;
+		float h[4];
+		int i;
+		h[0]=h00; h[1]=h10; h[2]=h01; h[3]=h11;
+		w[0]=(1-fx)*(1-fy); w[1]=fx*(1-fy);
+		w[2]=(1-fx)*fy;     w[3]=fx*fy;
+		for ( i = 0; i < 4; i++ ) {
+			if ( h[i] > -1e29f ) { sum += h[i]*w[i]; wsum += w[i]; }
+		}
+		if ( wsum <= 0 ) return qfalse;
+		*height = sum / wsum;
 	}
-	*height = ( h00 * ( 1 - fx ) + h10 * fx ) * ( 1 - fy ) +
-		( h01 * ( 1 - fx ) + h11 * fx ) * fy;
 	return qtrue;
 }
 
-/* Ground height under a box footprint: centre + corners. */
+/* Ground height under a box footprint: 3x3 samples at 0.7x
+   half-extents (inside the r=15 capsule pmove traces with).
+   contact (optional) receives the argmax sample point: the
+   surface actually touched, whose gradient is the hit normal. */
 static qboolean PA_Terrain_GroundUnder( float x, float y,
-		const float mins[3], const float maxs[3], float *height ) {
-	static const float corner[5][2] = {
-		{ 0, 0 }, { 0, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }
-	};
-	float best = -1e30f;
+		const float mins[3], const float maxs[3], float *height,
+		float contact[2] ) {
+	float best = -1e30f, bx = x, by = y;
 	qboolean any = qfalse;
-	int i;
-	for ( i = 0; i < 5; i++ ) {
-		float h;
-		float sx = i == 0 ? x :
-			x + ( corner[i][0] ? maxs[0] : mins[0] ) * 0.8f;
-		float sy = i == 0 ? y :
-			y + ( corner[i][1] ? maxs[1] : mins[1] ) * 0.8f;
-		if ( PA_Terrain_HeightAt( sx, sy, &h ) ) {
-			any = qtrue;
-			if ( h > best ) best = h;
+	int ix, iy;
+	for ( iy = -1; iy <= 1; iy++ ) {
+		for ( ix = -1; ix <= 1; ix++ ) {
+			float h;
+			float sx = x + ( ix < 0 ? mins[0] :
+				ix > 0 ? maxs[0] : 0 ) * 0.7f;
+			float sy = y + ( iy < 0 ? mins[1] :
+				iy > 0 ? maxs[1] : 0 ) * 0.7f;
+			if ( PA_Terrain_HeightAt( sx, sy, &h ) ) {
+				any = qtrue;
+				if ( h > best ) { best = h; bx = sx; by = sy; }
+			}
 		}
 	}
-	if ( any ) *height = best;
+	if ( any ) {
+		*height = best;
+		if ( contact ) { contact[0] = bx; contact[1] = by; }
+	}
 	return any;
+}
+
+static void PA_Terrain_NormalAt( float px, float py, float ground,
+		float normal[3] ) {
+	float hx0, hx1, hy0, hy1, e = 4.0f, inv;
+	if ( !PA_Terrain_HeightAt( px - e, py, &hx0 ) ) hx0 = ground;
+	if ( !PA_Terrain_HeightAt( px + e, py, &hx1 ) ) hx1 = ground;
+	if ( !PA_Terrain_HeightAt( px, py - e, &hy0 ) ) hy0 = ground;
+	if ( !PA_Terrain_HeightAt( px, py + e, &hy1 ) ) hy1 = ground;
+	normal[0] = -( hx1 - hx0 ) / ( 2 * e );
+	normal[1] = -( hy1 - hy0 ) / ( 2 * e );
+	normal[2] = 1.0f;
+	inv = 1.0f / (float)sqrt( normal[0] * normal[0] +
+		normal[1] * normal[1] + 1.0f );
+	normal[0] *= inv; normal[1] *= inv; normal[2] *= inv;
 }
 
 qboolean PA_Terrain_Trace( const float start[3], const float end[3],
 		const float mins[3], const float maxs[3], float *fraction,
 		float normal[3], qboolean *startsolid, qboolean *allsolid ) {
-	float ground0, f0, prevT, prevF, dx, dy, dist;
+	/* Penetration tolerance, cf. SURFACE_CLIP_EPSILON: landing
+	   exactly on the surface must not read as startsolid next
+	   frame (that was the sink/fall-through trap). */
+	const float eps = 0.125f;
+	float ground0, f0, prevT, dx, dy, dist;
+	float contact0[2];
 	int steps, s;
 	if ( !pa_hfValid ) return qfalse;
 	if ( !PA_Terrain_GroundUnder( start[0], start[1], mins, maxs,
-			&ground0 ) ) {
+			&ground0, contact0 ) ) {
 		return qfalse;
 	}
+	dx = end[0] - start[0];
+	dy = end[1] - start[1];
 	f0 = ( start[2] + mins[2] ) - ground0;
-	if ( f0 < 0 ) {
-		*startsolid = qtrue;
+	/* Cave guard: far below the heightfield surface the
+	   terrain is a roof, not ground (27 Bataan cave spawns sit
+	   ~200u under it).  Ignore the heightfield there; BSP/COL
+	   floors carry movement. */
+	if ( ground0 - ( start[2] + maxs[2] ) > 64.0f ) {
+		return qfalse;
+	}
+	if ( f0 < -eps ) {
+		float ground1, f1;
 		/* allsolid only if the whole box is under the surface */
 		if ( start[2] + maxs[2] < ground0 ) {
+			*startsolid = qtrue;
 			*allsolid = qtrue;
 			*fraction = 0;
 			normal[0] = normal[1] = 0; normal[2] = 1;
 			return qtrue;
 		}
-		return qfalse;
+		/* Partial penetration is a real hit at fraction 0
+		   (BSP trace contract), unless the move escapes:
+		   stepping up / moving away must not stick. */
+		if ( PA_Terrain_GroundUnder( end[0], end[1], mins,
+				maxs, &ground1, NULL ) ) {
+			f1 = ( end[2] + mins[2] ) - ground1;
+			/* Escape (stepping up / moving away): return
+			   no hit and, crucially, no startsolid --
+			   flagging it leaked into cm_trace and pmove
+			   read a successful escape as stuck. */
+			if ( f1 > f0 + eps ) return qfalse;
+		}
+		*startsolid = qtrue;
+		*fraction = 0;
+		PA_Terrain_NormalAt( contact0[0], contact0[1],
+			ground0, normal );
+		return qtrue;
 	}
-	dx = end[0] - start[0];
-	dy = end[1] - start[1];
 	dist = (float)sqrt( dx * dx + dy * dy +
 		( end[2] - start[2] ) * ( end[2] - start[2] ) );
-	steps = (int)( dist / 8.0f ) + 1;
-	if ( steps > 512 ) steps = 512;
+	steps = (int)( dist / 4.0f ) + 1;
+	if ( steps > 2048 ) steps = 2048;
 	prevT = 0;
-	prevF = f0;
 	for ( s = 1; s <= steps; s++ ) {
 		float t = *fraction * s / steps;
 		float x = start[0] + dx * t;
 		float y = start[1] + dy * t;
-		float ground, f;
-		if ( !PA_Terrain_GroundUnder( x, y, mins, maxs, &ground ) ) {
+		float ground, f, contact[2];
+		if ( !PA_Terrain_GroundUnder( x, y, mins, maxs,
+				&ground, contact ) ) {
 			prevT = t;
 			continue;
 		}
 		f = ( start[2] + mins[2] +
 			( end[2] - start[2] ) * t ) - ground;
-		if ( f < 0 ) {
+		if ( ground - ( start[2] + maxs[2] +
+				( end[2] - start[2] ) * t ) > 64.0f ) {
+			prevT = t;	/* under a terrain roof */
+			continue;
+		}
+		if ( f < -eps ) {
 			/* bisect the crossing between prevT and t */
 			float lo = prevT, hi = t;
+			float hitGround = ground, hitContact[2];
 			int it;
+			hitContact[0] = contact[0];
+			hitContact[1] = contact[1];
 			for ( it = 0; it < 16; it++ ) {
 				float mid = ( lo + hi ) * 0.5f;
-				float mg, mf;
+				float mg, mf, mc[2];
 				if ( !PA_Terrain_GroundUnder(
 						start[0] + dx * mid,
 						start[1] + dy * mid,
-						mins, maxs, &mg ) ) {
+						mins, maxs, &mg, mc ) ) {
 					lo = mid;
 					continue;
 				}
 				mf = ( start[2] + mins[2] +
 					( end[2] - start[2] ) * mid ) - mg;
-				if ( mf < 0 ) hi = mid; else lo = mid;
+				if ( mf < -eps ) {
+					hi = mid;
+					hitGround = mg;
+					hitContact[0] = mc[0];
+					hitContact[1] = mc[1];
+				} else {
+					lo = mid;
+				}
 			}
 			*fraction = lo;
-			/* normal from height gradient at the hit */
-			{
-				float hx0, hx1, hy0, hy1, e = pa_hfCell;
-				float px = start[0] + dx * lo;
-				float py = start[1] + dy * lo;
-				float inv;
-				if ( !PA_Terrain_HeightAt( px - e, py, &hx0 ) ) hx0 = ground;
-				if ( !PA_Terrain_HeightAt( px + e, py, &hx1 ) ) hx1 = ground;
-				if ( !PA_Terrain_HeightAt( px, py - e, &hy0 ) ) hy0 = ground;
-				if ( !PA_Terrain_HeightAt( px, py + e, &hy1 ) ) hy1 = ground;
-				normal[0] = -( hx1 - hx0 ) / ( 2 * e );
-				normal[1] = -( hy1 - hy0 ) / ( 2 * e );
-				normal[2] = 1.0f;
-				inv = 1.0f / (float)sqrt( normal[0] * normal[0] +
-					normal[1] * normal[1] + 1.0f );
-				normal[0] *= inv; normal[1] *= inv; normal[2] *= inv;
-			}
+			/* normal at the contact sample, not the centre:
+			   centre gradient on a convex slope under-clips
+			   velocity and the uphill corner snags. */
+			PA_Terrain_NormalAt( hitContact[0],
+				hitContact[1], hitGround, normal );
 			return qtrue;
 		}
 		prevT = t;
-		prevF = f;
 	}
-	(void)prevF;
 	return qfalse;
 }
 
@@ -1010,14 +1250,17 @@ void PA_Wld_Clear( void ) {
 	if ( pa_instances ) Z_Free( pa_instances );
 	if ( pa_overrides ) Z_Free( pa_overrides );
 	if ( pa_convex ) Z_Free( pa_convex );
+	if ( pa_waterVols ) Z_Free( pa_waterVols );
 	if ( pa_wdb ) Z_Free( pa_wdb );
 	pa_instances = NULL;
 	pa_overrides = NULL;
 	pa_convex = NULL;
+	pa_waterVols = NULL;
 	pa_wdb = NULL;
 	pa_numInstances = pa_maxInstances = 0;
 	pa_numOverrides = pa_maxOverrides = 0;
 	pa_numConvex = pa_maxConvex = 0;
+	pa_numWaterVols = pa_maxWaterVols = 0;
 	pa_numWdb = pa_maxWdb = 0;
 	pa_convexListHavoc = 0;
 	pa_terrainFile[0] = '\0';
@@ -1203,6 +1446,47 @@ int PA_Wld_LoadForMap( const char *mapName ) {
 	}
 
 	PA_Terrain_LoadHeightfield();
+
+	/* Water volumes from retail WaterObjectDesc instances:
+	   surface = world_pos z (renderer draws the plane there),
+	   bounds = world_min/world_max.  If the authored z bounds
+	   do not bracket the surface, only the surface is trusted
+	   and the volume extends below it. */
+	for ( i = 0; i < pa_numInstances; i++ ) {
+		const paWldInstance_t *inst = &pa_instances[i];
+		paWaterVol_t *w;
+		if ( strcmp( inst->className, "WaterObjectDesc" ) ) {
+			continue;
+		}
+		if ( pa_numWaterVols >= pa_maxWaterVols ) {
+			int newMax = pa_maxWaterVols ? pa_maxWaterVols * 2 : 16;
+			paWaterVol_t *grown = (paWaterVol_t *)Z_Malloc(
+				(int)( sizeof( *grown ) * newMax ) );
+			if ( pa_waterVols ) {
+				memcpy( grown, pa_waterVols,
+					sizeof( *grown ) * pa_numWaterVols );
+				Z_Free( pa_waterVols );
+			}
+			pa_waterVols = grown;
+			pa_maxWaterVols = newMax;
+		}
+		w = &pa_waterVols[pa_numWaterVols++];
+		memcpy( w->mins, inst->worldMin, sizeof( w->mins ) );
+		memcpy( w->maxs, inst->worldMax, sizeof( w->maxs ) );
+		w->surfaceZ = inst->origin[2] ? inst->origin[2] :
+			0.5f * ( inst->worldMin[2] + inst->worldMax[2] );
+		if ( w->mins[2] >= w->surfaceZ ) {
+			w->mins[2] = w->surfaceZ - 4096.0f;
+		}
+	}
+	if ( pa_numWaterVols > 0 ) {
+		Com_Printf( "PA_Water: %i volumes, first surface z=%.0f "
+			"bounds (%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n",
+			pa_numWaterVols, pa_waterVols[0].surfaceZ,
+			pa_waterVols[0].mins[0], pa_waterVols[0].mins[1],
+			pa_waterVols[0].mins[2], pa_waterVols[0].maxs[0],
+			pa_waterVols[0].maxs[1], pa_waterVols[0].maxs[2] );
+	}
 
 	return pa_numInstances;
 }

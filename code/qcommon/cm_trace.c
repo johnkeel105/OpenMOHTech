@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "vita_prof.h"
 #include "cm_local.h"
 #include "pa_wld.h"
+#include "pa_gr2.h"
 #include "surfaceflags.h"
 
 // always use bbox vs. bbox collision and never capsule vs. bbox or vice versa
@@ -1460,30 +1461,64 @@ void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 		}
 	}
 
-	// Pacific Assault .ter heightfield ground (no-op on AA maps):
-	// BSP brushes carry buildings/clip, terrain carries the ground.
+	// Pacific Assault collision layers (no-op on AA maps):
+	// BSP brushes carry buildings/clip, .ter heightfield the
+	// ground, COL/hull meshes props/buildings, ConvexBrush
+	// authored volumes.  Keep the closest hit.
 	if( !model && ( brushmask & CONTENTS_SOLID ) &&
-			PA_Terrain_HasHeightfield() ) {
-		float frac = tw.trace.fraction;
-		vec3_t normal;
-		qboolean startsolid = qfalse, allsolid = qfalse;
-		if( PA_Terrain_Trace( start, end, mins, maxs, &frac, normal,
-				&startsolid, &allsolid ) ) {
-			if( frac < tw.trace.fraction || allsolid ) {
+			( PA_Terrain_HasHeightfield() ||
+			  PA_Col_HasCollision() ) ) {
+		int layer;
+		for( layer = 0; layer < 3; layer++ ) {
+			float frac = tw.trace.fraction;
+			vec3_t normal;
+			qboolean startsolid = qfalse, allsolid = qfalse;
+			qboolean hit;
+			if( layer == 0 ) {
+				hit = PA_Terrain_Trace( start, end, mins,
+					maxs, &frac, normal, &startsolid,
+					&allsolid );
+			} else if( layer == 1 ) {
+				hit = PA_Col_Trace( start, end, mins,
+					maxs, &frac, normal, &startsolid,
+					&allsolid );
+			} else {
+				hit = PA_Convex_Trace( start, end, mins,
+					maxs, &frac, normal, &startsolid,
+					&allsolid );
+			}
+			if( hit && ( frac < tw.trace.fraction ||
+					allsolid ) ) {
 				tw.trace.fraction = frac;
-				VectorCopy( normal, tw.trace.plane.normal );
+				VectorCopy( normal,
+					tw.trace.plane.normal );
+				/* endpos not computed yet; plane
+				   through the hit point */
 				tw.trace.plane.dist =
-					DotProduct( tw.trace.endpos, normal );
+					( start[0] + frac *
+					  ( end[0] - start[0] ) ) *
+					  normal[0] +
+					( start[1] + frac *
+					  ( end[1] - start[1] ) ) *
+					  normal[1] +
+					( start[2] + frac *
+					  ( end[2] - start[2] ) ) *
+					  normal[2];
 				tw.trace.contents = CONTENTS_SOLID;
 				tw.trace.surfaceFlags = 0;
 				tw.trace.entityNum = ENTITYNUM_WORLD;
 			}
-			if( allsolid ) {
+			/* Only a layer that actually blocks may flag
+			   startsolid/allsolid.  A PA layer reporting
+			   startsolid on an escape trace (no hit) must
+			   not leak into the combined trace, or pmove
+			   treats escaping penetration as stuck. */
+			if( hit && allsolid ) {
 				tw.trace.allsolid = qtrue;
 			}
-		}
-		if( startsolid ) {
-			tw.trace.startsolid = qtrue;
+			if( hit && startsolid ) {
+				tw.trace.startsolid = qtrue;
+			}
 		}
 	}
 

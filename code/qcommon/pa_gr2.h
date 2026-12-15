@@ -158,4 +158,12 @@ void PA_Gr2_SkinVertex( const paGr2Mesh_t *mesh, int vertIndex,
 // log loaded/failed counts.  No instances = no-op (AA unaffected).
 void PA_Gr2_LoadForWldInstances( void );
 
+/* COL/hull mesh collision baked from .wld instances (pa_gr2.c).
+   PA_Col_Trace mirrors PA_Terrain_Trace's contract. */
+void PA_Col_BakeForWldInstances( void );
+qboolean PA_Col_HasCollision( void );
+qboolean PA_Col_Trace( const float start[3], const float end[3],
+	const float mins[3], const float maxs[3], float *fraction,
+	float normal[3], qboolean *startsolid, qboolean *allsolid );
+
 #endif // PA_GR2_H

@@ -1671,6 +1671,8 @@ void CL_InitInput( void ) {
 	Cmd_AddCommand("+attackprimary", IN_AttackPrimaryDown);
 	Cmd_AddCommand("-attackprimary", IN_AttackPrimaryUp);
 	Cmd_AddCommand("+attacksecondary", IN_AttackSecondaryDown);
+	Cmd_AddCommand("+playeraim", IN_Button12Down);
+	Cmd_AddCommand("-playeraim", IN_Button12Up);
 	Cmd_AddCommand("-attacksecondary", IN_AttackSecondaryUp);
 	Cmd_AddCommand("+use", IN_Button3Down);
 	Cmd_AddCommand("-use", IN_Button3Up);

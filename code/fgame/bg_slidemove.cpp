@@ -304,5 +304,20 @@ void PM_StepSlideMove(qboolean gravity)
         PM_ClipVelocity(pm->ps->velocity, trace.plane.normal, pm->ps->velocity, OVERCLIP);
     }
 
+    /* PA terrain: stepping up a slope that still blocks (or a
+       startsolid down-trace) can end behind the no-step slide;
+       keep whichever got further horizontally. */
+    {
+        float stepDist = (pm->ps->origin[0] - start_o[0]) * (pm->ps->origin[0] - start_o[0]) +
+                         (pm->ps->origin[1] - start_o[1]) * (pm->ps->origin[1] - start_o[1]);
+        float nostepDist = (nostep_o[0] - start_o[0]) * (nostep_o[0] - start_o[0]) +
+                           (nostep_o[1] - start_o[1]) * (nostep_o[1] - start_o[1]);
+        if (stepDist < nostepDist - 0.01f) {
+            VectorCopy(nostep_o, pm->ps->origin);
+            VectorCopy(nostep_v, pm->ps->velocity);
+            return;
+        }
+    }
+
     pm->stepped = qtrue;
 }

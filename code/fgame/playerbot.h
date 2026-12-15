@@ -104,6 +104,8 @@ private:
     bool   m_bPathing;
     bool   m_bPADirect;   // PA: steering straight at m_vTargetPos, no navmesh path
     int    m_iPALastLog;
+    Vector m_vSmoothDir;  // PA: low-passed wish direction (no snap turns)
+    bool   m_bSmoothDirValid;
 
     ///
     /// Collision detection
@@ -179,6 +181,21 @@ private:
     Vector m_vAimOffset;
     int    m_iLastAimTime;
 
+    // Pacific Assault bot depth: per-bot skill, retail class/weapon
+    // loadout (pa_weapons index), engagement reaction roll, aim
+    // drift target, strafe goal and trigger cadence.  -1 = unset.
+    float  m_fPASkill;       // 0.8 (sharp) .. 1.3 (sloppy) aim/reaction scale
+    int    m_iPAWeaponIdx;   // pa_weapons[] index of the spawn gun
+    int    m_iPATeam;        // team the loadout was rolled for
+    int    m_iPAReactMs;     // reaction roll for the current engagement
+    int    m_iPAAcquireTime; // when the current enemy was first seen
+    Vector m_vPAAimTarget;   // aim offset drifts toward this, then re-rolls
+    int    m_iPANextTrigger; // next semi-auto trigger press (ms)
+    int    m_iPAStrafeTime;  // next strafe-goal re-roll (ms)
+    int    m_iPAKills;
+    int    m_iPADeaths;
+    int    m_iPALastStatsLog;
+
     Vector            m_vLastCuriousPos;
     Vector            m_vNewCuriousPos;
     Vector            m_vOldEnemyPos;
@@ -210,6 +227,7 @@ private:
     Weapon *FindWeaponWithAmmo(void);
     Weapon *FindMeleeWeapon(void);
     void    UseWeaponWithAmmo(void);
+    void    PA_RollLoadout(bool force); // PA: class+weapon via retail select commands
 
     void CheckUse(void);
     bool CheckWindows(void);

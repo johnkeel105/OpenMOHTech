@@ -63,6 +63,8 @@ BotMovement::BotMovement()
     m_bPathing       = false;
     m_bPADirect      = false;
     m_iPALastLog     = 0;
+    m_vSmoothDir     = vec_zero;
+    m_bSmoothDirValid = false;
     m_iTempAwayState = 0;
     m_fAttractTime   = 0;
 
@@ -125,10 +127,14 @@ void BotMovement::MoveThink(usercmd_t& botcmd)
     if (m_iTempAwayState == 2 && level.inttime >= m_iTempAwayTime + 750) {
         m_iTempAwayState = 0;
 
-        PathSearchParameter parameters;
-        parameters.entity     = controlledEntity;
-        parameters.fallHeight = maxFallHeight;
-        m_pPath->FindPath(controlledEntity->origin, m_vTargetPos, parameters);
+        if (!m_bPADirect) {
+            PathSearchParameter parameters;
+            parameters.entity     = controlledEntity;
+            parameters.fallHeight = maxFallHeight;
+            m_pPath->FindPath(controlledEntity->origin, m_vTargetPos, parameters);
+        }
+        // PA direct: m_vTargetPos is still the goal; steering
+        // resumes at it after the sidestep, no path query.
 
         m_iLastMoveTime  = level.inttime;
         m_iCheckPathTime = level.inttime;
@@ -191,7 +197,10 @@ void BotMovement::MoveThink(usercmd_t& botcmd)
             m_iTempAwayState = 0;
             m_iNumBlocks     = 0;
 
-            if (!m_pPath->GetNodeCount()) {
+            if (!m_pPath->GetNodeCount() && !m_bPADirect) {
+                // No path: random-walk.  PA direct steering has no
+                // nodes by design, and this used to replace its
+                // real target with a random point every second.
                 m_vTargetPos   = controlledEntity->origin + Vector(G_CRandom(512), G_CRandom(512), G_CRandom(512));
                 m_vCurrentGoal = m_vTargetPos;
             }
@@ -217,7 +226,30 @@ void BotMovement::MoveThink(usercmd_t& botcmd)
 
             m_pPath->Clear();
 
-            if (m_iNumBlocks < 2) {
+            if (m_bPADirect) {
+                // Sidestep around whatever blocked us: probe both
+                // sides at step height and take the clearer one.
+                // (Generic path below set the goal to target+offset,
+                // i.e. still straight through the obstacle.)
+                Vector fwd = delta;
+                fwd.z      = 0;
+                fwd.normalize();
+                const Vector side(-fwd.y, fwd.x, 0);
+                const float  step = m_iNumBlocks < 2 ? 192.0f : 320.0f;
+                Vector       mins = controlledEntity->mins;
+                Vector       maxs = controlledEntity->maxs;
+                maxs.z -= STEPSIZE;
+                const Vector org = controlledEntity->origin + Vector(0, 0, STEPSIZE);
+                trace_t      trR = G_Trace(org, mins, maxs, org + side * step,
+                                           controlledEntity, MASK_PLAYERSOLID,
+                                           true, "PA bot sidestep");
+                trace_t      trL = G_Trace(org, mins, maxs, org - side * step,
+                                           controlledEntity, MASK_PLAYERSOLID,
+                                           true, "PA bot sidestep");
+                const float  sign = trR.fraction >= trL.fraction ? 1.0f : -1.0f;
+                m_vCurrentGoal    = controlledEntity->origin + side * (sign * step)
+                                    + fwd * 64;
+            } else if (m_iNumBlocks < 2) {
                 dir   = -delta;
                 dir.z = 0;
                 dir.normalize();
@@ -279,6 +311,54 @@ void BotMovement::MoveThink(usercmd_t& botcmd)
         m_vCurrentDir = CalculateDir(vDelta);
     } else {
         m_vCurrentDir = CalculateDir(m_vCurrentGoal - controlledEntity->origin);
+    }
+
+    if (m_bPADirect) {
+        // Low-pass the wish direction: direct steering recomputed
+        // it from scratch every frame, so collision-avoidance
+        // waypoint flips snapped the bot's run direction (and
+        // facing) instantly.  ~6/s still turns crisply.
+        if (!m_bSmoothDirValid) {
+            m_vSmoothDir      = m_vCurrentDir;
+            m_bSmoothDirValid = true;
+        } else {
+            const float k = Q_min(1.0f, level.frametime * 6.0f);
+            m_vSmoothDir += (m_vCurrentDir - m_vSmoothDir) * k;
+            m_vSmoothDir.z = 0;
+            if (m_vSmoothDir.lengthSquared() > 0.001f) {
+                m_vSmoothDir.normalize();
+                m_vCurrentDir = m_vSmoothDir;
+            } else {
+                m_vSmoothDir = m_vCurrentDir;
+            }
+        }
+    }
+
+    if (m_bPADirect && controlledEntity->velocity.z > -200) {
+        // Edge/hole guard: PA terrain has heightfield holes bots
+        // fell through dozens of times per match.  Probe the
+        // ground ahead; if it drops away, deflect to the side
+        // that still has ground instead of walking off.
+        auto groundAt = [&](const Vector& dir, float ahead) {
+            const Vector at = controlledEntity->origin + dir * ahead
+                              + Vector(0, 0, STEPSIZE);
+            trace_t tr = G_Trace(at, vec_zero, vec_zero,
+                                 at - Vector(0, 0, STEPSIZE + 320),
+                                 controlledEntity, MASK_PLAYERSOLID,
+                                 true, "PA bot edge guard");
+            return tr.fraction < 1.0f;
+        };
+        if (!groundAt(m_vCurrentDir, 56) || !groundAt(m_vCurrentDir, 112)) {
+            const Vector side(-m_vCurrentDir.y, m_vCurrentDir.x, 0);
+            if (groundAt(side, 72)) {
+                m_vCurrentDir = side;
+            } else if (groundAt(-side, 72)) {
+                m_vCurrentDir = -side;
+            } else {
+                m_vCurrentDir = -m_vCurrentDir;
+            }
+            m_vSmoothDir = m_vCurrentDir;
+        }
     }
 
     vWishDir = CalculateRelativeWishDirection(m_vCurrentDir);
@@ -399,8 +479,13 @@ void BotMovement::CheckJump(usercmd_t& botcmd)
         "BotController::CheckJump"
     );
 
-    // No need to jump
-    if (!trace.startsolid && trace.fraction > 0.5f) {
+    // No need to jump.  A walkable slope (same MIN_WALK_NORMAL
+    // limit pmove uses) rising into the step-height probe is
+    // ground to walk up, not an obstacle to jump: on PA terrain
+    // this probe hits every moderate uphill.
+    if (!trace.startsolid
+        && (trace.fraction > 0.5f
+            || (trace.fraction < 1.0f && trace.plane.normal[2] >= MIN_WALK_NORMAL))) {
         m_bJump = false;
         return;
     }
@@ -588,6 +673,20 @@ void BotMovement::AvoidPath(
         m_pPath = IPather::CreatePather();
     }
 
+    if (PA_BotSteerActive()) {
+        // No navmesh query on PA (see MoveTo): steer away directly.
+        m_pPath->Clear();
+        NewMove();
+        Vector dir = vDir;
+        dir.z      = 0;
+        dir.normalize();
+        m_bPADirect     = true;
+        m_vTargetPos    = controlledEntity->origin + dir * Q_min(fAvoidRadius, 2048.0f);
+        m_vCurrentGoal  = m_vTargetPos;
+        m_iLastMoveTime = level.inttime;
+        return;
+    }
+
     m_pPath->FindPathAway(controlledEntity->origin, vAvoid, vDir, fAvoidRadius, parameters);
 
     NewMove();
@@ -633,6 +732,16 @@ void BotMovement::MoveNear(Vector vNear, float fRadius, float *vLeashHome, float
 
     if (!m_pPath) {
         m_pPath = IPather::CreatePather();
+    }
+
+    if (PA_BotSteerActive()) {
+        m_pPath->Clear();
+        NewMove();
+        m_bPADirect     = true;
+        m_vTargetPos    = vNear;
+        m_vCurrentGoal  = vNear;
+        m_iLastMoveTime = level.inttime;
+        return;
     }
 
     m_pPath->FindPathNear(controlledEntity->origin, vNear, fRadius, parameters);
@@ -936,7 +1045,9 @@ Vector BotMovement::FixDeltaFromCollision(const Vector& delta)
         return delta;
     }
 
-    if (level.inttime < m_iCollisionCheckTime + 250 || m_bJump) {
+    // PA direct steering has no navmesh to keep it off walls, so
+    // probe more often than the path-following default.
+    if (level.inttime < m_iCollisionCheckTime + (m_bPADirect ? 150 : 250) || m_bJump) {
         if (m_bAvoidCollision) {
             newDelta = m_vTempCollisionAvoidance - controlledEntity->origin;
             if (newDelta.lengthSquared() > Square(16)) {
@@ -964,7 +1075,11 @@ Vector BotMovement::FixDeltaFromCollision(const Vector& delta)
     maxs = controlledEntity->maxs;
     maxs.z -= STEPSIZE;
 
-    maxDist = Q_min(dist, 32);
+    // 32u at 287u/s run speed is ~0.1s of warning; PA bots steer
+    // straight at targets over terrain, so look ~0.35s ahead.
+    maxDist = m_bPADirect
+                  ? Q_min(dist, Q_clamp_float(controlledEntity->velocity.length() * 0.35f, 48.0f, 128.0f))
+                  : Q_min(dist, 32);
 
     stepOrg       = controlledEntity->origin + Vector(0, 0, STEPSIZE);
     target        = controlledEntity->origin + forward * maxDist;
@@ -995,6 +1110,14 @@ Vector BotMovement::FixDeltaFromCollision(const Vector& delta)
             up      = upXY;
             target  = targetXY;
         }
+    }
+
+    // Walkable slope, not a wall: the probe runs at step height,
+    // so PA terrain rising >STEPSIZE over the 32u probe read as a
+    // blocking obstacle and bots steered sideways on every
+    // moderate uphill.  Same MIN_WALK_NORMAL limit as pmove.
+    if (trace.fraction < 1.0 && trace.plane.normal[2] >= MIN_WALK_NORMAL) {
+        return delta;
     }
 
     if (trace.fraction < 1.0) {
@@ -1034,15 +1157,15 @@ Vector BotMovement::FixDeltaFromCollision(const Vector& delta)
             // By default use the one with higher fraction
             //
             if (bestLeftFrac > bestRightFrac) {
-                m_vTempCollisionAvoidance = bestLeftPos + forward * 64;
+                m_vTempCollisionAvoidance = bestLeftPos + forward * (m_bPADirect ? 96 : 64);
             } else if (bestLeftFrac < bestRightFrac) {
-                m_vTempCollisionAvoidance = bestRightPos + forward * 64;
+                m_vTempCollisionAvoidance = bestRightPos + forward * (m_bPADirect ? 96 : 64);
             } else {
                 // Randomly choose direction if both are the same
                 if (Vector::DistanceSquared(bestLeftPos, dest) > Vector::DistanceSquared(bestRightPos, dest)) {
-                    m_vTempCollisionAvoidance = bestRightPos + forward * 64;
+                    m_vTempCollisionAvoidance = bestRightPos + forward * (m_bPADirect ? 96 : 64);
                 } else {
-                    m_vTempCollisionAvoidance = bestLeftPos + forward * 64;
+                    m_vTempCollisionAvoidance = bestLeftPos + forward * (m_bPADirect ? 96 : 64);
                 }
             }
 
@@ -1053,9 +1176,9 @@ Vector BotMovement::FixDeltaFromCollision(const Vector& delta)
             if (leftFallTrace.fraction != rightFallTrace.fraction
                 && (leftFallTrace.fraction != 1 || rightFallTrace.fraction != 1)) {
                 if (leftFallTrace.fraction == 1 && bestRightFrac) {
-                    m_vTempCollisionAvoidance = bestRightPos + forward * 64;
+                    m_vTempCollisionAvoidance = bestRightPos + forward * (m_bPADirect ? 96 : 64);
                 } else if (rightFallTrace.fraction == 1 && bestLeftFrac) {
-                    m_vTempCollisionAvoidance = bestLeftPos + forward * 64;
+                    m_vTempCollisionAvoidance = bestLeftPos + forward * (m_bPADirect ? 96 : 64);
                 }
             }
 #endif
@@ -1076,6 +1199,9 @@ Returns true if the bot has done moving
 */
 bool BotMovement::CanMoveTo(Vector vPos)
 {
+    if (PA_BotSteerActive()) {
+        return true; // direct steering attempts it; no path to test
+    }
     PathSearchParameter parameters;
     parameters.fallHeight = maxFallHeight;
     parameters.entity     = controlledEntity;
@@ -1135,9 +1261,10 @@ Stop the bot from moving
 */
 void BotMovement::ClearMove(void)
 {
-    m_bPathing   = false;
-    m_bPADirect  = false;
-    m_iNumBlocks = 0;
+    m_bPathing        = false;
+    m_bPADirect       = false;
+    m_bSmoothDirValid = false;
+    m_iNumBlocks      = 0;
 
     if (m_pPath) {
         m_pPath->Clear();
@@ -1167,7 +1294,10 @@ Vector BotMovement::GetCurrentGoal() const
 
 Vector BotMovement::GetCurrentPathDirection() const
 {
-    if (!m_pPath) {
+    if (!m_pPath || m_bPADirect || !m_pPath->GetNodeCount()) {
+        // PA direct steering has no path nodes; the pather's
+        // direction is stale/zero, which faced wandering bots
+        // along +X instead of where they were running.
         return m_vCurrentDir;
     }
     return m_pPath->GetCurrentDirection();

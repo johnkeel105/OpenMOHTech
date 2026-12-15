@@ -88,10 +88,8 @@ qboolean PA_Terrain_Trace( const float start[3], const float end[3],
    the first face vertex); a point is inside when it is behind
    every plane.  materialName classifies the volume: names with
    water/ocean are water volumes, everything else is collision.
-   Consumption today: parsed, classified, point-queryable and
-   logged at load; trace integration is deferred until campaign
-   movement needs it (BSP brushes + terrain heightfield cover the
-   shell).  PA_Convex_PointContents returns a CONTENTS_* style bit
+   Consumption: parsed, classified, point-queryable, and swept
+   in CM_BoxTrace via PA_Convex_Trace (solid volumes only).  PA_Convex_PointContents returns a CONTENTS_* style bit
    (CONTENTS_WATER 0x20 / CONTENTS_SOLID 1) or 0. */
 #define PA_CONVEX_MAX_FACES 32
 typedef struct paConvexBrush_s {
@@ -107,6 +105,22 @@ typedef struct paConvexBrush_s {
 int PA_Convex_NumBrushes( void );
 const paConvexBrush_t *PA_Convex_GetBrushes( void );
 int PA_Convex_PointContents( const float point[3] );
+
+/* Water volumes for movement (wade/swim): retail WaterObjectDesc
+   instances carry the authored surface (world_pos z, the same
+   level the renderer draws) and XY bounds (world_min/world_max);
+   a point at/below that surface inside the bounds is water,
+   unless the .ter terrain there rises above the surface (land
+   inside the ocean rectangle is not water).  ConvexBrush water
+   volumes count too.  PA_PointContents is the combined query
+   CM_PointContents ORs into the BSP contents on PA maps; the
+   wade/swim response itself is the inherited pmove waterlevel
+   behaviour (retail PA swim specifics not yet derived). */
+int PA_Water_NumVolumes( void );
+int PA_PointContents( const float point[3] );
+qboolean PA_Convex_Trace( const float start[3], const float end[3],
+	const float mins[3], const float maxs[3], float *fraction,
+	float normal[3], qboolean *startsolid, qboolean *allsolid );
 
 /* .wdb culling tree (2026-12-15): PERSISTENT DBRecord tree, each
    record carrying GeomAabb bounding_volumes, antiportals list,

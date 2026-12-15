@@ -731,6 +731,21 @@ void NavigationMap::LoadWorldMap(const char *mapname)
         return;
     }
 
+    // Pacific Assault: terrain lives in .ter/.wld, not in the BSP
+    // this mesh is built from, and PA bots direct-steer over the
+    // heightfield (g_pa_bot_steer, default on) without ever
+    // querying Recast.  Building it anyway cost seconds of load
+    // time (17.6s measured on MP_Airfield_INV) for an unused mesh.
+    // With g_pa_bot_steer 0 the build still runs, as before.
+    // MP only: LoadWorldMap is not called for single player, and
+    // an invalid navmesh already falls back to the legacy pather
+    // in IPather::CreatePather.
+    if ((!g_pa_bot_steer || g_pa_bot_steer->integer)
+        && gi.FS_ReadFile(va("maps/%s.wld", level.mapname.c_str()), NULL, qtrue) != -1) {
+        gi.Printf("Pacific Assault map, bots direct-steer: skipping Recast build\n");
+        return;
+    }
+
     if (validNavigation) {
         return;
     }

@@ -130,6 +130,8 @@ Vector Player::GunTarget(bool bNoCollision, const vec3_t position, const vec3_t 
     return vOut;
 }
 
+bool PA_RequestReload(Player *player); /* player.cpp PA guns */
+
 void Player::PlayerReload(Event *ev)
 {
     Weapon *weapon;
@@ -141,6 +143,8 @@ void Player::PlayerReload(Event *ev)
     weapon = GetActiveWeapon(WEAPON_MAIN);
 
     if (!weapon) {
+        /* PA maps: no Weapon entity, reload the .hag gun */
+        PA_RequestReload(this);
         return;
     }
 

@@ -1139,7 +1139,24 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
 
     // if set to invisible, skip (PA players: marker body instead)
     if (!s1->modelindex) {
-        CG_PA_PlayerBodyMarker(cent, bThirdPerson);
+        if (!CG_PA_PlayerBodyMarker(cent, bThirdPerson)
+            && (s1->eFlags & EF_PA_FIRING)
+            && s1->skinNum >= 21 && s1->skinNum <= 26) {
+            /* PA thrown/placed explosive: no .tik model, publish
+               'PG' marker; renderer draws the weapon's retail
+               .gr2 mesh at this origin (was invisible) */
+            refEntity_t ent;
+            memset(&ent, 0, sizeof(ent));
+            ent.reType       = RT_PORTALSURFACE;
+            ent.entityNumber = s1->number;
+            VectorCopy(cent->lerpOrigin, ent.origin);
+            VectorCopy(cent->lerpOrigin, ent.oldorigin);
+            AnglesToAxis(cent->lerpAngles, ent.axis);
+            ent.shaderRGBA[0] = 'P';
+            ent.shaderRGBA[1] = 'G';
+            ent.skinNum       = s1->skinNum;
+            cgi.R_AddRefEntityToScene(&ent, ENTITYNUM_NONE);
+        }
         return;
     }
 

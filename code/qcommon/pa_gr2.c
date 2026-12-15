@@ -2020,6 +2020,25 @@ const paGr2Model_t *PA_Gr2_LoadModel( const char *path ) {
 		pa_cache[pa_cacheCount++] = model;
 	}
 	len = FS_ReadFile( path, &buf );
+	if ( len > 0 && buf ) {
+		/* .hag is a text definition (skelmodel <stem>.gr2),
+		   not Granny data: resolve to the same-stem .gr2.
+		   22 Bataan crate instances referenced a .hag. */
+		int plen = (int)strlen( path );
+		if ( plen > 4 && !Q_stricmp( path + plen - 4, ".hag" ) ) {
+			char gr2path[PA_GR2_MAX_PATH];
+			Q_strncpyz( gr2path, path, sizeof( gr2path ) );
+			Q_strncpyz( gr2path + plen - 4, ".gr2",
+				sizeof( gr2path ) - ( plen - 4 ) );
+			FS_FreeFile( buf );
+			buf = NULL;
+			len = FS_ReadFile( gr2path, &buf );
+			if ( len > 0 && buf ) {
+				Com_Printf( "PA_Gr2: %s resolved via %s\n",
+					path, gr2path );
+			}
+		}
+	}
 	if ( len <= 0 || !buf ) {
 		Com_Printf( S_COLOR_YELLOW "PA_Gr2: %s: not found\n", path );
 		return model;
@@ -2099,7 +2118,438 @@ void PA_Gr2_LoadForWldInstances( void ) {
 	}
 	Com_Printf( "PA_Gr2: %i unique models: %i loaded, %i failed/missing\n",
 		unique, loaded, failed );
+	PA_Col_BakeForWldInstances();
 }
+
+/* ------------------------------------------------------------------ */
+/* COL/hull mesh collision                                             */
+/*                                                                     */
+/* Retail .gr2 models carry collision geometry the renderer filters  */
+/* out (COL_* meshes and xgranny_hull_binding meshes: Bataan alone   */
+/* 1394 such meshes).  Nothing consumed them, so characters walked   */
+/* through buildings, sandbags, crates, trees and fell through       */
+/* floors/roofs that exist only as models -- the "holes in maps".    */
+/* Bake those triangles to world space at map load, spatial-hash     */
+/* them, and sweep the movement box as a set of sample segments      */
+/* (bottom + mid-height footprint) against them.  Single-sided:      */
+/* entering a hull is blocked, leaving one is not, so a spawn or     */
+/* step that lands inside can always escape.                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct paColTri_s {
+	float v[3][3];
+	float mins[3], maxs[3];
+	float normal[3];
+	int stamp;
+} paColTri_t;
+
+typedef struct paColEntry_s {
+	int tri;
+	int next;
+} paColEntry_t;
+
+#define PA_COL_HASH 16384
+#define PA_COL_CELL 256.0f
+static paColTri_t *pa_colTris;
+static int pa_colNumTris, pa_colMaxTris;
+static int *pa_colHash;
+static paColEntry_t *pa_colEntries;
+static int pa_colNumEntries, pa_colMaxEntries;
+static int pa_colStamp;
+
+static void PA_Col_Clear( void ) {
+	if ( pa_colTris ) Z_Free( pa_colTris );
+	if ( pa_colEntries ) Z_Free( pa_colEntries );
+	if ( pa_colHash ) Z_Free( pa_colHash );
+	pa_colTris = NULL; pa_colEntries = NULL; pa_colHash = NULL;
+	pa_colNumTris = pa_colMaxTris = 0;
+	pa_colNumEntries = pa_colMaxEntries = 0;
+}
+
+static qboolean PA_Col_IsColMesh( const paGr2Mesh_t *mesh ) {
+	const char *name = mesh->name;
+	if ( mesh->hull ) return qtrue;
+	if ( !name[0] ) return qfalse;
+	return !Q_stricmpn( name, "COL_", 4 ) ||
+		strstr( name, "_COL" ) != NULL ||
+		Q_stristr( name, "collision" ) != NULL;
+}
+
+static void PA_Col_InstanceMatrix( const paWldInstance_t *inst,
+		float m[16] ) {
+	int i;
+	if ( !strcmp( inst->className, "OrientedClientEntityGroup" ) ) {
+		memcpy( m, inst->matrix, sizeof( float ) * 16 );
+		return;
+	}
+	{
+		float x = inst->quat[0], y = inst->quat[1];
+		float z = inst->quat[2], w = inst->quat[3];
+		float s = inst->scale != 0.0f ? inst->scale : 1.0f;
+		float r[9];
+		r[0]=1-2*(y*y+z*z); r[1]=2*(x*y-z*w);   r[2]=2*(x*z+y*w);
+		r[3]=2*(x*y+z*w);   r[4]=1-2*(x*x+z*z); r[5]=2*(y*z-x*w);
+		r[6]=2*(x*z-y*w);   r[7]=2*(y*z+x*w);   r[8]=1-2*(x*x+y*y);
+		for ( i = 0; i < 16; i++ ) m[i] = 0.0f;
+		m[0]=r[0]*s; m[1]=r[3]*s; m[2]=r[6]*s;
+		m[4]=r[1]*s; m[5]=r[4]*s; m[6]=r[7]*s;
+		m[8]=r[2]*s; m[9]=r[5]*s; m[10]=r[8]*s;
+		m[12]=inst->origin[0]; m[13]=inst->origin[1];
+		m[14]=inst->origin[2]; m[15]=1.0f;
+	}
+}
+
+static void PA_Col_Xform( const float m[16], const float in[3],
+		float out[3] ) {
+	out[0] = in[0]*m[0] + in[1]*m[4] + in[2]*m[8] + m[12];
+	out[1] = in[0]*m[1] + in[1]*m[5] + in[2]*m[9] + m[13];
+	out[2] = in[0]*m[2] + in[1]*m[6] + in[2]*m[10] + m[14];
+}
+
+static int PA_Col_CellHash( int cx, int cy ) {
+	unsigned int h = (unsigned int)( cx * 73856093 ) ^
+		(unsigned int)( cy * 19349663 );
+	return (int)( h & ( PA_COL_HASH - 1 ) );
+}
+
+static void PA_Col_AddTri( const float a[3], const float b[3],
+		const float c[3] ) {
+	paColTri_t *tri;
+	float e1[3], e2[3], n[3], len;
+	int i, cx0, cx1, cy0, cy1, cx, cy;
+	if ( pa_colNumTris >= pa_colMaxTris ) {
+		int newMax = pa_colMaxTris ? pa_colMaxTris * 2 : 65536;
+		paColTri_t *grown = (paColTri_t *)Z_Malloc(
+			sizeof( *grown ) * newMax );
+		if ( pa_colTris ) {
+			memcpy( grown, pa_colTris,
+				sizeof( *grown ) * pa_colNumTris );
+			Z_Free( pa_colTris );
+		}
+		pa_colTris = grown;
+		pa_colMaxTris = newMax;
+	}
+	tri = &pa_colTris[pa_colNumTris];
+	for ( i = 0; i < 3; i++ ) {
+		tri->v[0][i] = a[i]; tri->v[1][i] = b[i]; tri->v[2][i] = c[i];
+		tri->mins[i] = a[i] < b[i] ? ( a[i] < c[i] ? a[i] : c[i] )
+			: ( b[i] < c[i] ? b[i] : c[i] );
+		tri->maxs[i] = a[i] > b[i] ? ( a[i] > c[i] ? a[i] : c[i] )
+			: ( b[i] > c[i] ? b[i] : c[i] );
+		e1[i] = b[i] - a[i];
+		e2[i] = c[i] - a[i];
+	}
+	n[0] = e1[1]*e2[2] - e1[2]*e2[1];
+	n[1] = e1[2]*e2[0] - e1[0]*e2[2];
+	n[2] = e1[0]*e2[1] - e1[1]*e2[0];
+	len = (float)sqrt( n[0]*n[0] + n[1]*n[1] + n[2]*n[2] );
+	if ( len < 0.001f ) return;
+	tri->normal[0] = n[0]/len;
+	tri->normal[1] = n[1]/len;
+	tri->normal[2] = n[2]/len;
+	tri->stamp = 0;
+	pa_colNumTris++;
+	cx0 = (int)floor( tri->mins[0] / PA_COL_CELL );
+	cx1 = (int)floor( tri->maxs[0] / PA_COL_CELL );
+	cy0 = (int)floor( tri->mins[1] / PA_COL_CELL );
+	cy1 = (int)floor( tri->maxs[1] / PA_COL_CELL );
+	if ( cx1 - cx0 > 32 ) cx1 = cx0 + 32;
+	if ( cy1 - cy0 > 32 ) cy1 = cy0 + 32;
+	for ( cy = cy0; cy <= cy1; cy++ ) {
+		for ( cx = cx0; cx <= cx1; cx++ ) {
+			paColEntry_t *e;
+			int bucket;
+			if ( pa_colNumEntries >= pa_colMaxEntries ) {
+				int newMax = pa_colMaxEntries ?
+					pa_colMaxEntries * 2 : 131072;
+				paColEntry_t *grown =
+					(paColEntry_t *)Z_Malloc(
+						sizeof( *grown ) * newMax );
+				if ( pa_colEntries ) {
+					memcpy( grown, pa_colEntries,
+						sizeof( *grown ) *
+						pa_colNumEntries );
+					Z_Free( pa_colEntries );
+				}
+				pa_colEntries = grown;
+				pa_colMaxEntries = newMax;
+			}
+			e = &pa_colEntries[pa_colNumEntries];
+			e->tri = pa_colNumTris - 1;
+			bucket = PA_Col_CellHash( cx, cy );
+			e->next = pa_colHash[bucket];
+			pa_colHash[bucket] = pa_colNumEntries;
+			pa_colNumEntries++;
+		}
+	}
+}
+
+void PA_Col_BakeForWldInstances( void ) {
+	int i, n = PA_Wld_NumInstances();
+	const paWldInstance_t *inst = PA_Wld_GetInstances();
+	int colMeshes = 0, colInstances = 0;
+#ifdef PA_RENDERER_SHIM
+	return;
+#endif
+	PA_Col_Clear();
+	if ( n <= 0 || !inst ) return;
+	pa_colHash = (int *)Z_Malloc( sizeof( int ) * PA_COL_HASH );
+	for ( i = 0; i < PA_COL_HASH; i++ ) pa_colHash[i] = -1;
+	for ( i = 0; i < n; i++ ) {
+		const paGr2Model_t *model;
+		float m[16];
+		int mi, instTris = 0;
+		if ( !inst[i].model[0] ||
+			 !strcmp( inst[i].className, "WaterObjectDesc" ) ||
+			 Q_stristr( inst[i].model, "_surf" ) ||
+			 Q_stristr( inst[i].model, "skybox" ) ) {
+			continue;
+		}
+		model = PA_Gr2_LoadModel( inst[i].model );
+		if ( !model || model->failed ) continue;
+		if ( model->numMeshes > 0 &&
+			 model->numSkinnedMeshes * 2 >= model->numMeshes &&
+			 model->totalBones >= 40 ) {
+			continue;
+		}
+		PA_Col_InstanceMatrix( &inst[i], m );
+		for ( mi = 0; mi < model->numMeshes; mi++ ) {
+			const paGr2Mesh_t *mesh = &model->meshes[mi];
+			int t;
+			if ( !PA_Col_IsColMesh( mesh ) || mesh->skinned ||
+				 !mesh->positions || !mesh->indices ) {
+				continue;
+			}
+			colMeshes++;
+			for ( t = 0; t + 2 < mesh->numIndices; t += 3 ) {
+				unsigned int ia = mesh->indices[t];
+				unsigned int ib = mesh->indices[t+1];
+				unsigned int ic = mesh->indices[t+2];
+				float a[3], b[3], c[3];
+				if ( ia >= (unsigned int)mesh->numVerts ||
+					 ib >= (unsigned int)mesh->numVerts ||
+					 ic >= (unsigned int)mesh->numVerts ) {
+					continue;
+				}
+				PA_Col_Xform( m, &mesh->positions[ia*3], a );
+				PA_Col_Xform( m, &mesh->positions[ib*3], b );
+				PA_Col_Xform( m, &mesh->positions[ic*3], c );
+				PA_Col_AddTri( a, b, c );
+				instTris++;
+			}
+		}
+		if ( instTris ) colInstances++;
+	}
+	Com_Printf( "PA_Col: %i collision tris from %i COL/hull meshes "
+		"on %i instances (%i hash entries)\n",
+		pa_colNumTris, colMeshes, colInstances,
+		pa_colNumEntries );
+}
+
+qboolean PA_Col_HasCollision( void ) {
+	return pa_colNumTris > 0;
+}
+
+static qboolean PA_Col_SegTri( const float start[3],
+		const float dir[3], float maxT, const paColTri_t *tri,
+		float *outT ) {
+	float e1[3], e2[3], p[3], q[3], tv[3];
+	float det, inv, u, v, t;
+	int i;
+	for ( i = 0; i < 3; i++ ) {
+		e1[i] = tri->v[1][i] - tri->v[0][i];
+		e2[i] = tri->v[2][i] - tri->v[0][i];
+	}
+	p[0] = dir[1]*e2[2] - dir[2]*e2[1];
+	p[1] = dir[2]*e2[0] - dir[0]*e2[2];
+	p[2] = dir[0]*e2[1] - dir[1]*e2[0];
+	det = e1[0]*p[0] + e1[1]*p[1] + e1[2]*p[2];
+	if ( det < 0.000001f ) return qfalse;
+	inv = 1.0f / det;
+	for ( i = 0; i < 3; i++ ) tv[i] = start[i] - tri->v[0][i];
+	u = ( tv[0]*p[0] + tv[1]*p[1] + tv[2]*p[2] ) * inv;
+	if ( u < -0.001f || u > 1.001f ) return qfalse;
+	q[0] = tv[1]*e1[2] - tv[2]*e1[1];
+	q[1] = tv[2]*e1[0] - tv[0]*e1[2];
+	q[2] = tv[0]*e1[1] - tv[1]*e1[0];
+	v = ( dir[0]*q[0] + dir[1]*q[1] + dir[2]*q[2] ) * inv;
+	if ( v < -0.001f || u + v > 1.001f ) return qfalse;
+	t = ( e2[0]*q[0] + e2[1]*q[1] + e2[2]*q[2] ) * inv;
+	if ( t < 0 || t > maxT ) return qfalse;
+	*outT = t;
+	return qtrue;
+}
+
+/* Sunk-box gap: sample segments are single-sided, so a box
+   whose bottom has already sunk below a COL floor/ramp never
+   crosses its front face again and falls through.  Detect a
+   sample sitting just behind an upward-facing triangle (its
+   projection inside the triangle, depth <= 8u) and report a
+   fraction-0 startsolid hit -- unless the move escapes along
+   the normal, which must stay free (same contract as the
+   terrain trace).  Upward faces only: near-wall samples inside
+   a hull would otherwise false-block parallel movement. */
+static qboolean PA_Col_SunkFloor( const float start[3],
+		const float dir[3], const paColTri_t *tri ) {
+	float rel[3], proj[3], e1[3], e2[3], w[3];
+	float dist, d00, d01, d11, d20, d21, denom, u, v;
+	int i;
+	if ( tri->normal[2] < 0.5f ) return qfalse;
+	for ( i = 0; i < 3; i++ ) rel[i] = start[i] - tri->v[0][i];
+	dist = rel[0]*tri->normal[0] + rel[1]*tri->normal[1] +
+		rel[2]*tri->normal[2];
+	if ( dist >= -0.125f || dist < -8.0f ) return qfalse;
+	/* escaping along the normal: let it out, no startsolid */
+	if ( dir[0]*tri->normal[0] + dir[1]*tri->normal[1] +
+	     dir[2]*tri->normal[2] > 0.125f ) return qfalse;
+	for ( i = 0; i < 3; i++ ) {
+		proj[i] = start[i] - dist * tri->normal[i];
+		e1[i] = tri->v[1][i] - tri->v[0][i];
+		e2[i] = tri->v[2][i] - tri->v[0][i];
+		w[i] = proj[i] - tri->v[0][i];
+	}
+	d00 = e1[0]*e1[0] + e1[1]*e1[1] + e1[2]*e1[2];
+	d01 = e1[0]*e2[0] + e1[1]*e2[1] + e1[2]*e2[2];
+	d11 = e2[0]*e2[0] + e2[1]*e2[1] + e2[2]*e2[2];
+	d20 = w[0]*e1[0] + w[1]*e1[1] + w[2]*e1[2];
+	d21 = w[0]*e2[0] + w[1]*e2[1] + w[2]*e2[2];
+	denom = d00 * d11 - d01 * d01;
+	if ( denom < 0.000001f ) return qfalse;
+	u = ( d11 * d20 - d01 * d21 ) / denom;
+	v = ( d00 * d21 - d01 * d20 ) / denom;
+	return u >= -0.001f && v >= -0.001f && u + v <= 1.001f;
+}
+
+qboolean PA_Col_Trace( const float start[3], const float end[3],
+		const float mins[3], const float maxs[3], float *fraction,
+		float normal[3], qboolean *startsolid, qboolean *allsolid ) {
+	float dir[3], dist, bestT;
+	float segMins[3], segMaxs[3];
+	float offsets[27][3];
+	int numOffsets = 0, oi, i;
+	int cx0, cx1, cy0, cy1, cx, cy;
+	const paColTri_t *bestTri = NULL;
+	qboolean sunkHit = qfalse;
+	(void)allsolid;
+#ifdef PA_RENDERER_SHIM
+	return qfalse;
+#endif
+	if ( !pa_colNumTris || !pa_colHash ) return qfalse;
+	for ( i = 0; i < 3; i++ ) dir[i] = end[i] - start[i];
+	dist = (float)sqrt( dir[0]*dir[0] + dir[1]*dir[1] +
+		dir[2]*dir[2] );
+	if ( dist < 0.001f ) return qfalse;
+	if ( maxs[0] - mins[0] < 0.1f && maxs[1] - mins[1] < 0.1f &&
+		 maxs[2] - mins[2] < 0.1f ) {
+		offsets[0][0] = offsets[0][1] = offsets[0][2] = 0;
+		numOffsets = 1;
+	} else {
+		float zs[3];
+		int zi, ix, iy;
+		/* Bottom samples sit exactly on the box bottom:
+		   at mins[2]+1 landing stopped ~0.9u sunk into
+		   COL floors and the 0.25u ground trace only just
+		   crossed the surface.  Top samples near maxs[2]
+		   stop the head passing through lintels/branches
+		   (only bottom+mid were sampled before). */
+		zs[0] = mins[2];
+		zs[1] = ( mins[2] + maxs[2] ) * 0.5f;
+		zs[2] = maxs[2] - 1.0f;
+		for ( zi = 0; zi < 3; zi++ ) {
+			for ( iy = -1; iy <= 1; iy++ ) {
+				for ( ix = -1; ix <= 1; ix++ ) {
+					offsets[numOffsets][0] =
+						( ix < 0 ? mins[0] :
+						  ix > 0 ? maxs[0] : 0 ) * 0.7f;
+					offsets[numOffsets][1] =
+						( iy < 0 ? mins[1] :
+						  iy > 0 ? maxs[1] : 0 ) * 0.7f;
+					offsets[numOffsets][2] = zs[zi];
+					numOffsets++;
+				}
+			}
+		}
+	}
+	for ( i = 0; i < 3; i++ ) {
+		float lo = start[i] < end[i] ? start[i] : end[i];
+		float hi = start[i] > end[i] ? start[i] : end[i];
+		segMins[i] = lo + mins[i] - 1.0f;
+		segMaxs[i] = hi + maxs[i] + 1.0f;
+	}
+	cx0 = (int)floor( segMins[0] / PA_COL_CELL );
+	cx1 = (int)floor( segMaxs[0] / PA_COL_CELL );
+	cy0 = (int)floor( segMins[1] / PA_COL_CELL );
+	cy1 = (int)floor( segMaxs[1] / PA_COL_CELL );
+	if ( cx1 - cx0 > 64 ) cx1 = cx0 + 64;
+	if ( cy1 - cy0 > 64 ) cy1 = cy0 + 64;
+	bestT = *fraction;
+	pa_colStamp++;
+	if ( pa_colStamp == 0x7fffffff ) {
+		for ( i = 0; i < pa_colNumTris; i++ ) {
+			pa_colTris[i].stamp = 0;
+		}
+		pa_colStamp = 1;
+	}
+	for ( cy = cy0; cy <= cy1 && bestT > 0; cy++ ) {
+		for ( cx = cx0; cx <= cx1 && bestT > 0; cx++ ) {
+			int ei;
+			for ( ei = pa_colHash[PA_Col_CellHash( cx, cy )];
+				 ei >= 0 && bestT > 0;
+				 ei = pa_colEntries[ei].next ) {
+				int triIdx = pa_colEntries[ei].tri;
+				const paColTri_t *e;
+				if ( triIdx < 0 ||
+					 triIdx >= pa_colNumTris ) continue;
+				if ( pa_colTris[triIdx].stamp ==
+						pa_colStamp ) continue;
+				pa_colTris[triIdx].stamp = pa_colStamp;
+				e = &pa_colTris[triIdx];
+				if ( e->maxs[0] < segMins[0] ||
+					 e->mins[0] > segMaxs[0] ||
+					 e->maxs[1] < segMins[1] ||
+					 e->mins[1] > segMaxs[1] ||
+					 e->maxs[2] < segMins[2] ||
+					 e->mins[2] > segMaxs[2] ) {
+					continue;
+				}
+				for ( oi = 0; oi < numOffsets; oi++ ) {
+					float s[3], t;
+					s[0] = start[0] + offsets[oi][0];
+					s[1] = start[1] + offsets[oi][1];
+					s[2] = start[2] + offsets[oi][2];
+					if ( PA_Col_SunkFloor( s, dir, e ) ) {
+						bestT = 0;
+						bestTri = e;
+						sunkHit = qtrue;
+						break;
+					}
+					if ( PA_Col_SegTri( s, dir, bestT,
+							e, &t ) ) {
+						bestT = t;
+						bestTri = e;
+						if ( bestT <= 0 ) break;
+					}
+				}
+			}
+		}
+	}
+	if ( !bestTri ) return qfalse;
+	if ( sunkHit ) *startsolid = qtrue;
+	bestT -= 0.125f / dist;
+	if ( bestT < 0 ) bestT = 0;
+	*fraction = bestT;
+	normal[0] = bestTri->normal[0];
+	normal[1] = bestTri->normal[1];
+	normal[2] = bestTri->normal[2];
+	if ( !sunkHit && normal[0]*dir[0] + normal[1]*dir[1] +
+			normal[2]*dir[2] > 0 ) {
+		normal[0] = -normal[0];
+		normal[1] = -normal[1];
+		normal[2] = -normal[2];
+	}
+	return qtrue;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Animation tracks + skinning                                        */

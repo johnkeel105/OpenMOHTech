@@ -1833,6 +1833,8 @@ typedef struct playerState_s {
 #define BUTTON_LEAN_LEFT_BITINDEX		4
 #define BUTTON_LEAN_RIGHT_BITINDEX		5
 #define BUTTON_TALK_BITINDEX			6			// displays talk balloon and disables actions
+#define BUTTON_AIM (1 << BUTTON_AIM_BITINDEX)
+#define BUTTON_AIM_BITINDEX 12 // PA +playeraim; bits 7-11 are weapon commands
 #define BUTTON_ANY_BITINDEX				14			// any key whatsoever
 #define BUTTON_MOUSE_BITINDEX			15			// mouse move
 

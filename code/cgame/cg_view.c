@@ -520,6 +520,36 @@ static int CG_CalcFov(void)
     fov_y = atan2(cg.refdef.height, x);
     fov_y = fov_y * 360 / M_PI;
 pa_fov_done:;
+    /* PA ADS (+playeraim): STAT_INZOOM carries the authored
+       aimedfov/zoom from the .hag (45 rifle, 60 smg/mg, 70
+       pistol/shotgun, 30 sniper scope).  Ease FOV to it and
+       publish pa_aim_frac for the viewmodel aim pose blend.
+       Skipped when ps.fov already drives camera_fov (AA zoom). */
+    {
+        static float paAimFrac;
+        static cvar_t *paAimFracCvar;
+        float target = cg.snap ? cg.snap->ps.stats[STAT_INZOOM] : 0;
+        float want = (target > 10.0f && target < fov_x
+                      && cg.camera_fov >= cg_fov->value - 0.5f) ? 1.0f : 0.0f;
+        float step = cg.frametime * 0.006f; /* ~170ms raise */
+        if (paAimFrac < want) {
+            paAimFrac += step;
+            if (paAimFrac > want) paAimFrac = want;
+        } else if (paAimFrac > want) {
+            paAimFrac -= step;
+            if (paAimFrac < want) paAimFrac = want;
+        }
+        if (!paAimFracCvar) {
+            paAimFracCvar = cgi.Cvar_Get("pa_aim_frac", "0", 0);
+        }
+        paAimFracCvar->value = paAimFrac;
+        if (paAimFrac > 0.0f && target > 10.0f) {
+            float eased = paAimFrac * paAimFrac * (3.0f - 2.0f * paAimFrac);
+            fov_x = fov_x + (target - fov_x) * eased;
+            fov_y = RAD2DEG(atan(tan(DEG2RAD(fov_x / 2.0)) *
+                                 (float)cg.refdef.height / (float)cg.refdef.width)) * 2.0;
+        }
+    }
 
     // warp if underwater
     contents = CG_PointContents(cg.refdef.vieworg, -1);
@@ -637,6 +667,50 @@ static int CG_CalcViewValues(void)
 
     if (cg.snap->ps.stats[STAT_HEALTH] > 0) {
         VectorSubtract(cg.refdefViewAngles, cg.predicted_player_state.damage_angles, cg.refdefViewAngles);
+        /* PA recoil: fgame publishes the authored entry viewkick
+           scatter params + bumps pa_vm_kick_seq per local shot;
+           apply with the same semantics as the AA viewkick event
+           (cg_commands EventViewKick), which PA fire never
+           triggered.  Listen-server bridge (shared cvars). */
+        {
+            static cvar_t *kickSeq;
+            static float kickSeen = -1;
+            if (!kickSeq) {
+                kickSeq = cgi.Cvar_Get("pa_vm_kick_seq", "0", 0);
+                kickSeen = kickSeq->value;
+            }
+            if (kickSeq->value != kickSeen) {
+                float pmin = cgi.Cvar_Get("pa_vk_pmin", "0", 0)->value;
+                float pmax = cgi.Cvar_Get("pa_vk_pmax", "0", 0)->value;
+                float ymin = cgi.Cvar_Get("pa_vk_ymin", "0", 0)->value;
+                float ymax = cgi.Cvar_Get("pa_vk_ymax", "0", 0)->value;
+                int shots = (int)(kickSeq->value - kickSeen);
+                int si;
+                kickSeen = kickSeq->value;
+                if (shots < 1) shots = 1;
+                if (shots > 4) shots = 4;
+                cg.viewkickRecenter = cgi.Cvar_Get("pa_vk_recenter", "0", 0)->value;
+                cg.viewkickMinDecay = 12.0f;
+                cg.viewkickMaxDecay = 25.0f;
+                for (si = 0; si < shots; si++) {
+                    cg.viewkick[0] += pmin + random() * (pmax - pmin);
+                    if (cgi.Cvar_Get("pa_vk_pattern", "0", 0)->value > 0.5f) {
+                        cg.viewkick[1] += cg.viewkick[0]
+                                          * (ymin + random() * (ymax - ymin));
+                    } else {
+                        cg.viewkick[1] += ymin + random() * (ymax - ymin);
+                    }
+                }
+                {
+                    float pabs = cgi.Cvar_Get("pa_vk_pabs", "0", 0)->value;
+                    float yabs = cgi.Cvar_Get("pa_vk_yabs", "0", 0)->value;
+                    if (pabs > 0 && cg.viewkick[0] < -pabs) cg.viewkick[0] = -pabs;
+                    if (pabs > 0 && cg.viewkick[0] > pabs) cg.viewkick[0] = pabs;
+                    if (yabs > 0 && cg.viewkick[1] < -yabs) cg.viewkick[1] = -yabs;
+                    if (yabs > 0 && cg.viewkick[1] > yabs) cg.viewkick[1] = yabs;
+                }
+            }
+        }
         cg.refdefViewAngles[0] += cg.viewkick[0];
         cg.refdefViewAngles[1] += cg.viewkick[1];
 

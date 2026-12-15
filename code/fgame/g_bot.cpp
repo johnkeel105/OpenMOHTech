@@ -1061,10 +1061,19 @@ void G_SpawnBots()
     }
 
     //
-    // Spawn bots
+    // Spawn bots, one at a time: adding the whole roster in one
+    // frame (connect + begin + model setup each) was a visible
+    // join hitch.  300ms apart is unnoticeable as a trickle-in.
     //
     if (numBotsToSpawn > numSpawnedBots) {
-        G_AddBots(numBotsToSpawn - numSpawnedBots);
+        static int lastBotAdd = 0;
+        if (level.inttime < lastBotAdd) {
+            lastBotAdd = 0; // new map, clock restarted
+        }
+        if (level.inttime >= lastBotAdd + 300) {
+            lastBotAdd = level.inttime;
+            G_AddBots(1);
+        }
     } else if (numBotsToSpawn < numSpawnedBots) {
         G_RemoveBots(numSpawnedBots - numBotsToSpawn);
     } else {
