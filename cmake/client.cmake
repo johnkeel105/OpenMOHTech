@@ -22,6 +22,7 @@ set(CLIENT_SOURCES
     ${SOURCE_DIR}/client/cl_keys.cpp
     ${SOURCE_DIR}/client/cl_main.cpp
     ${SOURCE_DIR}/client/cl_net_chan.cpp
+    ${SOURCE_DIR}/client/cl_pa_browser.cpp
     ${SOURCE_DIR}/client/cl_pa_mp.cpp
     ${SOURCE_DIR}/client/cl_parse.cpp
     ${SOURCE_DIR}/client/cl_scrn.cpp

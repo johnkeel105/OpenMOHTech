@@ -177,9 +177,19 @@ void UIPopupMenu::Create(
     setFont("verdana-12");
 
     if (bVirtualSize) {
-        m_bVirtual         = qtrue;
-        m_vVirtualScale[0] = (float)uid.vidWidth / SCREEN_WIDTH;
-        m_vVirtualScale[1] = (float)uid.vidHeight / SCREEN_HEIGHT;
+        m_bVirtual = qtrue;
+        // Follow the owning pulldown's scale (authored virtualdim
+        // + ui_menu_scale); hard-coded 640x480 made popup items
+        // the wrong size on 1024x768 shell menus.
+        UIWidget *owner = listener && listener->isSubclassOf(UIWidget)
+            ? static_cast<UIWidget *>(listener)
+            : NULL;
+        if (owner && owner->getVirtualScale()[0] > 0) {
+            m_vVirtualScale[0] = owner->getVirtualScale()[0];
+            m_vVirtualScale[1] = owner->getVirtualScale()[1];
+        } else {
+            SetVirtualScale(m_vVirtualScale);
+        }
     }
 
     if (!(m_describe && m_listener)) {

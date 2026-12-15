@@ -2269,9 +2269,17 @@ void View3D::Draw2D(void)
         }
     }
 
-    if (fps->integer && !cls.no_menus) {
-        DrawFPS();
-        DrawProf();
+    {
+        // Show FPS (Options > Settings, default On). Legacy
+        // `fps 1/2/3` also enables it (2/3 = tris/prof modes).
+        static cvar_t *cg_drawFPS = NULL;
+        if (!cg_drawFPS) {
+            cg_drawFPS = Cvar_Get("cg_drawFPS", "1", CVAR_ARCHIVE);
+        }
+        if ((cg_drawFPS->integer || fps->integer) && !cls.no_menus) {
+            DrawFPS();
+            DrawProf();
+        }
     }
 
 #if defined(__vita__) || defined(__SWITCH__)

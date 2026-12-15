@@ -602,6 +602,34 @@ static int CG_CalcViewValues(void)
 
     ps = &cg.predicted_player_state;
 
+    /* PA viewmodel bridge: renderer draws bind-pose Garand on PA
+       maps; hide it when dead/spectating.  AA maps: renderer gate
+       (PA world) makes this a no-op. */
+    {
+        static int pa_vm_on = -1;
+        int on = (cg.snap && cg.snap->ps.stats[STAT_HEALTH] > 0
+                  && cg.snap->ps.stats[STAT_TEAM] != TEAM_SPECTATOR && ps->pm_type != PM_DEAD)
+                     ? 1
+                     : 0;
+        if (on != pa_vm_on) {
+            pa_vm_on = on;
+            cgi.Cvar_Set("pa_viewmodel_on", on ? "1" : "0");
+        }
+        /* PA gun index bridge: fgame sets STAT_EQUIPPED_WEAPON =
+           index+1 on PA maps; renderer draws that gun's model.
+           AA maps: renderer PA gate makes the cvar a no-op. */
+        {
+            static int pa_widx = -1;
+            int        widx    = cg.snap ? cg.snap->ps.stats[STAT_EQUIPPED_WEAPON] - 1 : -1;
+            if (widx >= 0 && widx != pa_widx) {
+                char buf[16];
+                pa_widx = widx;
+                Com_sprintf(buf, sizeof(buf), "%i", widx);
+                cgi.Cvar_Set("pa_weapon_index", buf);
+            }
+        }
+    }
+
     VectorCopy(ps->origin, cg.refdef.vieworg);
     VectorCopy(ps->viewangles, cg.refdefViewAngles);
 

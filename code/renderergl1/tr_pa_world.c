@@ -20,6 +20,7 @@ unused here.
 #include "../qcommon/pa_wld.h"
 #include "../qcommon/pa_gr2.h"
 #include "../qcommon/pa_xmat.h"
+#include "../qcommon/pa_weapons.h"
 
 cvar_t *r_drawpaworld;
 cvar_t *r_pa_debugground;
@@ -29,6 +30,26 @@ cvar_t *r_pa_cam;
    shell camera.  Registered lazily here to avoid tr_init/tr_local
    churn; set before map load, takes effect at bake. */
 static cvar_t *r_pa_bodies;
+static cvar_t *r_pa_shadows; /* GL1 projected shadows, default 1 */
+/* DUKW by the pier bobbing (user memory 2026-12-14, authored):
+   dukw_shell.hag idle/float_light = DUKW_shell_animFloat_light.gr2
+   loop (13.27s, single point_root orientation track: roll up to
+   ~7deg, pitch ~1deg, no vertical translation), float_heavy =
+   animFloat_heavy (10s).  r_pa_dukwbob 1 = light (default),
+   2 = heavy, 0 = static bake.  Baked surfs are re-posed per
+   frame from a snapshot of the original verts. */
+static cvar_t *r_pa_dukwbob;
+#define PA_MAX_DUKW_SURFS 16
+typedef struct paDukwSurf_s {
+	srfTriangles_t *surf;
+	float *orig;		/* numVerts * 6: xyz + normal, world */
+	float instM[16];	/* row-vector instance matrix */
+	float invA[9];		/* inverse of instM rotation/scale rows */
+	const paGr2Model_t *model;
+} paDukwSurf_t;
+static paDukwSurf_t pa_dukwSurfs[PA_MAX_DUKW_SURFS];
+static int pa_numDukwSurfs;
+static qboolean pa_dukwPosed;
 
 typedef struct paBakedSurf_s {
 	srfTriangles_t *surf;
@@ -128,21 +149,36 @@ static int pa_texDiffuseOk, pa_texDiffuseMiss;
 static int pa_texLightmapOk, pa_texLightmapMiss;
 static int pa_matAssigned, pa_matFlat;
 
+/* NOTE: R_FindImageFileOld's "allowPicmip" arg is the picmip LEVEL
+   (the shader path passes r_picmip->integer), not a boolean --
+   passing qtrue uploaded every PA diffuse/lightmap at half size
+   regardless of r_picmip. Always pass the cvar (0 = full-size
+   retail texture, the desktop default). */
+static image_t *PA_TexLog( image_t *img ) {
+	if ( img ) {
+		ri.Printf( PRINT_DEVELOPER,
+			"PA_Tex: %s upload %ix%i (source %ix%i, picmip %i)\n",
+			img->imgName, img->uploadWidth, img->uploadHeight,
+			img->width, img->height, r_picmip->integer );
+	}
+	return img;
+}
+
 static image_t *PA_FindTex( const char *ref ) {
 	image_t *img;
 	char alt[MAX_QPATH];
 	int len;
 	if ( !ref[0] ) return NULL;
-	img = R_FindImageFileOld( ref, qtrue, qtrue, qfalse,
+	img = R_FindImageFileOld( ref, qtrue, r_picmip->integer, qfalse,
 		GL_REPEAT, GL_REPEAT );
-	if ( img ) return img;
+	if ( img ) return PA_TexLog( img );
 	len = strlen( ref );
 	if ( len > 4 && !Q_stricmp( ref + len - 4, ".tga" ) ) {
 		Q_strncpyz( alt, ref, sizeof( alt ) );
 		Q_strncpyz( alt + len - 4, ".dds", sizeof( alt ) - ( len - 4 ) );
-		img = R_FindImageFileOld( alt, qtrue, qtrue, qfalse,
+		img = R_FindImageFileOld( alt, qtrue, r_picmip->integer, qfalse,
 			GL_REPEAT, GL_REPEAT );
-		if ( img ) return img;
+		if ( img ) return PA_TexLog( img );
 	}
 	/* lightmap refs models/.../<map>/<name>lm.tga live in pak4 as
 	   textures/Lightmaps/<map>/<name>lm_182.dds (86/86 tent) */
@@ -160,9 +196,9 @@ static image_t *PA_FindTex( const char *ref ) {
 			base[strlen( base ) - 4] = '\0';
 			Com_sprintf( alt, sizeof( alt ),
 				"textures/Lightmaps/%s/%s_182.dds", map, base );
-			img = R_FindImageFileOld( alt, qtrue, qtrue, qfalse,
+			img = R_FindImageFileOld( alt, qtrue, r_picmip->integer, qfalse,
 				GL_REPEAT, GL_REPEAT );
-			if ( img ) return img;
+			if ( img ) return PA_TexLog( img );
 		}
 	}
 	return NULL;
@@ -228,7 +264,7 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 				Com_sprintf( iname, sizeof( iname ),
 					"*pa_surf_foam_%i", pa_numMatShaders );
 				diffuse = R_CreateImageOld( iname, pic, w, h,
-					1, 1, qtrue, qtrue, qtrue, 0,
+					1, 1, r_picmip->integer, qtrue, qtrue, 0,
 					GL_REPEAT, GL_REPEAT );
 				ri.Free( pic );
 				ri.Printf( PRINT_ALL,
@@ -290,6 +326,800 @@ static void PA_GrowSurfs( void ) {
 		pa_maxSurfs = newMax;
 	}
 }
+
+
+/* ---- GL1 shadows: static projected silhouettes ----
+   Retail census: dynamic shadowmaps (shadow_cast 47% /
+   shadow_receive 48% of metamaterial records, heights 20/100/400,
+   r_drawshadows + cg_shadows 0/1/2, default_projshadow /
+   default_2x_shadow templates) PLUS baked terrain lightmap
+   insets i1/i2 (already multiplied here -- i2 visibly carries
+   tent/palm/dock/DUKW silhouettes on the sand) PLUS the
+   terrain/<map>.dds hillshade.  shadow_flags is 0 on every
+   shell instance, so no per-instance opt-out data exists.
+
+   2026-12-14 evening (user: blob shadow for the jeep "didn't
+   really make sense", asked for a normal static shadow): the
+   radial-ellipse blob is replaced by a proper static projected
+   shadow.  Each prop instance's actual triangles (merged per
+   instance; per-mesh for tent/building interiors, where the
+   canvas/roof shadow is already in the inset) are projected
+   along the authored sun direction (pa_toSun from .wld
+   GlobalLight) onto the receiver -- terrain heightfield
+   (iterated, so the silhouette conforms to slopes), water
+   plane, or the prop's floor/deck plane -- and rasterized
+   into an alpha mask on the CPU at bake time.  Masks are
+   blurred for penumbra (more for taller props), packed into
+   a 1024 atlas, and drawn as terrain-conformed decal grids
+   (layer-shader mode 8: black alpha, no depth write, sorts
+   after water).  Uniform mask alpha avoids the stacking/
+   blotching that drawing projected triangles directly would
+   cause; overlapping props still darken each other slightly,
+   which reads as contact occlusion.
+
+   Foliage skipped: inset already carries palm/tree shadows
+   on terrain, and alpha-test canopy cards would cast a solid
+   silhouette.  Alpha-blend/alpha-test/skinned meshes never
+   cast (glass, wire, sway).  Dynamic entities keep cg_shadows
+   blob/precise (cgame).  r_pa_shadows 0 disables. */
+static int pa_shadowCount;
+static int pa_shadowDropped;
+static int pa_shadowAtlasSeq;
+
+static void PA_TransformPoint( const float m[16], const float *in,
+		float *out );
+
+static qboolean PA_ShadowSkip( const char *model ) {
+	static const char *skip[] = {
+		"_surf", "sky", "palm", "corona", "glow",
+		"tree", "bush", "grass", "bamboo", "plant", "fern",
+		"leaf", "leaves", "vine", NULL
+	};
+	int i;
+	for ( i = 0; skip[i]; i++ ) {
+		if ( Q_stristr( model, skip[i] ) ) return qtrue;
+	}
+	return qfalse;
+}
+
+static qboolean PA_ShadowMeshSkip( const char *meshName ) {
+	/* tent canvas/ropes/poles/glass: the tent's terrain
+	   shadow is in the inset; interior props still cast */
+	return Q_stristr( meshName, "Tent_" ) ||
+		Q_stristr( meshName, "Ropes" ) ||
+		Q_stristr( meshName, "Poles" ) ||
+		Q_stristr( meshName, "Glass" );
+}
+
+/* receiver modes */
+#define PA_SHADOW_TERRAIN 0
+#define PA_SHADOW_WATER   1
+#define PA_SHADOW_PLANE   2
+
+typedef struct paShadowGroup_s {
+	char model[128];
+	char mesh[64];
+	vec3_t mn, mx;
+	float baseZ;
+	float alphaScale;	/* <1 for interior per-mesh clusters */
+	float *tris;		/* numTris * 9 world-space xyz */
+	int numTris;
+	/* filled by PA_ShadowMakeMask */
+	byte *mask;
+	int maskW, maskH;
+	vec2_t projMin, projMax;
+	int mode;
+	float planeZ;
+	byte alpha;
+	/* filled by atlas packing */
+	int atlas;
+	float uv[4];		/* u0 v0 u1 v1 */
+} paShadowGroup_t;
+
+#define PA_MAX_SHADOW_GROUPS 1024
+#define PA_MAX_SHADOW_TRIS 600000
+static paShadowGroup_t *pa_shadowGroups[PA_MAX_SHADOW_GROUPS];
+static int pa_numShadowGroups;
+static int pa_shadowTotalTris;
+
+/* Per-mesh candidates for the instance currently baking.
+   Tent interior props are meshes inside the single tent
+   instance, so candidates are kept per mesh and merged (or
+   not) at instance flush. */
+#define PA_MAX_SHADOW_CAND 256
+static struct {
+	vec3_t mn, mx;
+	char name[64];
+	float *tris;		/* NULL + numTris -1: too big to store */
+	int numTris;
+} pa_cand[PA_MAX_SHADOW_CAND];
+static int pa_numCand;
+
+static void PA_ShadowCandidate( const paWldInstance_t *inst,
+		const paGr2Mesh_t *mesh, const float m[16],
+		const vec3_t mn, const vec3_t mx ) {
+	int numTris, tri, i;
+	if ( r_pa_shadows && !r_pa_shadows->integer ) return;
+	if ( pa_numCand >= PA_MAX_SHADOW_CAND ) return;
+	if ( PA_ShadowSkip( inst->model ) ) return;
+	if ( PA_ShadowMeshSkip( mesh->name ) ) return;
+	if ( mesh->alphaBlend || mesh->alphaTest || mesh->skinned ) {
+		return;
+	}
+	VectorCopy( mn, pa_cand[pa_numCand].mn );
+	VectorCopy( mx, pa_cand[pa_numCand].mx );
+	Q_strncpyz( pa_cand[pa_numCand].name, mesh->name, 64 );
+	numTris = mesh->numIndices / 3;
+	if ( numTris <= 0 || numTris > 24000 ) {
+		pa_cand[pa_numCand].tris = NULL;
+		pa_cand[pa_numCand].numTris = -1;
+		pa_numCand++;
+		return;
+	}
+	pa_cand[pa_numCand].tris =
+		(float *)ri.Malloc( sizeof( float ) * numTris * 9 );
+	pa_cand[pa_numCand].numTris = numTris;
+	for ( tri = 0; tri < numTris; tri++ ) {
+		float *dst = &pa_cand[pa_numCand].tris[tri * 9];
+		for ( i = 0; i < 3; i++ ) {
+			unsigned int vi = mesh->indices[tri * 3 + i];
+			if ( vi < (unsigned int)mesh->numVerts ) {
+				PA_TransformPoint( m,
+					&mesh->positions[vi * 3],
+					&dst[i * 3] );
+			} else {
+				dst[i * 3] = dst[i * 3 + 1] =
+					dst[i * 3 + 2] = 0.0f;
+			}
+		}
+	}
+	pa_numCand++;
+}
+
+static void PA_ShadowAddGroup( const char *model,
+		const char *meshName, const vec3_t mn,
+		const vec3_t mx, float baseZ, float alphaScale,
+		float *tris, int numTris ) {
+	paShadowGroup_t *g;
+	if ( pa_numShadowGroups >= PA_MAX_SHADOW_GROUPS ||
+	     pa_shadowTotalTris + numTris > PA_MAX_SHADOW_TRIS ) {
+		ri.Free( tris );
+		pa_shadowDropped++;
+		return;
+	}
+	g = (paShadowGroup_t *)ri.Malloc( sizeof( *g ) );
+	memset( g, 0, sizeof( *g ) );
+	Q_strncpyz( g->model, model, sizeof( g->model ) );
+	Q_strncpyz( g->mesh, meshName ? meshName : "",
+		sizeof( g->mesh ) );
+	VectorCopy( mn, g->mn );
+	VectorCopy( mx, g->mx );
+	g->baseZ = baseZ;
+	g->alphaScale = alphaScale;
+	g->tris = tris;
+	g->numTris = numTris;
+	g->atlas = -1;
+	pa_shadowGroups[pa_numShadowGroups++] = g;
+	pa_shadowTotalTris += numTris;
+}
+
+static void PA_FlushMeshShadows( const paWldInstance_t *inst,
+		const vec3_t instMin, const vec3_t instMax ) {
+	float extX = instMax[0] - instMin[0];
+	float extY = instMax[1] - instMin[1];
+	float height = instMax[2] - instMin[2];
+	int i, totalTris = 0;
+	qboolean merged;
+	for ( i = 0; i < pa_numCand; i++ ) {
+		if ( pa_cand[i].numTris > 0 ) {
+			totalTris += pa_cand[i].numTris;
+		}
+	}
+	/* One silhouette per prop instance (jeep body+wheels+
+	   windshield together).  Tent/building-sized instances
+	   fall back to per-mesh so interior props cast without
+	   re-casting the canvas/roof the inset already carries. */
+	merged = !Q_stristr( inst->model, "tent" ) &&
+		extX >= 12.0f && extY >= 12.0f &&
+		extX <= 1700.0f && extY <= 1700.0f &&
+		height >= 12.0f && height <= 800.0f &&
+		totalTris > 0 && totalTris <= 90000;
+	if ( merged ) {
+		float *tris = (float *)ri.Malloc(
+			sizeof( float ) * totalTris * 9 );
+		int ofs = 0;
+		for ( i = 0; i < pa_numCand; i++ ) {
+			if ( pa_cand[i].numTris > 0 ) {
+				memcpy( &tris[ofs], pa_cand[i].tris,
+					sizeof( float ) *
+					pa_cand[i].numTris * 9 );
+				ofs += pa_cand[i].numTris * 9;
+				ri.Free( pa_cand[i].tris );
+			}
+		}
+		PA_ShadowAddGroup( inst->model, "", instMin, instMax,
+			instMin[2], 1.0f, tris, totalTris );
+	} else {
+		/* Cluster overlapping meshes into one silhouette:
+		   the shell jeep is Jeep_Body_01/02 + Jeep_Wheels
+		   meshes inside the tent instance, and three
+		   overlapping decals would stack to near-black.
+		   Footprint overlap >35% of the smaller mesh and
+		   bases within 80 units merge (crate stacks too). */
+		static int clusterOf[PA_MAX_SHADOW_CAND];
+		int numClusters = 0;
+		for ( i = 0; i < pa_numCand; i++ ) {
+			int c;
+			clusterOf[i] = -1;
+			if ( pa_cand[i].numTris <= 0 ) continue;
+			for ( c = 0; c < i; c++ ) {
+				float ox, oy, areaI, areaC, overlap;
+				if ( clusterOf[c] < 0 ) continue;
+				ox = ( pa_cand[i].mx[0] < pa_cand[c].mx[0] ?
+					pa_cand[i].mx[0] : pa_cand[c].mx[0] ) -
+					( pa_cand[i].mn[0] > pa_cand[c].mn[0] ?
+					pa_cand[i].mn[0] : pa_cand[c].mn[0] );
+				oy = ( pa_cand[i].mx[1] < pa_cand[c].mx[1] ?
+					pa_cand[i].mx[1] : pa_cand[c].mx[1] ) -
+					( pa_cand[i].mn[1] > pa_cand[c].mn[1] ?
+					pa_cand[i].mn[1] : pa_cand[c].mn[1] );
+				if ( ox <= 0.0f || oy <= 0.0f ) continue;
+				areaI = ( pa_cand[i].mx[0] - pa_cand[i].mn[0] ) *
+					( pa_cand[i].mx[1] - pa_cand[i].mn[1] );
+				areaC = ( pa_cand[c].mx[0] - pa_cand[c].mn[0] ) *
+					( pa_cand[c].mx[1] - pa_cand[c].mn[1] );
+				overlap = ox * oy;
+				if ( overlap > 0.5f *
+				     ( areaI < areaC ? areaI : areaC ) &&
+				     overlap > 0.3f *
+				     ( areaI > areaC ? areaI : areaC ) &&
+				     pa_cand[i].mn[2] - pa_cand[c].mn[2] < 80.0f &&
+				     pa_cand[c].mn[2] - pa_cand[i].mn[2] < 80.0f ) {
+					clusterOf[i] = clusterOf[c];
+					break;
+				}
+			}
+			if ( clusterOf[i] < 0 ) {
+				clusterOf[i] = numClusters++;
+			}
+		}
+		for ( i = 0; i < numClusters; i++ ) {
+			vec3_t cmn = { 1e30f, 1e30f, 1e30f };
+			vec3_t cmx = { -1e30f, -1e30f, -1e30f };
+			const char *cname = "";
+			float *tris;
+			int c, cTris = 0, ofs = 0;
+			float ex, ey, eh;
+			for ( c = 0; c < pa_numCand; c++ ) {
+				int a;
+				if ( clusterOf[c] != i ) continue;
+				if ( !cname[0] ) cname = pa_cand[c].name;
+				cTris += pa_cand[c].numTris;
+				for ( a = 0; a < 3; a++ ) {
+					if ( pa_cand[c].mn[a] < cmn[a] ) {
+						cmn[a] = pa_cand[c].mn[a];
+					}
+					if ( pa_cand[c].mx[a] > cmx[a] ) {
+						cmx[a] = pa_cand[c].mx[a];
+					}
+				}
+			}
+			ex = cmx[0] - cmn[0];
+			ey = cmx[1] - cmn[1];
+			eh = cmx[2] - cmn[2];
+			if ( cTris <= 0 || cmn[2] > instMin[2] + 70.0f ||
+			     ex < 12.0f || ey < 12.0f ||
+			     ex > 900.0f || ey > 900.0f || eh < 12.0f ) {
+				for ( c = 0; c < pa_numCand; c++ ) {
+					if ( clusterOf[c] == i &&
+					     pa_cand[c].tris ) {
+						ri.Free( pa_cand[c].tris );
+					}
+				}
+				continue;
+			}
+			tris = (float *)ri.Malloc(
+				sizeof( float ) * cTris * 9 );
+			for ( c = 0; c < pa_numCand; c++ ) {
+				if ( clusterOf[c] != i ) continue;
+				memcpy( &tris[ofs], pa_cand[c].tris,
+					sizeof( float ) *
+					pa_cand[c].numTris * 9 );
+				ofs += pa_cand[c].numTris * 9;
+				ri.Free( pa_cand[c].tris );
+			}
+			/* interior clusters sit under canvas/roof:
+			   softer than full-sun outdoor shadows */
+			PA_ShadowAddGroup( inst->model, cname, cmn, cmx,
+				cmn[2], 0.88f, tris, cTris );
+		}
+		for ( i = 0; i < pa_numCand; i++ ) {
+			if ( pa_cand[i].numTris <= 0 && pa_cand[i].tris ) {
+				ri.Free( pa_cand[i].tris );
+			}
+		}
+	}
+	pa_numCand = 0;
+}
+
+/* Bilinear terrain height (grid samples are 128-unit cell
+   averages; nearest-cell steps would crease the decal). */
+static float PA_ShadowTerrainZ( float x, float y,
+		qboolean *valid ) {
+	float fx = ( x - PA_HG_MIN ) / PA_HG_CELL - 0.5f;
+	float fy = ( y - PA_HG_MIN ) / PA_HG_CELL - 0.5f;
+	int gx = (int)floorf( fx ), gy = (int)floorf( fy );
+	float tx = fx - gx, ty = fy - gy;
+	float h[4];
+	int i, anyValid = 0;
+	static const int ofs[4][2] = {
+		{ 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 }
+	};
+	for ( i = 0; i < 4; i++ ) {
+		int cx = gx + ofs[i][0], cy = gy + ofs[i][1];
+		if ( cx < 0 ) cx = 0;
+		if ( cx >= PA_HG_N ) cx = PA_HG_N - 1;
+		if ( cy < 0 ) cy = 0;
+		if ( cy >= PA_HG_N ) cy = PA_HG_N - 1;
+		h[i] = pa_terrainH[cy * PA_HG_N + cx];
+		if ( pa_terrainHValid[cy * PA_HG_N + cx] ) {
+			anyValid = 1;
+		}
+	}
+	if ( valid ) *valid = anyValid ? qtrue : qfalse;
+	return ( h[0] * ( 1 - tx ) + h[1] * tx ) * ( 1 - ty ) +
+		( h[2] * ( 1 - tx ) + h[3] * tx ) * ty;
+}
+
+static int PA_ShadowPow2( float extent ) {
+	int s = 32;
+	while ( s < 256 && s * 3.0f < extent ) s <<= 1;
+	return s;
+}
+
+static qboolean PA_ShadowMakeMask( paShadowGroup_t *g ) {
+	float height = g->mx[2] - g->mn[2];
+	float cx = ( g->mn[0] + g->mx[0] ) * 0.5f;
+	float cy = ( g->mn[1] + g->mx[1] ) * 0.5f;
+	qboolean thValid = qfalse;
+	float thC, recvZ, pad, extX, extY, sunLum, sunF, alphaF;
+	float *proj;
+	int i, tri, coverage = 0, passes, pass;
+	if ( height < 10.0f || g->numTris <= 0 ) return qfalse;
+	if ( pa_toSun[2] < 0.08f ) return qfalse; /* sun down */
+	thC = PA_ShadowTerrainZ( cx, cy, &thValid );
+	if ( pa_waterZ > -9000.0f &&
+	     g->baseZ < pa_waterZ + 12.0f &&
+	     g->mx[2] > pa_waterZ + 20.0f &&
+	     ( !thValid || thC < pa_waterZ + 80.0f ) ) {
+		/* DUKW hull / dock posts: base under water,
+		   shadow lands on the water (and shore sand
+		   where terrain pokes through, in decal z) */
+		g->mode = PA_SHADOW_WATER;
+		g->planeZ = pa_waterZ;
+	} else if ( thValid && g->baseZ - thC <= 25.0f &&
+		    g->baseZ - thC >= -90.0f ) {
+		g->mode = PA_SHADOW_TERRAIN;
+		g->planeZ = thC;
+	} else {
+		/* floor/deck/table plane at the prop's base */
+		g->mode = PA_SHADOW_PLANE;
+		g->planeZ = g->baseZ;
+	}
+	recvZ = g->planeZ;
+	proj = (float *)ri.Malloc(
+		sizeof( float ) * g->numTris * 3 * 2 );
+	g->projMin[0] = g->projMin[1] = 1e30f;
+	g->projMax[0] = g->projMax[1] = -1e30f;
+	for ( i = 0; i < g->numTris * 3; i++ ) {
+		const float *v = &g->tris[i * 3];
+		float t = ( v[2] - recvZ ) / pa_toSun[2];
+		float px, py;
+		int iter;
+		if ( t < 0.0f ) t = 0.0f;
+		if ( t > 4000.0f ) t = 4000.0f;
+		px = v[0] - pa_toSun[0] * t;
+		py = v[1] - pa_toSun[1] * t;
+		if ( g->mode == PA_SHADOW_TERRAIN ) {
+			/* conform to slopes: reproject onto the
+			   terrain height at the landing point */
+			for ( iter = 0; iter < 2; iter++ ) {
+				float th = PA_ShadowTerrainZ( px, py,
+					NULL );
+				t = ( v[2] - th ) / pa_toSun[2];
+				if ( t < 0.0f ) t = 0.0f;
+				if ( t > 4000.0f ) t = 4000.0f;
+				px = v[0] - pa_toSun[0] * t;
+				py = v[1] - pa_toSun[1] * t;
+			}
+		}
+		proj[i * 2] = px;
+		proj[i * 2 + 1] = py;
+		if ( px < g->projMin[0] ) g->projMin[0] = px;
+		if ( py < g->projMin[1] ) g->projMin[1] = py;
+		if ( px > g->projMax[0] ) g->projMax[0] = px;
+		if ( py > g->projMax[1] ) g->projMax[1] = py;
+	}
+	pad = 7.0f + height * 0.03f; /* penumbra room */
+	g->projMin[0] -= pad; g->projMin[1] -= pad;
+	g->projMax[0] += pad; g->projMax[1] += pad;
+	extX = g->projMax[0] - g->projMin[0];
+	extY = g->projMax[1] - g->projMin[1];
+	if ( extX < 16.0f || extY < 16.0f ||
+	     extX > 2600.0f || extY > 2600.0f ) {
+		ri.Free( proj );
+		return qfalse;
+	}
+	g->maskW = PA_ShadowPow2( extX );
+	g->maskH = PA_ShadowPow2( extY );
+	g->mask = (byte *)ri.Malloc( g->maskW * g->maskH );
+	memset( g->mask, 0, g->maskW * g->maskH );
+	for ( tri = 0; tri < g->numTris; tri++ ) {
+		float px[3], py[3], area2;
+		int x0, x1, y0, y1, x, y;
+		for ( i = 0; i < 3; i++ ) {
+			px[i] = ( proj[( tri * 3 + i ) * 2] -
+				g->projMin[0] ) / extX * g->maskW;
+			py[i] = ( proj[( tri * 3 + i ) * 2 + 1] -
+				g->projMin[1] ) / extY * g->maskH;
+		}
+		area2 = ( px[1] - px[0] ) * ( py[2] - py[0] ) -
+			( py[1] - py[0] ) * ( px[2] - px[0] );
+		if ( area2 > -1e-6f && area2 < 1e-6f ) continue;
+		x0 = (int)floorf( px[0] < px[1] ?
+			( px[0] < px[2] ? px[0] : px[2] ) :
+			( px[1] < px[2] ? px[1] : px[2] ) );
+		x1 = (int)ceilf( px[0] > px[1] ?
+			( px[0] > px[2] ? px[0] : px[2] ) :
+			( px[1] > px[2] ? px[1] : px[2] ) );
+		y0 = (int)floorf( py[0] < py[1] ?
+			( py[0] < py[2] ? py[0] : py[2] ) :
+			( py[1] < py[2] ? py[1] : py[2] ) );
+		y1 = (int)ceilf( py[0] > py[1] ?
+			( py[0] > py[2] ? py[0] : py[2] ) :
+			( py[1] > py[2] ? py[1] : py[2] ) );
+		if ( x0 < 0 ) x0 = 0;
+		if ( y0 < 0 ) y0 = 0;
+		if ( x1 > g->maskW - 1 ) x1 = g->maskW - 1;
+		if ( y1 > g->maskH - 1 ) y1 = g->maskH - 1;
+		for ( y = y0; y <= y1; y++ ) {
+			for ( x = x0; x <= x1; x++ ) {
+				float fx = x + 0.5f, fy = y + 0.5f;
+				float w0 = ( ( px[1] - fx ) *
+					( py[2] - fy ) - ( py[1] - fy ) *
+					( px[2] - fx ) ) / area2;
+				float w1 = ( ( px[2] - fx ) *
+					( py[0] - fy ) - ( py[2] - fy ) *
+					( px[0] - fx ) ) / area2;
+				float w2 = 1.0f - w0 - w1;
+				if ( w0 >= -0.001f && w1 >= -0.001f &&
+				     w2 >= -0.001f ) {
+					byte *pxl = &g->mask[
+						y * g->maskW + x];
+					if ( !*pxl ) coverage++;
+					*pxl = 255;
+				}
+			}
+		}
+	}
+	ri.Free( proj );
+	if ( coverage < 24 ) {
+		ri.Free( g->mask );
+		g->mask = NULL;
+		return qfalse;
+	}
+	/* penumbra: separable 3-tap box blur, more passes for
+	   taller props (shadow edge softens with height) */
+	passes = height > 220.0f ? 3 : ( height > 90.0f ? 2 : 1 );
+	for ( pass = 0; pass < passes; pass++ ) {
+		byte *tmp = (byte *)ri.Malloc( g->maskW * g->maskH );
+		int x, y;
+		for ( y = 0; y < g->maskH; y++ ) {
+			for ( x = 0; x < g->maskW; x++ ) {
+				int xm = x > 0 ? x - 1 : x;
+				int xp = x < g->maskW - 1 ? x + 1 : x;
+				tmp[y * g->maskW + x] = (byte)( (
+					g->mask[y * g->maskW + xm] +
+					g->mask[y * g->maskW + x] * 2 +
+					g->mask[y * g->maskW + xp] ) / 4 );
+			}
+		}
+		for ( y = 0; y < g->maskH; y++ ) {
+			int ym = y > 0 ? y - 1 : y;
+			int yp = y < g->maskH - 1 ? y + 1 : y;
+			for ( x = 0; x < g->maskW; x++ ) {
+				g->mask[y * g->maskW + x] = (byte)( (
+					tmp[ym * g->maskW + x] +
+					tmp[y * g->maskW + x] * 2 +
+					tmp[yp * g->maskW + x] ) / 4 );
+			}
+		}
+		ri.Free( tmp );
+	}
+	sunLum = 0.299f * pa_sunColor[0] + 0.587f * pa_sunColor[1] +
+		0.114f * pa_sunColor[2];
+	sunF = sunLum * ( 0.30f + 0.70f * pa_toSun[2] );
+	if ( sunF < 0.15f ) sunF = 0.15f;
+	if ( sunF > 1.0f ) sunF = 1.0f;
+	alphaF = ( g->mode == PA_SHADOW_PLANE ? 120.0f : 170.0f ) *
+		g->alphaScale * sunF *
+		( 1.0f - ( height < 320.0f ? height : 320.0f ) /
+		320.0f * 0.22f );
+	if ( alphaF < 40.0f ) alphaF = 40.0f;
+	if ( alphaF > 165.0f ) alphaF = 165.0f;
+	g->alpha = (byte)alphaF;
+	ri.Printf( PRINT_DEVELOPER,
+		"PA_Shadow: %s%s%s tris %i mask %ix%i cover %i "
+		"proj (%.0f %.0f)-(%.0f %.0f) mode %i alpha %i\n",
+		g->model, g->mesh[0] ? " mesh=" : "", g->mesh,
+		g->numTris, g->maskW, g->maskH, coverage,
+		g->projMin[0], g->projMin[1],
+		g->projMax[0], g->projMax[1], g->mode, g->alpha );
+	return qtrue;
+}
+
+#define PA_SHADOW_ATLAS 1024
+#define PA_MAX_SHADOW_ATLASES 6
+
+static void PA_ShadowDecalSurf( paShadowGroup_t *g,
+		shader_t *shader ) {
+	float extX = g->projMax[0] - g->projMin[0];
+	float extY = g->projMax[1] - g->projMin[1];
+	int segX = (int)( extX / 48.0f ) + 2;
+	int segY = (int)( extY / 48.0f ) + 2;
+	int nvX, nvY, gx, gy, vi = 0, ii = 0;
+	srfTriangles_t *surf;
+	paBakedSurf_t *bs;
+	if ( segX < 4 ) segX = 4;
+	if ( segX > 16 ) segX = 16;
+	if ( segY < 4 ) segY = 4;
+	if ( segY > 16 ) segY = 16;
+	nvX = segX + 1;
+	nvY = segY + 1;
+	PA_GrowSurfs();
+	bs = &pa_surfs[pa_numSurfs++];
+	surf = (srfTriangles_t *)ri.Hunk_Alloc( sizeof( *surf ),
+		h_low );
+	memset( surf, 0, sizeof( *surf ) );
+	surf->surfaceType = SF_TRIANGLES;
+#ifdef __vita__
+	surf->vitaVboSurfIdx = -1;
+#endif
+	surf->numVerts = nvX * nvY;
+	surf->numIndexes = segX * segY * 6;
+	surf->verts = (drawVert_t *)ri.Hunk_Alloc(
+		sizeof( drawVert_t ) * nvX * nvY, h_low );
+	surf->indexes = (int *)ri.Hunk_Alloc(
+		sizeof( int ) * segX * segY * 6, h_low );
+	for ( gy = 0; gy < nvY; gy++ ) {
+		for ( gx = 0; gx < nvX; gx++, vi++ ) {
+			drawVert_t *dv = &surf->verts[vi];
+			float fu = (float)gx / segX;
+			float fv = (float)gy / segY;
+			qboolean thValid = qfalse;
+			float th, z;
+			memset( dv, 0, sizeof( *dv ) );
+			dv->xyz[0] = g->projMin[0] + fu * extX;
+			dv->xyz[1] = g->projMin[1] + fv * extY;
+			th = PA_ShadowTerrainZ( dv->xyz[0],
+				dv->xyz[1], &thValid );
+			if ( g->mode == PA_SHADOW_TERRAIN ) {
+				z = th + 2.4f;
+				/* prop base on a floor/deck a little
+				   above the terrain sample: don't
+				   sink the decal under it */
+				if ( g->baseZ > th + 10.0f &&
+				     z < g->baseZ - 8.0f ) {
+					z = g->baseZ - 8.0f;
+				}
+			} else if ( g->mode == PA_SHADOW_WATER ) {
+				z = g->planeZ + 1.8f;
+				if ( thValid && th > g->planeZ &&
+				     th + 2.4f > z ) {
+					z = th + 2.4f;
+				}
+			} else {
+				z = g->planeZ + 1.6f;
+				if ( thValid && th + 2.4f > z &&
+				     th < g->baseZ + 40.0f ) {
+					z = th + 2.4f;
+				}
+			}
+			dv->xyz[2] = z;
+			dv->normal[2] = 1.0f;
+			dv->st[0] = g->uv[0] + fu * ( g->uv[2] - g->uv[0] );
+			dv->st[1] = g->uv[1] + fv * ( g->uv[3] - g->uv[1] );
+			dv->color[0] = dv->color[1] = dv->color[2] = 255;
+			dv->color[3] = g->alpha;
+			if ( vi == 0 ) {
+				VectorCopy( dv->xyz, surf->bounds[0] );
+				VectorCopy( dv->xyz, surf->bounds[1] );
+			} else {
+				int a;
+				for ( a = 0; a < 3; a++ ) {
+					if ( dv->xyz[a] <
+					     surf->bounds[0][a] ) {
+						surf->bounds[0][a] =
+							dv->xyz[a];
+					}
+					if ( dv->xyz[a] >
+					     surf->bounds[1][a] ) {
+						surf->bounds[1][a] =
+							dv->xyz[a];
+					}
+				}
+			}
+		}
+	}
+	for ( gy = 0; gy < segY; gy++ ) {
+		for ( gx = 0; gx < segX; gx++ ) {
+			int a = gy * nvX + gx;
+			surf->indexes[ii++] = a;
+			surf->indexes[ii++] = a + 1;
+			surf->indexes[ii++] = a + nvX + 1;
+			surf->indexes[ii++] = a;
+			surf->indexes[ii++] = a + nvX + 1;
+			surf->indexes[ii++] = a + nvX;
+		}
+	}
+	bs->surf = surf;
+	bs->shader = shader;
+	VectorAdd( surf->bounds[0], surf->bounds[1], bs->center );
+	VectorScale( bs->center, 0.5f, bs->center );
+	bs->radius = 0.5f * Distance( surf->bounds[0],
+		surf->bounds[1] );
+	VectorCopy( bs->center, surf->localOrigin );
+	surf->radius = bs->radius;
+	pa_shadowCount++;
+}
+
+/* Groups are queued during instance bake and flushed after
+   terrain+water, when the height grid and water level exist. */
+static void PA_FlushDeferredShadows( void ) {
+	int order[PA_MAX_SHADOW_GROUPS];
+	int i, j, numOk = 0;
+	struct {
+		byte *pic;
+		int x, y, rowH;
+		shader_t *shader;
+	} atlases[PA_MAX_SHADOW_ATLASES];
+	int numAtlases = 0;
+	if ( r_pa_shadows && !r_pa_shadows->integer ) {
+		for ( i = 0; i < pa_numShadowGroups; i++ ) {
+			ri.Free( pa_shadowGroups[i]->tris );
+			ri.Free( pa_shadowGroups[i] );
+		}
+		pa_numShadowGroups = 0;
+		pa_shadowTotalTris = 0;
+		return;
+	}
+	for ( i = 0; i < pa_numShadowGroups; i++ ) {
+		if ( PA_ShadowMakeMask( pa_shadowGroups[i] ) ) {
+			order[numOk++] = i;
+		}
+	}
+	/* shelf-pack tallest masks first */
+	for ( i = 1; i < numOk; i++ ) {
+		int key = order[i];
+		for ( j = i - 1; j >= 0 &&
+		     pa_shadowGroups[order[j]]->maskH <
+		     pa_shadowGroups[key]->maskH; j-- ) {
+			order[j + 1] = order[j];
+		}
+		order[j + 1] = key;
+	}
+	memset( atlases, 0, sizeof( atlases ) );
+	for ( i = 0; i < numOk; i++ ) {
+		paShadowGroup_t *g = pa_shadowGroups[order[i]];
+		int needW = g->maskW + 8, needH = g->maskH + 8;
+		int a, x, y;
+		for ( a = 0; a < numAtlases; a++ ) {
+			if ( atlases[a].x + needW <= PA_SHADOW_ATLAS &&
+			     atlases[a].y + needH <= PA_SHADOW_ATLAS ) {
+				break;
+			}
+			if ( atlases[a].y + atlases[a].rowH + needH <=
+			     PA_SHADOW_ATLAS &&
+			     needW <= PA_SHADOW_ATLAS ) {
+				atlases[a].y += atlases[a].rowH;
+				atlases[a].x = 0;
+				atlases[a].rowH = 0;
+				break;
+			}
+		}
+		if ( a >= numAtlases ) {
+			if ( numAtlases >= PA_MAX_SHADOW_ATLASES ) {
+				pa_shadowDropped++;
+				continue;
+			}
+			a = numAtlases++;
+			atlases[a].pic = (byte *)ri.Malloc(
+				PA_SHADOW_ATLAS * PA_SHADOW_ATLAS * 4 );
+			memset( atlases[a].pic, 0,
+				PA_SHADOW_ATLAS * PA_SHADOW_ATLAS * 4 );
+			atlases[a].x = atlases[a].y = atlases[a].rowH = 0;
+		}
+		x = atlases[a].x + 4;
+		y = atlases[a].y + 4;
+		for ( j = 0; j < g->maskH; j++ ) {
+			int px;
+			for ( px = 0; px < g->maskW; px++ ) {
+				byte *dst = &atlases[a].pic[
+					( ( y + j ) * PA_SHADOW_ATLAS +
+					x + px ) * 4];
+				dst[0] = 10; dst[1] = 10; dst[2] = 13;
+				dst[3] = g->mask[j * g->maskW + px];
+			}
+		}
+		g->atlas = a;
+		g->uv[0] = (float)x / PA_SHADOW_ATLAS;
+		g->uv[1] = (float)y / PA_SHADOW_ATLAS;
+		g->uv[2] = (float)( x + g->maskW ) / PA_SHADOW_ATLAS;
+		g->uv[3] = (float)( y + g->maskH ) / PA_SHADOW_ATLAS;
+		atlases[a].x += needW;
+		if ( needH > atlases[a].rowH ) {
+			atlases[a].rowH = needH;
+		}
+	}
+	for ( i = 0; i < numAtlases; i++ ) {
+		char name[MAX_QPATH];
+		image_t *img;
+		if ( r_pa_shadows && r_pa_shadows->integer >= 2 ) {
+			/* developer: dump atlas alpha as PPM */
+			FILE *f = fopen( "/tmp/pa_shadow_atlas.ppm",
+				"wb" );
+			if ( f ) {
+				int px;
+				fprintf( f, "P6\n%i %i\n255\n",
+					PA_SHADOW_ATLAS,
+					PA_SHADOW_ATLAS );
+				for ( px = 0; px < PA_SHADOW_ATLAS *
+				     PA_SHADOW_ATLAS; px++ ) {
+					byte a = atlases[i].pic[px * 4 + 3];
+					fputc( a, f );
+					fputc( a, f );
+					fputc( a, f );
+				}
+				fclose( f );
+			}
+		}
+		Com_sprintf( name, sizeof( name ),
+			"*pa_shadow_atlas_%i", pa_shadowAtlasSeq );
+		img = R_CreateImageOld( name, atlases[i].pic,
+			PA_SHADOW_ATLAS, PA_SHADOW_ATLAS,
+			1, 1, 0, qtrue, qtrue, 0, GL_CLAMP, GL_CLAMP );
+		Com_sprintf( name, sizeof( name ),
+			"<pa_shadow_%i>", pa_shadowAtlasSeq );
+		pa_shadowAtlasSeq++;
+		atlases[i].shader = R_PA_CreateLayerShader( name,
+			img, 8 );
+		ri.Free( atlases[i].pic );
+	}
+	for ( i = 0; i < numOk; i++ ) {
+		paShadowGroup_t *g = pa_shadowGroups[order[i]];
+		if ( g->atlas >= 0 ) {
+			PA_ShadowDecalSurf( g,
+				atlases[g->atlas].shader );
+		}
+	}
+	for ( i = 0; i < pa_numShadowGroups; i++ ) {
+		if ( pa_shadowGroups[i]->mask ) {
+			ri.Free( pa_shadowGroups[i]->mask );
+		}
+		ri.Free( pa_shadowGroups[i]->tris );
+		ri.Free( pa_shadowGroups[i] );
+	}
+	pa_numShadowGroups = 0;
+	pa_shadowTotalTris = 0;
+	if ( pa_shadowDropped ) {
+		ri.Printf( PRINT_ALL,
+			"PA_Shadow: %i shadow groups dropped (caps)\n",
+			pa_shadowDropped );
+		pa_shadowDropped = 0;
+	}
+}
+
+
 
 /* Row-vector transform: p' = p * M, translation in m[12..14].
    Matches .wld MATRIX4 layout (basis rows, translation last row). */
@@ -393,6 +1223,8 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 	int numChunks = 0;
 	int tri, i;
 	int chunkVerts = 0, chunkIndexes = 0;
+	vec3_t meshMin = { 1e30f, 1e30f, 1e30f };
+	vec3_t meshMax = { -1e30f, -1e30f, -1e30f };
 	drawVert_t *verts = NULL;
 	int *indexes = NULL;
 
@@ -587,6 +1419,8 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 					for ( a = 0; a < 3; a++ ) {
 						if ( dv->xyz[a] < instMin[a] ) instMin[a] = dv->xyz[a];
 						if ( dv->xyz[a] > instMax[a] ) instMax[a] = dv->xyz[a];
+						if ( dv->xyz[a] < meshMin[a] ) meshMin[a] = dv->xyz[a];
+						if ( dv->xyz[a] > meshMax[a] ) meshMax[a] = dv->xyz[a];
 						if ( !pa_haveBounds || dv->xyz[a] < pa_bakedMin[a] ) {
 							pa_bakedMin[a] = dv->xyz[a];
 						}
@@ -644,7 +1478,9 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 	ri.Free( remap );
 	ri.Free( verts );
 	ri.Free( indexes );
-	(void)inst;
+	if ( inst && meshMax[0] > meshMin[0] ) {
+		PA_ShadowCandidate( inst, mesh, m, meshMin, meshMax );
+	}
 	return numChunks;
 }
 
@@ -679,7 +1515,7 @@ static void PA_BakeGroundQuad( void ) {
 		   colour is the .ter texture list tiled (sand first) */
 		img = R_FindImageFileOld(
 			"textures/terrain/shell/m0_sand_flat01.dds",
-			qtrue, qtrue, qfalse, GL_REPEAT, GL_REPEAT );
+			qtrue, r_picmip->integer, qfalse, GL_REPEAT, GL_REPEAT );
 		if ( img ) {
 			shader = R_PA_CreateMaterialShader( "<pa_terrain>",
 				img, NULL, qfalse, qfalse, qfalse, 3, 0.0f,
@@ -749,6 +1585,8 @@ static float PA_RdF( const byte *d, int off ) {
 }
 
 static image_t *pa_insetImg[2];
+static shader_t *pa_hillShader; /* terrain/<map>.dds hillshade */
+static int pa_hillPatches;
 static shader_t *pa_insetShader[2];
 static float pa_insetExt[2][4];
 static int pa_insetPatches;
@@ -793,6 +1631,13 @@ static qboolean PA_BakeTerrain( void ) {
 			ri.FS_FreeFile( d ); return qfalse;
 		}
 		memcpy( name, d + off, nl ); name[nl] = '\0'; off += nl + 3;
+		/* nameLen includes one trailing type byte after the name
+		   (shell_start ships 0 there, MP maps ship 3/12/13...):
+		   strip trailing non-printables or every MP terrain
+		   texture misses and the ground renders white. */
+		while ( nl > 0 && ( name[nl-1] < 32 || name[nl-1] > 126 ) ) {
+			name[--nl] = '\0';
+		}
 		texTile[i] = PA_RdF( d, off ); off += 4;
 		for ( j = 0; name[j]; j++ ) if ( name[j] == '\\' ) name[j] = '/';
 		Com_sprintf( ref, sizeof( ref ), "textures/terrain/%s", name );
@@ -836,6 +1681,62 @@ static qboolean PA_BakeTerrain( void ) {
 				pa_insetImg[k] ? "ok" : "MISSING",
 				pa_insetExt[k][0], pa_insetExt[k][1],
 				pa_insetExt[k][2], pa_insetExt[k][3] );
+		}
+	}
+	/* Terrain height/shadow texture terrain/<map>.dds (2048
+	   DXT5 shell_start): hillshade, flat ground exactly
+	   104/255, shaded slopes ~79, lit ~120 (measured).  Retail
+	   terrain shaders sample it as the light stage (2x shadow
+	   variants); GL1: decode, normalize by median so flat = 1.0
+	   (camp unchanged), multiply pass over patches.  Insets
+	   carry object shadows; this carries terrain self-shadow. */
+	pa_hillShader = NULL;
+	pa_hillPatches = 0;
+	if ( !r_pa_shadows || r_pa_shadows->integer ) {
+		char base[MAX_QPATH], ref[MAX_QPATH];
+		byte *pic = NULL;
+		int w = 0, h = 0;
+		Q_strncpyz( base, terName, sizeof( base ) );
+		{ char *dot = strrchr( base, '.' ); if ( dot ) *dot = '\0'; }
+		Com_sprintf( ref, sizeof( ref ), "terrain/%s.dds", base );
+		if ( R_LoadRawImage( ref, &pic, &w, &h ) && pic && w > 0 ) {
+			int hist[256] = { 0 };
+			int px, med = 104, acc = 0;
+			float scale;
+			image_t *img;
+			char iname[MAX_QPATH];
+			for ( px = 0; px < w * h; px++ ) {
+				hist[pic[px * 4]]++;
+			}
+			for ( px = 0; px < 256; px++ ) {
+				acc += hist[px];
+				if ( acc >= w * h / 2 ) { med = px; break; }
+			}
+			if ( med < 16 ) med = 16;
+			scale = 255.0f / med;
+			for ( px = 0; px < w * h; px++ ) {
+				int ch;
+				for ( ch = 0; ch < 3; ch++ ) {
+					float v = pic[px * 4 + ch] * scale;
+					pic[px * 4 + ch] =
+						(byte)( v > 255.0f ? 255 : v );
+				}
+				pic[px * 4 + 3] = 255;
+			}
+			Com_sprintf( iname, sizeof( iname ),
+				"*pa_hill_%s", base );
+			img = R_CreateImageOld( iname, pic, w, h, 1, 1,
+				r_picmip->integer, qtrue, qtrue, 0,
+				GL_CLAMP, GL_CLAMP );
+			ri.Free( pic );
+			pa_hillShader = R_PA_CreateLayerShader(
+				"<pa_hillshade>", img, 7 );
+			ri.Printf( PRINT_ALL, "PA_Terrain: hillshade %s "
+				"%ix%i median %i scale %.2f\n",
+				ref, w, h, med, scale );
+		} else {
+			ri.Printf( PRINT_ALL,
+				"PA_Terrain: hillshade %s MISSING\n", ref );
 		}
 	}
 	/* scan leaf meshes */
@@ -1030,6 +1931,67 @@ static qboolean PA_BakeTerrain( void ) {
 				surf->radius = bs->radius;
 				pa_insetPatches++;
 			}
+		}
+		/* hillshade multiply pass over whole terrain extents */
+		if ( pa_hillShader ) {
+			srfTriangles_t *surf; paBakedSurf_t *bs;
+			int v;
+			PA_GrowSurfs();
+			bs = &pa_surfs[pa_numSurfs++];
+			surf = (srfTriangles_t *)ri.Hunk_Alloc(
+				sizeof( *surf ), h_low );
+			memset( surf, 0, sizeof( *surf ) );
+			surf->surfaceType = SF_TRIANGLES;
+#ifdef __vita__
+			surf->vitaVboSurfIdx = -1;
+#endif
+			surf->numVerts = 289; surf->numIndexes = 1536;
+			surf->verts = (drawVert_t *)ri.Hunk_Alloc(
+				sizeof( drawVert_t ) * 289, h_low );
+			surf->indexes = (int *)ri.Hunk_Alloc(
+				sizeof( int ) * 1536, h_low );
+			for ( v = 0; v < 1536; v++ ) {
+				surf->indexes[v] = idxp[v * 2] |
+					( idxp[v * 2 + 1] << 8 );
+			}
+			for ( v = 0; v < 289; v++ ) {
+				const byte *vp = vertp + v * 36;
+				drawVert_t *dv = &surf->verts[v];
+				int a;
+				memset( dv, 0, sizeof( *dv ) );
+				for ( a = 0; a < 3; a++ ) {
+					dv->xyz[a] = mins[a] +
+						PA_RdF( vp, a * 4 ) * scale[a];
+				}
+				dv->xyz[2] += 2.5f;
+				dv->normal[2] = 1.0f;
+				/* extents +-8192, V flipped like insets */
+				dv->st[0] = ( dv->xyz[0] + 8192.0f ) / 16384.0f;
+				dv->st[1] = 1.0f -
+					( dv->xyz[1] + 8192.0f ) / 16384.0f;
+				dv->color[0] = dv->color[1] =
+					dv->color[2] = dv->color[3] = 255;
+				if ( v == 0 ) {
+					VectorCopy( dv->xyz, surf->bounds[0] );
+					VectorCopy( dv->xyz, surf->bounds[1] );
+				} else {
+					for ( a = 0; a < 3; a++ ) {
+						if ( dv->xyz[a] < surf->bounds[0][a] )
+							surf->bounds[0][a] = dv->xyz[a];
+						if ( dv->xyz[a] > surf->bounds[1][a] )
+							surf->bounds[1][a] = dv->xyz[a];
+					}
+				}
+			}
+			bs->surf = surf;
+			bs->shader = pa_hillShader;
+			VectorAdd( surf->bounds[0], surf->bounds[1], bs->center );
+			VectorScale( bs->center, 0.5f, bs->center );
+			bs->radius = 0.5f * Distance( surf->bounds[0],
+				surf->bounds[1] );
+			VectorCopy( bs->center, surf->localOrigin );
+			surf->radius = bs->radius;
+			pa_hillPatches++;
 		}
 		off += 12 + 3072 + 4 + 289 * 36 - 1;
 	}
@@ -1418,9 +2380,11 @@ static void PA_WaterFrame( void ) {
 	}
 }
 
-/* Skybox by naming convention models/skyboxes/<map>_skybox.gr2
-   (5 card meshes E/N/S/W/Top), baked scaled around the scene.
-   Not a .wld instance; retail engine loads it from the map name. */
+/* Skybox (5 card meshes E/N/S/W/Top), baked scaled around the
+   scene.  Not a .wld instance: worldspawn names it exactly
+   ("sky_model" "models\SkyBoxes\airfield_skybox1.gr2" on MP maps,
+   Shell_start_skybox on the shell); fall back to the
+   models/skyboxes/<map>_skybox.gr2 convention when absent. */
 static void PA_BakeSkybox( const char *mapName ) {
 	char path[MAX_QPATH], base[MAX_QPATH];
 	const char *slash = strrchr( mapName, '/' );
@@ -1429,13 +2393,32 @@ static void PA_BakeSkybox( const char *mapName ) {
 	byte color[4] = { 255, 255, 255, 255 };
 	vec3_t instMin, instMax;
 	int i, chunks = 0;
-	Q_strncpyz( base, slash ? slash + 1 : mapName, sizeof( base ) );
+	path[0] = '\0';
 	{
-		char *dot = strrchr( base, '.' );
-		if ( dot ) *dot = '\0';
+		const char *ents = ri.CM_EntityString();
+		const char *sky = ents ? strstr( ents, "\"sky_model\"" ) : NULL;
+		if ( sky ) {
+			const char *q1 = strchr( sky + 11, '"' );
+			const char *q2 = q1 ? strchr( q1 + 1, '"' ) : NULL;
+			if ( q1 && q2 && q2 > q1 + 1 &&
+				 q2 - q1 - 1 < (int)sizeof( path ) ) {
+				memcpy( path, q1 + 1, q2 - q1 - 1 );
+				path[q2 - q1 - 1] = '\0';
+				for ( i = 0; path[i]; i++ ) {
+					if ( path[i] == '\\' ) path[i] = '/';
+				}
+			}
+		}
 	}
-	Com_sprintf( path, sizeof( path ), "models/skyboxes/%s_skybox.gr2",
-		base );
+	if ( !path[0] ) {
+		Q_strncpyz( base, slash ? slash + 1 : mapName, sizeof( base ) );
+		{
+			char *dot = strrchr( base, '.' );
+			if ( dot ) *dot = '\0';
+		}
+		Com_sprintf( path, sizeof( path ),
+			"models/skyboxes/%s_skybox.gr2", base );
+	}
 	model = PA_Gr2_LoadModel( path );
 	if ( !model || model->failed || model->numMeshes <= 0 ) {
 		ri.Printf( PRINT_ALL, "PA_World: no skybox %s\n", path );
@@ -1451,7 +2434,9 @@ static void PA_BakeSkybox( const char *mapName ) {
 	m[0] = m[5] = m[10] = scale;
 	m[12] = -0.5f * ( model->mins[0] + model->maxs[0] ) * scale;
 	m[13] = -0.5f * ( model->mins[1] + model->maxs[1] ) * scale;
-	m[14] = 446.0f - model->mins[2] * scale;
+	/* shell ground sits ~446; MP terrain ground is near 0 */
+	m[14] = ( strstr( mapName, "dm/" ) ? -200.0f : 446.0f ) -
+		model->mins[2] * scale;
 	m[15] = 1.0f;
 	instMin[0] = instMin[1] = instMin[2] = 1e30f;
 	instMax[0] = instMax[1] = instMax[2] = -1e30f;
@@ -1474,6 +2459,183 @@ static void PA_BakeSkybox( const char *mapName ) {
 		instMax[0], instMax[1], instMax[2] );
 }
 
+/* Register baked DUKW surfs for per-frame float-anim posing:
+   snapshot original world verts + instance matrix inverse. */
+static void PA_DukwRegister( const paGr2Model_t *model,
+		const float m[16], int surfStart, int surfEnd ) {
+	int s;
+	float a00 = m[0], a01 = m[1], a02 = m[2];
+	float a10 = m[4], a11 = m[5], a12 = m[6];
+	float a20 = m[8], a21 = m[9], a22 = m[10];
+	float det = a00 * ( a11 * a22 - a12 * a21 )
+		- a01 * ( a10 * a22 - a12 * a20 )
+		+ a02 * ( a10 * a21 - a11 * a20 );
+	float inv[9];
+	if ( det == 0.0f ) {
+		return;
+	}
+	inv[0] = ( a11 * a22 - a12 * a21 ) / det;
+	inv[1] = ( a02 * a21 - a01 * a22 ) / det;
+	inv[2] = ( a01 * a12 - a02 * a11 ) / det;
+	inv[3] = ( a12 * a20 - a10 * a22 ) / det;
+	inv[4] = ( a00 * a22 - a02 * a20 ) / det;
+	inv[5] = ( a02 * a10 - a00 * a12 ) / det;
+	inv[6] = ( a10 * a21 - a11 * a20 ) / det;
+	inv[7] = ( a01 * a20 - a00 * a21 ) / det;
+	inv[8] = ( a00 * a11 - a01 * a10 ) / det;
+	for ( s = surfStart; s < surfEnd &&
+			pa_numDukwSurfs < PA_MAX_DUKW_SURFS; s++ ) {
+		paDukwSurf_t *ds = &pa_dukwSurfs[pa_numDukwSurfs++];
+		int v;
+		ds->surf = pa_surfs[s].surf;
+		ds->model = model;
+		memcpy( ds->instM, m, sizeof( ds->instM ) );
+		memcpy( ds->invA, inv, sizeof( ds->invA ) );
+		ds->orig = (float *)ri.Malloc(
+			sizeof( float ) * 6 * ds->surf->numVerts );
+		for ( v = 0; v < ds->surf->numVerts; v++ ) {
+			memcpy( &ds->orig[v * 6],
+				ds->surf->verts[v].xyz,
+				3 * sizeof( float ) );
+			memcpy( &ds->orig[v * 6 + 3],
+				ds->surf->verts[v].normal,
+				3 * sizeof( float ) );
+		}
+	}
+	ri.Printf( PRINT_ALL,
+		"PA_Dukw: float anim registered, %i surf(s), "
+		"model %s bones %i\n",
+		pa_numDukwSurfs, model->path, model->numBones );
+}
+
+static void PA_DukwFrame( void ) {
+	static const paGr2Anim_t *animLight, *animHeavy;
+	static float mats[256 * 12];
+	const paGr2Anim_t *anim;
+	const paGr2Model_t *model;
+	int bone = -1, s, v, i;
+	float t, maxDisp = 0.0f;
+	static int lastLogMs;
+	if ( !pa_numDukwSurfs ) {
+		return;
+	}
+	if ( !r_pa_dukwbob || !r_pa_dukwbob->integer ) {
+		if ( pa_dukwPosed ) {	/* restore static bake once */
+			for ( s = 0; s < pa_numDukwSurfs; s++ ) {
+				paDukwSurf_t *ds = &pa_dukwSurfs[s];
+				for ( v = 0; v < ds->surf->numVerts; v++ ) {
+					memcpy( ds->surf->verts[v].xyz,
+						&ds->orig[v * 6],
+						3 * sizeof( float ) );
+					memcpy( ds->surf->verts[v].normal,
+						&ds->orig[v * 6 + 3],
+						3 * sizeof( float ) );
+				}
+			}
+			pa_dukwPosed = qfalse;
+		}
+		return;
+	}
+	if ( !animLight ) {
+		animLight = PA_Gr2_LoadAnim(
+			"models/vehicles/DUKW/"
+			"DUKW_shell_animFloat_light.gr2" );
+		animHeavy = PA_Gr2_LoadAnim(
+			"models/vehicles/DUKW/"
+			"DUKW_shell_animFloat_heavy.gr2" );
+		ri.Printf( PRINT_ALL,
+			"PA_Dukw: animFloat light dur %.2f tracks %i "
+			"failed %i, heavy dur %.2f failed %i\n",
+			animLight->duration, animLight->numTracks,
+			animLight->failed, animHeavy->duration,
+			animHeavy->failed );
+	}
+	anim = ( r_pa_dukwbob->integer == 2 && !animHeavy->failed )
+		? animHeavy : animLight;
+	if ( anim->failed || anim->duration <= 0.0f ) {
+		return;
+	}
+	model = pa_dukwSurfs[0].model;
+	if ( model->numBones > 256 ) {
+		return;
+	}
+	for ( i = 0; i < model->numBones; i++ ) {
+		if ( !Q_stricmp( model->bones[i].name, "point_root" ) ) {
+			bone = i;
+			break;
+		}
+	}
+	if ( bone < 0 ) {
+		return;
+	}
+	t = ri.Milliseconds() * 0.001f;
+	PA_Gr2_ComputeBoneMatrices( model, anim, t, qtrue, mats );
+	{
+		const float *sk = &mats[bone * 12];	/* 3x4 col-vector */
+		for ( s = 0; s < pa_numDukwSurfs; s++ ) {
+			paDukwSurf_t *ds = &pa_dukwSurfs[s];
+			const float *m = ds->instM;
+			const float *ia = ds->invA;
+			for ( v = 0; v < ds->surf->numVerts; v++ ) {
+				const float *o = &ds->orig[v * 6];
+				float d[3], bind[3], posed[3], world[3];
+				float nb[3], np[3], nw[3], len, disp;
+				int a;
+				/* world -> model bind (row-vector) */
+				for ( a = 0; a < 3; a++ ) {
+					d[a] = o[a] - m[12 + a];
+				}
+				bind[0] = d[0] * ia[0] + d[1] * ia[3]
+					+ d[2] * ia[6];
+				bind[1] = d[0] * ia[1] + d[1] * ia[4]
+					+ d[2] * ia[7];
+				bind[2] = d[0] * ia[2] + d[1] * ia[5]
+					+ d[2] * ia[8];
+				/* authored point_root pose */
+				for ( a = 0; a < 3; a++ ) {
+					posed[a] = sk[a * 4 + 0] * bind[0]
+						+ sk[a * 4 + 1] * bind[1]
+						+ sk[a * 4 + 2] * bind[2]
+						+ sk[a * 4 + 3];
+				}
+				PA_TransformPoint( m, posed, world );
+				memcpy( ds->surf->verts[v].xyz, world,
+					3 * sizeof( float ) );
+				disp = Distance( world, o );
+				if ( disp > maxDisp ) maxDisp = disp;
+				/* normal through the same rotations */
+				nb[0] = o[3] * ia[0] + o[4] * ia[3]
+					+ o[5] * ia[6];
+				nb[1] = o[3] * ia[1] + o[4] * ia[4]
+					+ o[5] * ia[7];
+				nb[2] = o[3] * ia[2] + o[4] * ia[5]
+					+ o[5] * ia[8];
+				for ( a = 0; a < 3; a++ ) {
+					np[a] = sk[a * 4 + 0] * nb[0]
+						+ sk[a * 4 + 1] * nb[1]
+						+ sk[a * 4 + 2] * nb[2];
+				}
+				PA_TransformNormal( m, np, nw );
+				len = sqrtf( nw[0] * nw[0] + nw[1] * nw[1]
+					+ nw[2] * nw[2] );
+				if ( len > 0.0001f ) {
+					nw[0] /= len; nw[1] /= len;
+					nw[2] /= len;
+				}
+				memcpy( ds->surf->verts[v].normal, nw,
+					3 * sizeof( float ) );
+			}
+		}
+	}
+	pa_dukwPosed = qtrue;
+	if ( ri.Milliseconds() - lastLogMs > 5000 ) {
+		lastLogMs = ri.Milliseconds();
+		ri.Printf( PRINT_ALL,
+			"PA_Dukw: t %.1f maxDisp %.2f units\n",
+			t, maxDisp );
+	}
+}
+
 void R_InitPAWorld( const char *mapName ) {
 	int numInstances, i;
 	const paWldInstance_t *instances;
@@ -1487,8 +2649,29 @@ void R_InitPAWorld( const char *mapName ) {
 	if ( !r_pa_bodies ) {
 		r_pa_bodies = ri.Cvar_Get( "r_pa_bodies", "0", CVAR_CHEAT );
 	}
+	if ( !r_pa_shadows ) {
+		r_pa_shadows = ri.Cvar_Get( "r_pa_shadows", "1", 0 );
+	}
+	pa_shadowCount = 0;
+	pa_shadowDropped = 0;
+	pa_numCand = 0;
+	pa_waterZ = -99999.0f;
 	if ( !r_pa_wateranim ) {
 		r_pa_wateranim = ri.Cvar_Get( "r_pa_wateranim", "1", 0 );
+	}
+	if ( !r_pa_dukwbob ) {
+		r_pa_dukwbob = ri.Cvar_Get( "r_pa_dukwbob", "1", 0 );
+	}
+	{
+		int ds;
+		for ( ds = 0; ds < pa_numDukwSurfs; ds++ ) {
+			if ( pa_dukwSurfs[ds].orig ) {
+				ri.Free( pa_dukwSurfs[ds].orig );
+				pa_dukwSurfs[ds].orig = NULL;
+			}
+		}
+		pa_numDukwSurfs = 0;
+		pa_dukwPosed = qfalse;
 	}
 	pa_numSurfs = 0;
 	pa_foamRibbon = NULL;
@@ -1616,6 +2799,7 @@ void R_InitPAWorld( const char *mapName ) {
 		byte color[4];
 		vec3_t instMin, instMax;
 		int meshIdx, chunks = 0;
+		int dukwSurfStart = -1;
 
 		if ( !inst->model[0] ||
 		     !strcmp( inst->className, "WaterObjectDesc" ) ) {
@@ -1645,6 +2829,9 @@ void R_InitPAWorld( const char *mapName ) {
 			continue;
 		}
 		PA_InstanceMatrix( inst, m );
+		if ( Q_stristr( inst->model, "dukw_shell_water" ) ) {
+			dukwSurfStart = pa_numSurfs;
+		}
 		PA_ModelTint( inst->model, color );
 		if ( Q_stristr( inst->model, "_surf" ) ) {
 			/* ocean_shore alpha const 0.45; foam texture
@@ -1654,6 +2841,7 @@ void R_InitPAWorld( const char *mapName ) {
 		}
 		instMin[0] = instMin[1] = instMin[2] = 1e30f;
 		instMax[0] = instMax[1] = instMax[2] = -1e30f;
+		pa_numCand = 0;
 		for ( meshIdx = 0; meshIdx < model->numMeshes; meshIdx++ ) {
 			const paGr2Mesh_t *mesh = &model->meshes[meshIdx];
 			int isCol, isLod;
@@ -1697,6 +2885,7 @@ void R_InitPAWorld( const char *mapName ) {
 			float dev = haveWldBounds ? 0.0f : -1.0f;
 			int a;
 			bakedInstances++;
+			PA_FlushMeshShadows( inst, instMin, instMax );
 			if ( haveWldBounds ) {
 				boundsChecked++;
 				for ( a = 0; a < 3; a++ ) {
@@ -1719,6 +2908,10 @@ void R_InitPAWorld( const char *mapName ) {
 				inst->worldMax[0], inst->worldMax[1], inst->worldMax[2],
 				dev );
 		}
+		if ( dukwSurfStart >= 0 && pa_numSurfs > dukwSurfStart ) {
+			PA_DukwRegister( model, m, dukwSurfStart,
+				pa_numSurfs );
+		}
 	}
 
 	if ( pa_numSurfs > 0 && r_pa_debugground && r_pa_debugground->integer ) {
@@ -1727,6 +2920,7 @@ void R_InitPAWorld( const char *mapName ) {
 		}
 		PA_BakeWater( instances, numInstances );
 	}
+	PA_FlushDeferredShadows();
 	ri.Printf( PRINT_ALL,
 		"PA_World: %i instances, %i baked, %i missing-model skipped, "
 		"%i surfaces, %i verts, %i indexes, COL filtered %i, "
@@ -1736,6 +2930,10 @@ void R_InitPAWorld( const char *mapName ) {
 		numInstances, bakedInstances, skippedMissing, pa_numSurfs,
 		totalVerts, totalIndexes, colMeshes, lodMeshes, hiddenBodies,
 		boundsChecked, boundsOutside, maxBoundsDev );
+	ri.Printf( PRINT_ALL, "PA_Shadow: projected shadows %i, "
+		"hillshade patches %i (r_pa_shadows %i)\n",
+		pa_shadowCount, pa_hillPatches,
+		r_pa_shadows ? r_pa_shadows->integer : -1 );
 	ri.Printf( PRINT_ALL,
 		"PA_World: materials %i generated, %i flat fallback; "
 		"diffuse textures %i ok %i missing (placeholder), "
@@ -1756,6 +2954,8 @@ int R_PA_WorldActive( void ) {
 }
 
 static void PA_ShellAmbient( void );
+static void PA_ViewModelFrame( void );
+static void PA_PlayerBodiesFrame( void );
 
 void R_AddPAWorldSurfaces( void ) {
 	int i;
@@ -1763,6 +2963,7 @@ void R_AddPAWorldSurfaces( void ) {
 		return;
 	}
 	PA_WaterFrame();
+	PA_DukwFrame();
 	tr.currentEntityNum = ENTITYNUM_WORLD;
 	tr.shiftedEntityNum = tr.currentEntityNum << QSORT_ENTITYNUM_SHIFT;
 	tr.shiftedIsStatic = 0;
@@ -1773,6 +2974,8 @@ void R_AddPAWorldSurfaces( void ) {
 		}
 	}
 	PA_ShellAmbient();
+	PA_ViewModelFrame();
+	PA_PlayerBodiesFrame();
 }
 
 static qboolean PA_ShellCamera( void );
@@ -1855,6 +3058,8 @@ static qboolean pa_shellCamInit;
 static vec3_t pa_camPos, pa_camLook;
 static vec3_t pa_camFromPos, pa_camFromLook;
 static vec3_t pa_camToPos, pa_camToLook;
+static vec3_t pa_camFromDir, pa_camToDir;
+static float pa_camFlyAngle;	/* look-direction swing, radians */
 static int pa_camFlyStart, pa_camFlyDur;
 static qboolean pa_camFlying;
 static char pa_camTargetName[64];
@@ -1862,6 +3067,7 @@ static int pa_camIdleFrames;
 static int pa_camHoverCooldown;
 static cvar_t *r_pa_shellcam;
 static cvar_t *r_pa_shellcam_idle;
+static cvar_t *r_pa_shellcam_speed;
 static cvar_t *pa_uiHovertarget;
 static cvar_t *pa_shellmenuSub;
 static cvar_t *pa_shellmenuConfig;
@@ -1989,24 +3195,56 @@ static void PA_ShellFlyTo( const char *name, int now ) {
 	VectorCopy( look, pa_camToLook );
 	VectorSubtract( pos, pa_camPos, delta );
 	dist = VectorLength( delta );
-	pa_camFlyDur = (int)( 900.0f + dist * 1.6f );
-	if ( pa_camFlyDur > 2400 ) pa_camFlyDur = 2400;
-	if ( pa_camFlyDur < 700 ) pa_camFlyDur = 700;
-	pa_camFlyStart = now;
-	pa_camFlying = qtrue;
-	Q_strncpyz( pa_camTargetName, name, sizeof( pa_camTargetName ) );
-	pa_camIdleFrames = 0;
-	pa_camHoverCooldown = 30;
-	ri.Printf( PRINT_ALL,
-	           "PA_ShellCam: fly to %s (%.0f %.0f %.0f) look (%.0f %.0f %.0f) %ims\n",
-	           name, pos[0], pos[1], pos[2], look[0], look[1], look[2],
-	           pa_camFlyDur );
+	/* Look swing drives duration too, not just travel distance:
+	   intelligence_cam_pos_0 -> multiplayer_cam_pos_0 is only ~82u
+	   of travel but a ~165 degree look flip, so a distance-only
+	   duration whipped the view around in ~1s.  Retail
+	   smoothflytoentity takes no duration argument (shell scripts
+	   pass none, no cvar in the exe strings), so this pacing is
+	   ours: ~800ms + 10ms/degree of swing, floored by the travel
+	   term, scaled by r_pa_shellcam_speed (>1 = slower). */
+	VectorSubtract( pa_camFromLook, pa_camFromPos, pa_camFromDir );
+	if ( VectorNormalize( pa_camFromDir ) < 0.001f ) {
+		VectorSet( pa_camFromDir, -1, 0, 0 );
+	}
+	VectorSubtract( pa_camToLook, pa_camToPos, pa_camToDir );
+	if ( VectorNormalize( pa_camToDir ) < 0.001f ) {
+		VectorCopy( pa_camFromDir, pa_camToDir );
+	}
+	{
+		float dot = DotProduct( pa_camFromDir, pa_camToDir );
+		float angleDeg, durDist, durAngle, scale;
+		if ( dot < -1.0f ) dot = -1.0f;
+		if ( dot > 1.0f ) dot = 1.0f;
+		pa_camFlyAngle = acos( dot );
+		angleDeg = pa_camFlyAngle * 180.0f / M_PI;
+		durDist = 1100.0f + dist * 2.2f;
+		durAngle = 800.0f + angleDeg * 10.0f;
+		scale = r_pa_shellcam_speed ? r_pa_shellcam_speed->value : 1.0f;
+		if ( scale < 0.25f ) scale = 0.25f;
+		if ( scale > 4.0f ) scale = 4.0f;
+		pa_camFlyDur = (int)( ( durDist > durAngle ? durDist : durAngle )
+		                      * scale );
+		if ( pa_camFlyDur > 4000 ) pa_camFlyDur = 4000;
+		if ( pa_camFlyDur < 900 ) pa_camFlyDur = 900;
+		pa_camFlyStart = now;
+		pa_camFlying = qtrue;
+		Q_strncpyz( pa_camTargetName, name, sizeof( pa_camTargetName ) );
+		pa_camIdleFrames = 0;
+		pa_camHoverCooldown = 30;
+		ri.Printf( PRINT_ALL,
+		           "PA_ShellCam: fly to %s (%.0f %.0f %.0f) look (%.0f %.0f %.0f) %.0fu %.0fdeg %ims\n",
+		           name, pos[0], pos[1], pos[2], look[0], look[1], look[2],
+		           dist, angleDeg, pa_camFlyDur );
+	}
 }
 
+/* Quintic smootherstep: zero velocity AND acceleration at both
+   ends, so menu flights ease in/out without the cubic's jerk. */
 static float PA_SmoothStep( float t ) {
 	if ( t < 0.0f ) t = 0.0f;
 	if ( t > 1.0f ) t = 1.0f;
-	return t * t * ( 3.0f - 2.0f * t );
+	return t * t * t * ( t * ( t * 6.0f - 15.0f ) + 10.0f );
 }
 
 /* Returns qtrue if the shell camera owns the view this frame. */
@@ -2044,6 +3282,7 @@ static qboolean PA_ShellCamera( void ) {
 	if ( !r_pa_shellcam ) {
 		r_pa_shellcam = ri.Cvar_Get( "r_pa_shellcam", "1", 0 );
 		r_pa_shellcam_idle = ri.Cvar_Get( "r_pa_shellcam_idle", "500", 0 );
+		r_pa_shellcam_speed = ri.Cvar_Get( "r_pa_shellcam_speed", "1", CVAR_ARCHIVE );
 		pa_uiHovertarget = ri.Cvar_Get( "ui_hovertarget", "", 0 );
 		pa_shellmenuSub = ri.Cvar_Get( "shellmenu_sub", "", 0 );
 		pa_shellmenuConfig = ri.Cvar_Get( "shellmenu_config", "", 0 );
@@ -2105,12 +3344,29 @@ static qboolean PA_ShellCamera( void ) {
 	if ( pa_camFlying ) {
 		float t = (float)( now - pa_camFlyStart ) / (float)pa_camFlyDur;
 		float s = PA_SmoothStep( t );
+		vec3_t dir;
 		for ( i = 0; i < 3; i++ ) {
 			pa_camPos[i] = pa_camFromPos[i] +
 				( pa_camToPos[i] - pa_camFromPos[i] ) * s;
-			pa_camLook[i] = pa_camFromLook[i] +
-				( pa_camToLook[i] - pa_camFromLook[i] ) * s;
 		}
+		/* Slerp the look direction instead of lerping the look
+		   point: the authored look points sit at very different
+		   ranges (57u vs 174u for intelligence/multiplayer), so
+		   a lerped point sweeps past the camera and spikes the
+		   angular rate mid-flight -- the whiplash.  Slerp keeps
+		   the swing rate proportional to the ease curve. */
+		if ( pa_camFlyAngle > 0.001f ) {
+			float sinA = sin( pa_camFlyAngle );
+			float a = sin( ( 1.0f - s ) * pa_camFlyAngle ) / sinA;
+			float b = sin( s * pa_camFlyAngle ) / sinA;
+			for ( i = 0; i < 3; i++ ) {
+				dir[i] = pa_camFromDir[i] * a + pa_camToDir[i] * b;
+			}
+		} else {
+			VectorCopy( pa_camToDir, dir );
+		}
+		VectorNormalize( dir );
+		VectorMA( pa_camPos, 100.0f, dir, pa_camLook );
 		if ( t >= 1.0f ) {
 			pa_camFlying = qfalse;
 			VectorCopy( pa_camToPos, pa_camPos );
@@ -2214,8 +3470,14 @@ typedef struct {
 	shader_t *shader;
 	float *srcPos;		/* expanded tri verts, model space */
 	float *srcNrm;
+	int cullMode;		/* embedded cull_mode of source mesh */
+	float orient;		/* sum dot(faceN, vertN): winding sign */
 	qboolean isProp;
 	vec3_t propCenter;
+	char meshName[64];
+	const paGr2Model_t *skinModel;	/* for Granny skinning */
+	const paGr2Mesh_t *skinMesh;
+	int *skinVert;		/* source vertex per expanded vert */
 } paAmbSurf_t;
 
 typedef struct {
@@ -2347,10 +3609,18 @@ static int PA_AmbBuildModel( const paGr2Model_t *model,
 			memset( as, 0, sizeof( *as ) );
 			as->surf = PA_AmbNewSurf( chunkTris * 3, chunkTris * 3 );
 			as->shader = shader;
+			as->cullMode = mesh->cullMode;
+			as->orient = 0.0f;
 			as->srcPos = (float *)ri.Malloc(
 				sizeof( float ) * chunkTris * 9 );
 			as->srcNrm = (float *)ri.Malloc(
 				sizeof( float ) * chunkTris * 9 );
+			as->skinModel = model;
+			as->skinMesh = mesh;
+			as->skinVert = (int *)ri.Malloc(
+				sizeof( int ) * chunkTris * 3 );
+			Q_strncpyz( as->meshName, mesh->name,
+				sizeof( as->meshName ) );
 			as->isProp = ( strstr( mesh->name, "prop" ) ||
 				strstr( mesh->name, "Prop" ) ) ? qtrue : qfalse;
 			VectorClear( as->propCenter );
@@ -2361,6 +3631,7 @@ static int PA_AmbBuildModel( const paGr2Model_t *model,
 					drawVert_t *dv =
 						&as->surf->verts[t * 3 + k];
 					if ( vi < 0 || vi >= mesh->numVerts ) vi = 0;
+					as->skinVert[t * 3 + k] = vi;
 					memcpy( &as->srcPos[o],
 						&mesh->positions[vi * 3],
 						sizeof( float ) * 3 );
@@ -2386,16 +3657,33 @@ static int PA_AmbBuildModel( const paGr2Model_t *model,
 			}
 			VectorScale( as->propCenter,
 				1.0f / ( chunkTris * 3 ), as->propCenter );
+			/* winding vs authored normals, model space: a
+			   proper-rotation placement (world bake) renders
+			   these correct with CT_BACK_SIDED and no index
+			   swap, so this sign is the reference; a mirrored
+			   placement or an opposite-wound mesh flips it */
+			for ( t = 0; t < chunkTris; t++ ) {
+				const float *pa = &as->srcPos[( t * 3 ) * 3];
+				const float *pb = &as->srcPos[( t * 3 + 1 ) * 3];
+				const float *pc = &as->srcPos[( t * 3 + 2 ) * 3];
+				const float *na = &as->srcNrm[( t * 3 ) * 3];
+				float e1[3], e2[3], fn[3];
+				VectorSubtract( pb, pa, e1 );
+				VectorSubtract( pc, pa, e2 );
+				CrossProduct( e1, e2, fn );
+				as->orient += DotProduct( fn, na );
+			}
 			tri += chunkTris * 3;
 			num++;
 		}
 		ri.Printf( PRINT_ALL,
 			"PA_ShellAmb: plane mesh %s verts=%i tris=%i "
-			"bounds (%.0f %.0f %.0f)-(%.0f %.0f %.0f) prop=%i\n",
+			"bounds (%.0f %.0f %.0f)-(%.0f %.0f %.0f) prop=%i cull=%i\n",
 			mesh->name, mesh->numVerts, mesh->numIndices / 3,
 			mesh->mins[0], mesh->mins[1], mesh->mins[2],
 			mesh->maxs[0], mesh->maxs[1], mesh->maxs[2],
-			strstr( mesh->name, "prop" ) ? 1 : 0 );
+			strstr( mesh->name, "prop" ) ? 1 : 0,
+			mesh->cullMode );
 	}
 	return num;
 }
@@ -2894,4 +4182,1191 @@ static void PA_ShellAmbient( void ) {
 	if ( dt > 0.25f ) dt = 0.25f;	/* hitches: don't teleport */
 	PA_AmbPlaneFrame( dt, now );
 	PA_AmbSteamFrame( dt );
+}
+
+/*===========================================================================
+Pacific Assault first-person viewmodel (FFA tonight, static first).
+
+Census (WEAPONS.md): retail viewmodel = arms animation .gr2 files
+(models/characters/player/arms/US_Garand/US_Garand_idle.gr2 etc,
+animation-only, 0 meshes) driving a skinned weapon .gr2
+(models/weapons/US_Garand/US_Garand.gr2, 4 meshes) via the .hag
+definition (models/weapons/US_Garand.hag, TIKI-syntax).  No skinning
+yet (characters last), so draw the weapon mesh in bind pose,
+camera-relative, like the shell plane dynamic surfaces.  Gate:
+PA world + no func_shellcamera (not a shell menu) + pa_viewmodel_on
+bridge cvar (cgame sets it when alive; default 1 so a listen-server
+FFA spawn shows it even before cgame writes).  r_pa_viewmodel 0 off.
+
+Placement is derived from the data, not eyeballed (2026-12-14):
+weapon_mapping.xml AnimPrefix us_garand -> fps_anims_rifle.hag
+us_garand_idle -> arms/US_Garand/US_Garand_idle.gr2.  That file's
+skeleton local transforms equal its single animation frame
+(verified track-by-track), so JO_gun/JO_eyes world transforms are
+the authored idle pose.  JO_eyes is the FPS camera reference
+(aim_idle puts JO_gun centred on it, sights up); the weapon root
+attaches at JO_gun with JO_gun's orientation, scale 1.0
+(american_army_fps.hag setup scale 1.0; UnitsPerMeter 100 ->
+0.5 game units/cm in the loader).  Idle offset JO_gun-JO_eyes =
+fwd 5.30 / right 3.76 / down 9.63 game units, barrel pitched
+down 1.65 deg.  r_pa_vm_fwd/right/down are additive tweaks
+(default 0).  Recoil kick: pa_vm_kick_seq bridge (fgame bumps
+on fire) -> brief back/up offset.
+===========================================================================*/
+#define PA_VM_MAX_SURFS 64
+typedef struct paVmCache_s {
+	paAmbSurf_t surfs[PA_VM_MAX_SURFS];
+	int numSurfs;
+	/* FPS arms: player_arms.gr2 skinned once by this gun's arms
+	   idle skeleton pose, verts stored relative to JO_eyes */
+	paAmbSurf_t armSurfs[PA_VM_MAX_SURFS];
+	int numArmSurfs;
+	qboolean init, failed;
+	vec3_t offset;	/* JO_gun-JO_eyes, game axes fwd/left/up */
+	vec3_t axis[3];	/* JO_gun local X/Y/Z in game axes */
+	float det;	/* det of mesh->camera rotation (sign) */
+	float cfMin, cfMax;	/* authored depth range rel camera */
+} paVmCache_t;
+static paVmCache_t pa_vmCache[PA_NUM_WEAPONS];
+static int pa_vmCur = -1;
+static cvar_t *r_pa_viewmodel, *r_pa_vm_fwd, *r_pa_vm_right;
+static cvar_t *r_pa_vm_down, *pa_viewmodel_on;
+static cvar_t *pa_vm_kick_seq, *r_pa_vm_force, *pa_weapon_index;
+static cvar_t *r_pa_vm_fovscale, *r_pa_vm_depthscale;
+static cvar_t *r_pa_arms;
+static float pa_vmKickSeqSeen, pa_vmKickT;
+
+/* viewmodel mesh path from the retail .hag (setup path+skelmodel) */
+static qboolean PA_VmModelPath( int idx, char *out, int outSize ) {
+	char hagPath[MAX_QPATH], dir[MAX_QPATH] = "", skel[MAX_QPATH] = "";
+	char *buf = NULL, *p;
+	Com_sprintf( hagPath, sizeof( hagPath ), "models/weapons/%s",
+		pa_weapons[idx].hag );
+	if ( ri.FS_ReadFile( hagPath, (void **)&buf ) == -1 || !buf ) {
+		return qfalse;
+	}
+	for ( p = buf; *p; p++ ) {
+		if ( ( p == buf || p[-1] == '\n' ) ) {
+			char *q = p;
+			while ( *q == ' ' || *q == '\t' ) q++;
+			if ( !Q_strncmp( q, "path ", 5 ) && !dir[0] ) {
+				sscanf( q + 5, "%s", dir );
+			} else if ( !Q_strncmp( q, "skelmodel ", 10 ) && !skel[0] ) {
+				sscanf( q + 10, "%s", skel );
+			}
+		}
+	}
+	ri.FS_FreeFile( buf );
+	if ( !dir[0] || !skel[0] ) {
+		return qfalse;
+	}
+	Com_sprintf( out, outSize, "%s/%s", dir, skel );
+	return qtrue;
+}
+
+static paVmCache_t *PA_VmLoad( int idx ) {
+	paVmCache_t *vm = &pa_vmCache[idx];
+	const paGr2Model_t *model, *arms;
+	const paGr2Bone_t *gun = NULL, *eyes = NULL;
+	char modelPath[MAX_QPATH];
+	int bi, s2, t2;
+	if ( vm->init ) {
+		return vm->failed ? NULL : vm;
+	}
+	vm->init = qtrue;
+	/* fallback pose = Garand derivation, replaced below when the
+	   gun's own arms idle carries JO_gun/JO_eyes */
+	VectorSet( vm->offset, 5.30f, -3.76f, -9.63f );
+	VectorSet( vm->axis[0], 0, 1, 0 );
+	VectorSet( vm->axis[1], 0, 0, 1 );
+	VectorSet( vm->axis[2], 1, 0, 0 );
+	if ( !PA_VmModelPath( idx, modelPath, sizeof( modelPath ) ) ) {
+		ri.Printf( PRINT_WARNING, "PA_ViewModel[%i]: no path/skelmodel in %s\n",
+			idx, pa_weapons[idx].hag );
+		vm->failed = qtrue;
+		return NULL;
+	}
+	model = PA_Gr2_LoadModel( modelPath );
+	if ( !model || model->failed ) {
+		ri.Printf( PRINT_WARNING, "PA_ViewModel[%i]: %s failed\n", idx, modelPath );
+		vm->failed = qtrue;
+		return NULL;
+	}
+	vm->numSurfs = PA_AmbBuildModel( model, vm->surfs, PA_VM_MAX_SURFS );
+	ri.Printf( PRINT_ALL,
+		"PA_ViewModel[%i]: %s meshes=%i surfs=%i bounds (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n",
+		idx, modelPath, model->numMeshes, vm->numSurfs,
+		model->mins[0], model->mins[1], model->mins[2],
+		model->maxs[0], model->maxs[1], model->maxs[2] );
+	if ( !vm->numSurfs ) {
+		vm->failed = qtrue;
+		return NULL;
+	}
+	arms = PA_Gr2_LoadModel( pa_weapons[idx].armsIdle );
+	if ( arms && !arms->failed ) {
+		for ( bi = 0; bi < arms->numBones; bi++ ) {
+			if ( !Q_stricmp( arms->bones[bi].name, "JO_gun" ) ) {
+				gun = &arms->bones[bi];
+			} else if ( !Q_stricmp( arms->bones[bi].name, "JO_eyes" ) ) {
+				eyes = &arms->bones[bi];
+			}
+		}
+	}
+	if ( gun && eyes ) {
+		VectorSubtract( gun->worldPos, eyes->worldPos, vm->offset );
+		memcpy( vm->axis, gun->worldAxis, sizeof( vm->axis ) );
+		ri.Printf( PRINT_ALL,
+			"PA_ViewModel[%i]: JO_gun-JO_eyes offset fwd %.2f left %.2f up %.2f, barrel axis (%.3f %.3f %.3f)\n",
+			idx, vm->offset[0], vm->offset[1], vm->offset[2],
+			vm->axis[2][0], vm->axis[2][1], vm->axis[2][2] );
+	} else {
+		ri.Printf( PRINT_WARNING,
+			"PA_ViewModel[%i]: JO_gun/JO_eyes not in %s, Garand pose fallback\n",
+			idx, pa_weapons[idx].armsIdle );
+	}
+	/* Winding (2026-12-14, user: half the guns inside out):
+	   mesh coords are game axes (fwd/left/up) and the placement
+	   dv = axis[2]*sp[0] + axis[0]*sp[1] + axis[1]*sp[2] is a
+	   cyclic permutation of the JO_gun axes, so its determinant
+	   is det(axis[0],axis[1],axis[2]).  Garand/BAR JO_gun is a
+	   proper rotation (det +1, same as the world bake, which
+	   renders PA meshes correct with CT_BACK_SIDED and no swap)
+	   -- the previous unconditional swap therefore turned every
+	   backface-culled mesh inside out, while cull_mode 3
+	   two-sided meshes looked fine ("half of them").  Swap only
+	   when this gun's JO_gun actually mirrors (det < 0), or a
+	   mesh's own winding disagrees with its authored normals
+	   (orient < 0; measured positive on every Garand mesh,
+	   cull_mode 0 -- CCW from outside, GL front face). */
+	{
+		vec3_t cr;
+		CrossProduct( vm->axis[1], vm->axis[2], cr );
+		vm->det = DotProduct( vm->axis[0], cr );
+	}
+	vm->cfMin = vm->offset[0] + model->mins[0];
+	vm->cfMax = vm->offset[0] + model->maxs[0];
+	ri.Printf( PRINT_ALL,
+		"PA_ViewModel[%i]: det %.3f depth %.1f..%.1f\n",
+		idx, vm->det, vm->cfMin, vm->cfMax );
+	for ( s2 = 0; s2 < vm->numSurfs; s2++ ) {
+		srfTriangles_t *sf = vm->surfs[s2].surf;
+		qboolean swap = ( vm->det < 0.0f ) !=
+			( vm->surfs[s2].orient < 0.0f );
+		ri.Printf( PRINT_DEVELOPER,
+			"PA_ViewModel[%i] surf %i cull=%i orient=%.1f swap=%i\n",
+			idx, s2, vm->surfs[s2].cullMode,
+			vm->surfs[s2].orient, swap );
+		if ( !swap ) {
+			continue;
+		}
+		for ( t2 = 0; t2 + 2 < sf->numIndexes; t2 += 3 ) {
+			int tmp = sf->indexes[t2 + 1];
+			sf->indexes[t2 + 1] = sf->indexes[t2 + 2];
+			sf->indexes[t2 + 2] = tmp;
+		}
+	}
+	/* FPS arms (american_army_fps.hag: player_arms.gr2, scale
+	   1.0).  Skin once with this gun's arms-idle skeleton locals
+	   (authored pose), store relative to JO_eyes so the draw
+	   path is camera-relative like the weapon. */
+	if ( gun && eyes ) {
+		const paGr2Model_t *armModel = PA_Gr2_LoadModel(
+			"models/characters/player/arms/player_arms.gr2" );
+		if ( armModel && !armModel->failed &&
+				armModel->numBones <= 1024 ) {
+			static float armMats[1024 * 12];
+			int as2, av;
+			vm->numArmSurfs = PA_AmbBuildModel( armModel,
+				vm->armSurfs, PA_VM_MAX_SURFS );
+			{
+				int keep = 0, si3;
+				for ( si3 = 0; si3 < vm->numArmSurfs; si3++ ) {
+					if ( Q_stristr(
+							vm->armSurfs[si3].meshName,
+							"longSleeve" ) ) {
+						continue;
+					}
+					if ( keep != si3 ) {
+						vm->armSurfs[keep] =
+							vm->armSurfs[si3];
+					}
+					keep++;
+				}
+				vm->numArmSurfs = keep;
+			}
+			PA_Gr2_BoneMatricesFromPose( armModel, arms,
+				armMats );
+			for ( as2 = 0; as2 < vm->numArmSurfs; as2++ ) {
+				paAmbSurf_t *as = &vm->armSurfs[as2];
+				image_t *img = NULL;
+				/* skin/sleeve overrides: arms .gr2 carries
+				   placeholder materials like bodies */
+				if ( Q_stristr( as->meshName, "skin" ) ||
+						Q_stristr( as->meshName,
+							"_arm" ) ) {
+					img = PA_FindTex( "models/characters/allied/textures/arms/verylight_lod0_arm_clean.tga" );
+				} else if ( Q_stristr( as->meshName,
+						"sleeve" ) ) {
+					img = PA_FindTex( "models/characters/allied/textures/uniforms/allied_lod0_body_hbt_greenfaded.tga" );
+				}
+				if ( img ) {
+					as->shader =
+						R_PA_CreateMaterialShader(
+						"<pa_arms>", img, NULL,
+						qfalse, qfalse, qfalse, 0,
+						0.0f, 0.0f, 0.0f, 0.0f,
+						qfalse );
+				}
+				/* placement is a proper rotation, so
+				   swap only on authored-winding sign */
+				if ( as->orient < 0.0f ) {
+					int t2;
+					for ( t2 = 0; t2 + 2 <
+							as->surf->numIndexes;
+							t2 += 3 ) {
+						int tmp = as->surf->indexes[t2 + 1];
+						as->surf->indexes[t2 + 1] =
+							as->surf->indexes[t2 + 2];
+						as->surf->indexes[t2 + 2] = tmp;
+					}
+				}
+				for ( av = 0; av < as->surf->numVerts;
+						av++ ) {
+					float pp[3], pn[3];
+					PA_Gr2_SkinVertex( as->skinMesh,
+						as->skinVert[av], armMats,
+						&as->srcPos[av * 3],
+						&as->srcNrm[av * 3], pp, pn );
+					as->srcPos[av*3+0] = pp[0] -
+						eyes->worldPos[0];
+					as->srcPos[av*3+1] = pp[1] -
+						eyes->worldPos[1];
+					as->srcPos[av*3+2] = pp[2] -
+						eyes->worldPos[2];
+					memcpy( &as->srcNrm[av * 3], pn,
+						sizeof( pn ) );
+				}
+				ri.Printf( PRINT_ALL,
+					"PA_ViewModel[%i]: arms surf %i "
+					"mesh %s verts %i orient %.1f\n",
+					idx, as2, as->meshName,
+					as->surf->numVerts, as->orient );
+			}
+		} else {
+			ri.Printf( PRINT_WARNING,
+				"PA_ViewModel[%i]: player_arms.gr2 "
+				"failed, no arms\n", idx );
+		}
+	}
+	return vm;
+}
+
+static void PA_ViewModelFrame( void ) {
+	vec3_t fwd, right, up, origin;
+	vec3_t gunAxis[3];
+	float kick = 0.0f;
+	int si, v, now, a, idx;
+	paVmCache_t *vm;
+	if ( !r_pa_viewmodel ) {
+		r_pa_viewmodel = ri.Cvar_Get( "r_pa_viewmodel", "1", 0 );
+		r_pa_vm_fwd = ri.Cvar_Get( "r_pa_vm_fwd", "0", 0 );
+		r_pa_vm_right = ri.Cvar_Get( "r_pa_vm_right", "0", 0 );
+		r_pa_vm_down = ri.Cvar_Get( "r_pa_vm_down", "0", 0 );
+		pa_viewmodel_on = ri.Cvar_Get( "pa_viewmodel_on", "1", 0 );
+		pa_vm_kick_seq = ri.Cvar_Get( "pa_vm_kick_seq", "0", 0 );
+		r_pa_vm_force = ri.Cvar_Get( "r_pa_vm_force", "0", CVAR_CHEAT );
+		pa_weapon_index = ri.Cvar_Get( "pa_weapon_index", "3", 0 );
+		/* Retail renders the first-person rig in its own
+		   r_first_person_fov pass; in the main refdef (cg_fov 80)
+		   the authored JO_gun pose fills half the screen.
+		   Scale camera-space right/up by this factor, which is
+		   exactly a wider viewmodel FOV (1 = authored angles). */
+		r_pa_vm_fovscale = ri.Cvar_Get( "r_pa_vm_fovscale", "0.6", 0 );
+		/* authored buttstock sits behind JO_eyes (Garand cf
+		   -9.5), so the main-pass near plane (r_znear 4) slices
+		   the stock open and its hollow interior shows -- the
+		   other half of "inside out".  Compress viewmodel
+		   depth into [6, 6+range*scale] like retail's separate
+		   first-person pass; 1 = authored depth (shifted). */
+		r_pa_vm_depthscale = ri.Cvar_Get( "r_pa_vm_depthscale",
+			"0.4", 0 );
+		r_pa_arms = ri.Cvar_Get( "r_pa_arms", "1", 0 );
+		pa_vmKickSeqSeen = pa_vm_kick_seq->value;
+	}
+	if ( !r_pa_viewmodel->integer ||
+	     ( !pa_viewmodel_on->integer && !r_pa_vm_force->integer ) ||
+	     !R_PA_WorldActive() ) {
+		return;
+	}
+	/* shell menus have func_shellcamera; MP/SP maps do not */
+	if ( PA_ShellEnsureEnts() && pa_shellCamPresent ) {
+		return;
+	}
+	idx = pa_weapon_index->integer;
+	if ( idx < 0 || idx >= PA_NUM_WEAPONS ) {
+		idx = PA_DEFAULT_WEAPON;
+	}
+	vm = PA_VmLoad( idx );
+	if ( !vm ) {
+		return;
+	}
+	if ( idx != pa_vmCur ) {
+		pa_vmCur = idx;
+		ri.Printf( PRINT_ALL, "PA_ViewModel: showing [%i] %s\n",
+			idx, pa_weapons[idx].hag );
+	}
+	now = ri.Milliseconds();
+	if ( pa_vm_kick_seq->value != pa_vmKickSeqSeen ) {
+		pa_vmKickSeqSeen = pa_vm_kick_seq->value;
+		pa_vmKickT = now * 0.001f;
+	}
+	{
+		float age = now * 0.001f - pa_vmKickT;
+		if ( age >= 0.0f && age < 0.18f ) {
+			kick = 1.0f - age / 0.18f;
+		}
+	}
+	VectorCopy( tr.refdef.viewaxis[0], fwd );
+	VectorCopy( tr.refdef.viewaxis[2], up );
+	CrossProduct( fwd, up, right );
+	VectorNormalize( right );
+	CrossProduct( right, fwd, up );
+	VectorNormalize( up );
+	/* JO_gun origin relative to the JO_eyes camera reference;
+	   offset is game axes (fwd/left/up), tweaks additive */
+	VectorCopy( tr.refdef.vieworg, origin );
+	VectorMA( origin, vm->offset[0] + r_pa_vm_fwd->value
+		- kick * 1.6f, fwd, origin );
+	VectorMA( origin, -( vm->offset[1] ) + r_pa_vm_right->value,
+		right, origin );
+	VectorMA( origin, vm->offset[2] - r_pa_vm_down->value
+		+ kick * 0.7f, up, origin );
+	/* JO_gun local axes (native X/Y/Z, in game fwd/left/up
+	   components) -> world.  Weapon mesh game coords are
+	   x=fwd (native Z), y=left (native X), z=up (native Y),
+	   scale 1.0, origin at the weapon root -- no centring. */
+	for ( a = 0; a < 3; a++ ) {
+		int ch;
+		for ( ch = 0; ch < 3; ch++ ) {
+			gunAxis[a][ch] = fwd[ch] * vm->axis[a][0]
+				- right[ch] * vm->axis[a][1]
+				+ up[ch] * vm->axis[a][2];
+		}
+	}
+	for ( si = 0; si < vm->numSurfs; si++ ) {
+		paAmbSurf_t *as = &vm->surfs[si];
+		for ( v = 0; v < as->surf->numVerts; v++ ) {
+			const float *sp = &as->srcPos[v * 3];
+			drawVert_t *dv = &as->surf->verts[v];
+			int ch;
+			for ( ch = 0; ch < 3; ch++ ) {
+				dv->xyz[ch] = origin[ch]
+					+ gunAxis[2][ch] * sp[0]
+					+ gunAxis[0][ch] * sp[1]
+					+ gunAxis[1][ch] * sp[2];
+			}
+			/* wider viewmodel FOV: shrink camera-space
+			   right/up, keep depth (see r_pa_vm_fovscale) */
+			{
+				vec3_t rel;
+				float cf, cr, cu, fs = r_pa_vm_fovscale->value;
+				int ch2;
+				if ( fs <= 0.05f ) fs = 0.05f;
+				if ( fs > 2.0f ) fs = 2.0f;
+				VectorSubtract( dv->xyz, tr.refdef.vieworg, rel );
+				cf = DotProduct( rel, fwd );
+				{
+					float ds = r_pa_vm_depthscale->value;
+					if ( ds < 0.05f ) ds = 0.05f;
+					if ( ds > 1.0f ) ds = 1.0f;
+					cf = 6.0f + ( cf - vm->cfMin ) * ds;
+				}
+				cr = DotProduct( rel, right ) * fs;
+				cu = DotProduct( rel, up ) * fs;
+				for ( ch2 = 0; ch2 < 3; ch2++ ) {
+					dv->xyz[ch2] = tr.refdef.vieworg[ch2]
+						+ fwd[ch2] * cf + right[ch2] * cr
+						+ up[ch2] * cu;
+				}
+			}
+			/* authored normal through the same rotation
+			   (was flat fwd: env sheen washed BAR white) */
+			{
+				const float *sn = &as->srcNrm[v * 3];
+				int ch3;
+				for ( ch3 = 0; ch3 < 3; ch3++ ) {
+					dv->normal[ch3] =
+						gunAxis[2][ch3] * sn[0] +
+						gunAxis[0][ch3] * sn[1] +
+						gunAxis[1][ch3] * sn[2];
+				}
+				VectorNormalize( dv->normal );
+			}
+			for ( ch = 0; ch < 3; ch++ ) {
+				dv->color[ch] = PA_Graded( 0.92f, ch );
+			}
+			dv->color[3] = 255;
+		}
+		VectorCopy( origin, as->surf->localOrigin );
+		R_AddDrawSurf( (surfaceType_t *)as->surf, as->shader, 0 );
+	}
+	/* FPS arms: srcPos already JO_eyes-relative game axes
+	   (fwd/left/up), skinned at load.  Same camera placement,
+	   fov/depth compression and kick as the weapon so hands
+	   stay registered on the gun.  r_pa_arms 0 disables. */
+	if ( r_pa_arms && r_pa_arms->integer ) {
+		vec3_t armOrigin;
+		VectorCopy( tr.refdef.vieworg, armOrigin );
+		VectorMA( armOrigin, r_pa_vm_fwd->value - kick * 1.6f,
+			fwd, armOrigin );
+		VectorMA( armOrigin, r_pa_vm_right->value, right,
+			armOrigin );
+		VectorMA( armOrigin, -r_pa_vm_down->value + kick * 0.7f,
+			up, armOrigin );
+		for ( si = 0; si < vm->numArmSurfs; si++ ) {
+			paAmbSurf_t *as = &vm->armSurfs[si];
+			static float armFwd[1536];
+			for ( v = 0; v < as->surf->numVerts; v++ ) {
+				const float *sp = &as->srcPos[v * 3];
+				const float *sn = &as->srcNrm[v * 3];
+				drawVert_t *dv = &as->surf->verts[v];
+				vec3_t rel;
+				float cf, cr, cu, fs = r_pa_vm_fovscale->value;
+				float ds = r_pa_vm_depthscale->value;
+				int ch;
+				for ( ch = 0; ch < 3; ch++ ) {
+					dv->xyz[ch] = armOrigin[ch]
+						+ fwd[ch] * sp[0]
+						- right[ch] * sp[1]
+						+ up[ch] * sp[2];
+					dv->normal[ch] = fwd[ch] * sn[0]
+						- right[ch] * sn[1]
+						+ up[ch] * sn[2];
+				}
+				VectorNormalize( dv->normal );
+				if ( fs <= 0.05f ) fs = 0.05f;
+				if ( fs > 2.0f ) fs = 2.0f;
+				if ( ds < 0.05f ) ds = 0.05f;
+				if ( ds > 1.0f ) ds = 1.0f;
+				VectorSubtract( dv->xyz, tr.refdef.vieworg,
+					rel );
+				if ( v < 1536 ) {
+					armFwd[v] = DotProduct( rel, fwd );
+				}
+				cf = 6.0f + ( DotProduct( rel, fwd ) -
+					vm->cfMin ) * ds;
+				cr = DotProduct( rel, right ) * fs;
+				cu = DotProduct( rel, up ) * fs;
+				for ( ch = 0; ch < 3; ch++ ) {
+					dv->xyz[ch] = tr.refdef.vieworg[ch]
+						+ fwd[ch] * cf
+						+ right[ch] * cr
+						+ up[ch] * cu;
+					dv->color[ch] = PA_Graded(
+						pa_ambient[ch] +
+						pa_sunColor[ch] * 0.45f, ch );
+				}
+				dv->color[3] = 255;
+			}
+			/* elbows sit behind JO_eyes in the authored
+			   pose; retail's FPS pass near-clips them.
+			   Here depth compression would pull them in
+			   front of the near plane as giant slabs, so
+			   drop triangles crossing behind the camera. */
+			{
+				int t2;
+				for ( t2 = 0; t2 + 2 < as->surf->numVerts;
+						t2 += 3 ) {
+					if ( armFwd[t2] < 1.0f ||
+							armFwd[t2+1] < 1.0f ||
+							armFwd[t2+2] < 1.0f ) {
+						int k2;
+						for ( k2 = 0; k2 < 3; k2++ ) {
+							VectorCopy(
+								tr.refdef.vieworg,
+								as->surf->verts[t2+k2].xyz );
+						}
+					}
+				}
+			}
+			VectorCopy( armOrigin, as->surf->localOrigin );
+			R_AddDrawSurf( (surfaceType_t *)as->surf,
+				as->shader, 0 );
+		}
+	}
+}
+
+/*===========================================================================
+Pacific Assault player/bot bodies (FFA, Granny-skinned + animated).
+
+Retail PA player bodies are .hag/Granny: allied_marine1_mp.hag /
+axis_marineinfantry_MP.hag (pak5) select body+head+helmet submodels
+via allied_cases.hi / axis_cases.hi with material overrides (the
+.gr2 meshes themselves carry BLANK_MATERIAL, diffuse only on eyes).
+Skinning/animation (2026-12-14): the three submodels are skinned
+per frame (pa_gr2 bone matrices from .hag-selected anims:
+anims_rifle.hag mrsai_Aim_Idle / mrsaf_AimRun / mrsai_Aim_Shoot,
+anims_shared.hag xxsxx_Death_FinalShot) at each player entity's
+origin/yaw.  State from entity motion: speed (origin delta) ->
+run loop, else idle loop, dead -> death once and hold.  Fire:
+server holds EF_PA_FIRING for the 0.367s mrsai_Aim_Shoot duration
+after each actual PA shot (refreshed per shot, so auto fire keeps
+it up); cgame packs it into marker shaderRGBA[3] bit1 (bit0 dead).
+Priority dead > fire > run/idle; fire loops while the flag is held
+and plays from its rising edge.  r_pa_bodyanim_force 2 still forces
+it for screenshots.
+r_pa_bodyanim 0 = old bind-pose T-pose fallback;
+r_pa_bodyanim_force -1 auto, 0 idle, 1 run, 2 fire, 3 death
+(verification/screenshot harness).  Feet at origin, ~94 units
+tall -- matches setsize "-16 -16 0" "16 16 92".  cgame publishes marker
+refEntities ('PB' in shaderRGBA, team [2], dead/firing bits [3])
+for players
+whose .tik body does not exist; see CG_PA_PlayerBodyMarker.
+Dead players play the death anim (bind-pose fallback pitches
+back onto the ground).  Team colours: Allied
+green HBT vs Axis marine infantry + headband, plus a vertex tint.
+r_pa_playerbodies 0 disables.  Winding: model coords are game
+axes (x fwd, y left, z up), placement is a proper yaw rotation,
+so no index swap (weapon-viewer finding, same as viewmodel).
+===========================================================================*/
+#define PA_BODY_MAX_SURFS 48
+#define PA_BODY_POOL 24
+typedef struct {
+	paAmbSurf_t tmpl[PA_BODY_MAX_SURFS];
+	const paGr2Model_t *models[3];
+	int numSurfs;
+	qboolean init, failed;
+} paBodyTeam_t;
+/* anim states */
+enum { PA_ANIM_IDLE = 0, PA_ANIM_RUN, PA_ANIM_FIRE, PA_ANIM_DEATH };
+static const char *pa_bodyAnimPaths[4] = {
+	"models/characters/player/3rdperson/mrsai_Aim_Idle.gr2",
+	"models/characters/player/3rdperson/mrsaf_AimRun.gr2",
+	"models/characters/player/3rdperson/mrsai_Aim_Shoot.gr2",
+	"models/characters/animation/AI/xxsxx_Death_FinalShot.gr2"
+};
+static const char *pa_bodyAnimNames[4] = {
+	"idle", "run", "fire", "death"
+};
+static const paGr2Anim_t *pa_bodyAnims[4];
+static qboolean pa_bodyAnimsInit;
+static cvar_t *r_pa_bodyanim, *r_pa_bodyanim_force;
+typedef struct {
+	vec3_t lastOrigin;
+	int lastMs;
+	int deadSinceMs;
+	int fireSinceMs;
+	qboolean wasDead, wasFiring, seen;
+	float speed;
+	int state;
+} paBodyEntState_t;
+static paBodyEntState_t pa_bodyEnt[1024];
+static paBodyTeam_t pa_bodyTeam[2];
+static paAmbSurf_t pa_bodyPool[2][PA_BODY_POOL][PA_BODY_MAX_SURFS];
+static qboolean pa_bodyPoolInit[2];
+static cvar_t *r_pa_playerbodies;
+/* Third-person weapon in hand: the body skeleton's JO_gun track
+   (present in idle/run/shoot/death anims) carries the weapon root
+   exactly like the FPS arms rig does -- same cyclic placement
+   dv = axis[2]*x + axis[0]*y + axis[1]*z, scale 1.0, no centring.
+   Weapon choice arrives in the marker's skinNum (PA index+1,
+   server-packed; 0 = Garand fallback).  Per-entity surf clones
+   pooled by draw slot, rebuilt when the slot's weapon changes.
+   r_pa_tpweapon 0 disables. */
+#define PA_TP_POOL ( PA_BODY_POOL * 2 )
+static paAmbSurf_t pa_tpPool[PA_TP_POOL][PA_VM_MAX_SURFS];
+static int pa_tpPoolWeapon[PA_TP_POOL];
+static qboolean pa_tpPoolInit;
+static int pa_bodyGunBone[2] = { -2, -2 };
+static cvar_t *r_pa_tpweapon;
+
+static const char *pa_bodyParts[2][3] = {
+	{ "models/characters/allied/models/bodies/allied_body_mediumhbtrolled.gr2",
+	  "models/characters/allied/models/heads/frank_head.gr2",
+	  "models/characters/allied/models/helmets/allied_helmet_m1.gr2" },
+	{ "models/characters/axis/models/bodies/axis_body_mediummarineinfantry.gr2",
+	  "models/characters/axis/models/heads/machinegunnerb_head.gr2",
+	  "models/characters/axis/models/helmets/axis_helmet_marine.gr2" }
+};
+/* material overrides from the MP .hag case selections:
+   allied_marine1_mp (MediumHBTRolled/HBT_GreenFaded/Frank Stubble/
+   M1_Dry12Kill) and axis_marineinfantry_MP (MediumMarineInfantry/
+   MarineInfantry_Clean/MachineGunnerB Normal/MarineHeadband_Mud),
+   keyed by mesh-name suffix (LOD0_body/arm/gear/head). */
+static const char *pa_bodyTex[2][4] = {
+	{ "models/characters/allied/textures/uniforms/allied_lod0_body_hbt_greenfaded.tga",
+	  "models/characters/allied/textures/arms/verylight_lod0_arm_clean.tga",
+	  "models/characters/allied/textures/gear/allied_lod0_gear_m1_dry12kill.tga",
+	  "models/characters/allied/textures/faces/frank_lod0_head_stubble.tga" },
+	{ "models/characters/axis/textures/uniforms/axis_lod0_body_marineinfantry_clean.tga",
+	  "models/characters/axis/textures/arms/verylight_lod0_arm_clean.tga",
+	  "models/characters/axis/textures/gear/axis_lod0_gear_marineheadband_mud.tga",
+	  "models/characters/axis/textures/faces/machinegunnerb_lod0_head_normal.tga" }
+};
+
+static shader_t *PA_BodyShader( int team, const char *meshName ) {
+	int slot = -1;
+	image_t *img;
+	char name[64];
+	if ( Q_stristr( meshName, "_body" ) ) slot = 0;
+	else if ( Q_stristr( meshName, "_arm" ) ) slot = 1;
+	else if ( Q_stristr( meshName, "_gear" ) ) slot = 2;
+	else if ( Q_stristr( meshName, "_head" ) ) slot = 3;
+	if ( slot < 0 ) {
+		return NULL; /* eyes keep embedded diffuse */
+	}
+	img = PA_FindTex( pa_bodyTex[team][slot] );
+	if ( !img ) {
+		ri.Printf( PRINT_WARNING, "PA_Body: texture missing %s\n",
+			pa_bodyTex[team][slot] );
+		return NULL;
+	}
+	Com_sprintf( name, sizeof( name ), "<pa_body_%i_%i>", team, slot );
+	return R_PA_CreateMaterialShader( name, img, NULL,
+		qfalse, qfalse, qfalse, 0, 0.0f, 0.0f, 0.0f, 0.0f, qfalse );
+}
+
+static paBodyTeam_t *PA_BodyLoad( int team ) {
+	paBodyTeam_t *bt = &pa_bodyTeam[team];
+	int part, si;
+	if ( bt->init ) {
+		return bt->failed ? NULL : bt;
+	}
+	bt->init = qtrue;
+	for ( part = 0; part < 3; part++ ) {
+		const paGr2Model_t *model =
+			PA_Gr2_LoadModel( pa_bodyParts[team][part] );
+		int n;
+		if ( !model || model->failed ) {
+			ri.Printf( PRINT_WARNING, "PA_Body: %s failed\n",
+				pa_bodyParts[team][part] );
+			bt->failed = qtrue;
+			return NULL;
+		}
+		bt->models[part] = model;
+		n = PA_AmbBuildModel( model, &bt->tmpl[bt->numSurfs],
+			PA_BODY_MAX_SURFS - bt->numSurfs );
+		ri.Printf( PRINT_ALL,
+			"PA_Body[%i]: %s meshes=%i surfs=%i bounds "
+			"(%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n",
+			team, pa_bodyParts[team][part], model->numMeshes, n,
+			model->mins[0], model->mins[1], model->mins[2],
+			model->maxs[0], model->maxs[1], model->maxs[2] );
+		bt->numSurfs += n;
+	}
+	if ( !bt->numSurfs ) {
+		bt->failed = qtrue;
+		return NULL;
+	}
+	for ( si = 0; si < bt->numSurfs; si++ ) {
+		shader_t *sh = PA_BodyShader( team, bt->tmpl[si].meshName );
+		if ( sh ) {
+			bt->tmpl[si].shader = sh;
+		}
+	}
+	/* per-entity surf clones: shared srcPos/shader, own verts */
+	if ( !pa_bodyPoolInit[team] ) {
+		int slot;
+		pa_bodyPoolInit[team] = qtrue;
+		for ( slot = 0; slot < PA_BODY_POOL; slot++ ) {
+			for ( si = 0; si < bt->numSurfs; si++ ) {
+				paAmbSurf_t *dst = &pa_bodyPool[team][slot][si];
+				paAmbSurf_t *src = &bt->tmpl[si];
+				*dst = *src;
+				dst->surf = PA_AmbNewSurf(
+					src->surf->numVerts,
+					src->surf->numIndexes );
+				memcpy( dst->surf->verts, src->surf->verts,
+					sizeof( drawVert_t ) *
+					src->surf->numVerts );
+				memcpy( dst->surf->indexes,
+					src->surf->indexes,
+					sizeof( int ) *
+					src->surf->numIndexes );
+			}
+		}
+	}
+	if ( !pa_bodyAnimsInit ) {
+		int ai;
+		pa_bodyAnimsInit = qtrue;
+		for ( ai = 0; ai < 4; ai++ ) {
+			pa_bodyAnims[ai] =
+				PA_Gr2_LoadAnim( pa_bodyAnimPaths[ai] );
+			if ( !pa_bodyAnims[ai] ||
+					pa_bodyAnims[ai]->failed ) {
+				ri.Printf( PRINT_WARNING,
+					"PA_BodyAnim: %s (%s) failed, "
+					"bind-pose fallback for that state\n",
+					pa_bodyAnimNames[ai],
+					pa_bodyAnimPaths[ai] );
+			}
+		}
+	}
+	return bt;
+}
+
+static void PA_PlayerBodiesFrame( void ) {
+	int i, drawn = 0, drawnTeam[2] = { 0, 0 };
+	static int lastDrawn = -1;
+	static float mats[1024 * 12];
+	int now;
+	if ( !r_pa_playerbodies ) {
+		r_pa_playerbodies = ri.Cvar_Get( "r_pa_playerbodies",
+			"1", 0 );
+		r_pa_bodyanim = ri.Cvar_Get( "r_pa_bodyanim", "1", 0 );
+		r_pa_bodyanim_force = ri.Cvar_Get(
+			"r_pa_bodyanim_force", "-1", 0 );
+		r_pa_tpweapon = ri.Cvar_Get( "r_pa_tpweapon",
+			"1", 0 );
+	}
+	if ( !r_pa_playerbodies->integer || !R_PA_WorldActive() ) {
+		return;
+	}
+	if ( PA_ShellEnsureEnts() && pa_shellCamPresent ) {
+		return; /* shell menu: no player bodies */
+	}
+	now = ri.Milliseconds();
+	for ( i = 0; i < tr.refdef.num_entities; i++ ) {
+		refEntity_t *e = &tr.refdef.entities[i].e;
+		paBodyTeam_t *bt;
+		paBodyEntState_t *es;
+		vec3_t fwd, left, up = { 0, 0, 1 }, origin;
+		vec3_t gunOrigin, gunAxis[3];
+		float yaw, animTime;
+		int team, dead, firing, si, v, ch, state, force;
+		int widx, tpSlot;
+		qboolean haveGun = qfalse;
+		qboolean loop, animated;
+		const paGr2Anim_t *anim;
+		const paGr2Model_t *matsModel = NULL;
+		int headBone = -1;
+		if ( e->reType != RT_PORTALSURFACE ||
+		     e->shaderRGBA[0] != 'P' || e->shaderRGBA[1] != 'B' ) {
+			continue;
+		}
+		team = e->shaderRGBA[2] ? 1 : 0;
+		dead = ( e->shaderRGBA[3] & 1 ) ? 1 : 0;
+		firing = ( e->shaderRGBA[3] & 2 ) ? 1 : 0;
+		if ( drawnTeam[team] >= PA_BODY_POOL ) {
+			continue;
+		}
+		bt = PA_BodyLoad( team );
+		if ( !bt ) {
+			continue;
+		}
+		/* per-entity anim state from motion/death transitions */
+		es = &pa_bodyEnt[e->entityNumber & 1023];
+		if ( !es->seen ) {
+			es->seen = qtrue;
+			es->state = PA_ANIM_IDLE;
+			VectorCopy( e->origin, es->lastOrigin );
+			es->lastMs = now;
+		}
+		if ( dead && !es->wasDead ) {
+			es->deadSinceMs = now;
+		}
+		es->wasDead = dead ? qtrue : qfalse;
+		if ( firing && !es->wasFiring ) {
+			es->fireSinceMs = now;
+		}
+		es->wasFiring = firing ? qtrue : qfalse;
+		if ( now > es->lastMs && now - es->lastMs < 1000 ) {
+			vec3_t delta;
+			float dt = ( now - es->lastMs ) * 0.001f;
+			float inst;
+			VectorSubtract( e->origin, es->lastOrigin, delta );
+			delta[2] = 0;
+			inst = VectorLength( delta ) / dt;
+			if ( inst > 600.0f ) inst = 0.0f; /* teleport */
+			es->speed += ( inst - es->speed ) *
+				( dt * 8.0f > 1.0f ? 1.0f : dt * 8.0f );
+		}
+		VectorCopy( e->origin, es->lastOrigin );
+		es->lastMs = now;
+		if ( dead ) {
+			state = PA_ANIM_DEATH;
+		} else if ( firing ) {
+			state = PA_ANIM_FIRE;
+		} else if ( es->speed > 50.0f ) {
+			state = PA_ANIM_RUN;
+		} else if ( es->speed < 30.0f ) {
+			state = PA_ANIM_IDLE;
+		} else {
+			state = ( es->state == PA_ANIM_RUN ) ?
+				PA_ANIM_RUN : PA_ANIM_IDLE;
+		}
+		force = r_pa_bodyanim_force->integer;
+		if ( force >= 0 && force <= 3 ) {
+			state = force;
+		}
+		if ( state != es->state ) {
+			ri.Printf( PRINT_ALL,
+				"PA_BodyAnim: ent %i team %i %s -> %s "
+				"speed %.0f dead %i firing %i\n",
+				e->entityNumber, team,
+				pa_bodyAnimNames[es->state],
+				pa_bodyAnimNames[state], es->speed, dead,
+				firing );
+			es->state = state;
+		}
+		anim = pa_bodyAnimsInit ? pa_bodyAnims[state] : NULL;
+		animated = ( r_pa_bodyanim->integer && anim &&
+			!anim->failed ) ? qtrue : qfalse;
+		loop = ( state != PA_ANIM_DEATH ) ? qtrue : qfalse;
+		if ( state == PA_ANIM_DEATH && force != PA_ANIM_DEATH ) {
+			animTime = ( now - es->deadSinceMs ) * 0.001f;
+		} else if ( state == PA_ANIM_DEATH ) {
+			/* forced death loops for screenshot harness */
+			loop = qtrue;
+			animTime = now * 0.001f;
+		} else if ( state == PA_ANIM_FIRE &&
+				force != PA_ANIM_FIRE ) {
+			/* from the firing flag's rising edge; loop=qtrue
+			   (set above) keeps auto fire cycling while the
+			   server holds the flag, single shots play once
+			   because the flag drops after 0.367s */
+			animTime = ( now - es->fireSinceMs ) * 0.001f;
+		} else {
+			animTime = now * 0.001f +
+				( e->entityNumber & 15 ) * 0.37f;
+		}
+		/* yaw only: body stays upright while aiming */
+		yaw = atan2f( e->axis[0][1], e->axis[0][0] );
+		VectorSet( fwd, cosf( yaw ), sinf( yaw ), 0 );
+		VectorSet( left, -sinf( yaw ), cosf( yaw ), 0 );
+		VectorCopy( e->origin, origin );
+		if ( dead && !animated ) {
+			origin[2] += 8.0f; /* lying thickness, fallback */
+		}
+		/* JO_gun posed transform (model game space): the skin
+		   matrix maps bind game-space to posed game-space, so
+		   posed origin = K * bind worldPos and posed axes =
+		   Krot * bind worldAxis.  Axes normalized: the body
+		   skeleton root scaleShear (1.08) rides in worldAxis
+		   length, and the weapon itself is scale 1.0.  Bind
+		   pose (bodyanim off) uses the bind transform as-is. */
+		widx = e->skinNum - 1;
+		if ( widx < 0 || widx >= PA_NUM_WEAPONS ) {
+			widx = PA_DEFAULT_WEAPON;
+		}
+		tpSlot = drawn;
+		if ( r_pa_tpweapon->integer && bt->models[0] &&
+		     bt->models[0]->numBones <= 1024 ) {
+			const paGr2Model_t *bm = bt->models[0];
+			if ( pa_bodyGunBone[team] == -2 ) {
+				int bi;
+				pa_bodyGunBone[team] = -1;
+				for ( bi = 0; bi < bm->numBones; bi++ ) {
+					if ( !Q_stricmp(
+						bm->bones[bi].name,
+						"JO_gun" ) ) {
+						pa_bodyGunBone[team] = bi;
+						break;
+					}
+				}
+				ri.Printf( PRINT_ALL,
+					"PA_TpWeapon: team %i JO_gun bone %i of %i\n",
+					team, pa_bodyGunBone[team],
+					bm->numBones );
+			}
+			if ( pa_bodyGunBone[team] >= 0 ) {
+				const paGr2Bone_t *gb =
+					&bm->bones[pa_bodyGunBone[team]];
+				int a, r2;
+				if ( animated ) {
+					const float *m;
+					PA_Gr2_ComputeBoneMatrices( bm,
+						anim, animTime, loop,
+						mats );
+					matsModel = bm;
+					m = &mats[pa_bodyGunBone[team]
+						* 12];
+					for ( r2 = 0; r2 < 3; r2++ ) {
+						gunOrigin[r2] =
+							m[r2*4+0] *
+							  gb->worldPos[0] +
+							m[r2*4+1] *
+							  gb->worldPos[1] +
+							m[r2*4+2] *
+							  gb->worldPos[2] +
+							m[r2*4+3];
+					}
+					for ( a = 0; a < 3; a++ ) {
+						for ( r2 = 0; r2 < 3;
+						      r2++ ) {
+							gunAxis[a][r2] =
+							m[r2*4+0] *
+							  gb->worldAxis[a][0] +
+							m[r2*4+1] *
+							  gb->worldAxis[a][1] +
+							m[r2*4+2] *
+							  gb->worldAxis[a][2];
+						}
+						VectorNormalize(
+							gunAxis[a] );
+					}
+				} else {
+					VectorCopy( gb->worldPos,
+						gunOrigin );
+					for ( a = 0; a < 3; a++ ) {
+						VectorCopy(
+							gb->worldAxis[a],
+							gunAxis[a] );
+						VectorNormalize(
+							gunAxis[a] );
+					}
+				}
+				haveGun = qtrue;
+			}
+		}
+		for ( si = 0; si < bt->numSurfs; si++ ) {
+			paAmbSurf_t *as = &pa_bodyPool[team][drawnTeam[team]][si];
+			if ( animated && as->skinModel &&
+					as->skinModel != matsModel &&
+					as->skinModel->numBones <= 1024 ) {
+				PA_Gr2_ComputeBoneMatrices(
+					as->skinModel, anim, animTime,
+					loop, mats );
+				matsModel = as->skinModel;
+				headBone = -1;
+				{
+					int bi;
+					for ( bi = 0; bi <
+							matsModel->numBones;
+							bi++ ) {
+						if ( !Q_stricmp(
+								matsModel->bones[bi].name,
+								"JO_head" ) ) {
+							headBone = bi;
+							break;
+						}
+					}
+				}
+			}
+			for ( v = 0; v < as->surf->numVerts; v++ ) {
+				const float *sp = &as->srcPos[v * 3];
+				const float *sn = &as->srcNrm[v * 3];
+				float posedPos[3], posedNrm[3];
+				drawVert_t *dv = &as->surf->verts[v];
+				float d, tint[3];
+				if ( animated && matsModel &&
+						as->skinModel == matsModel ) {
+					if ( as->skinMesh &&
+							!as->skinMesh->boneIndices &&
+							headBone >= 0 ) {
+						/* rigid part (axis helmet):
+						   no vertex weights, follow
+						   JO_head like retail prop
+						   attachment */
+						const float *m =
+							&mats[headBone * 12];
+						int r2;
+						for ( r2 = 0; r2 < 3; r2++ ) {
+							posedPos[r2] =
+								m[r2*4+0] * sp[0] +
+								m[r2*4+1] * sp[1] +
+								m[r2*4+2] * sp[2] +
+								m[r2*4+3];
+							posedNrm[r2] =
+								m[r2*4+0] * sn[0] +
+								m[r2*4+1] * sn[1] +
+								m[r2*4+2] * sn[2];
+						}
+					} else {
+						PA_Gr2_SkinVertex(
+							as->skinMesh,
+							as->skinVert[v], mats,
+							sp, sn, posedPos,
+							posedNrm );
+					}
+					sp = posedPos;
+					sn = posedNrm;
+				}
+				if ( dead && !animated ) {
+					/* pitch back about left axis:
+					   fwd->up, up->-fwd */
+					for ( ch = 0; ch < 3; ch++ ) {
+						dv->xyz[ch] = origin[ch]
+							- fwd[ch] * sp[2]
+							+ left[ch] * sp[1]
+							+ up[ch] * sp[0];
+						dv->normal[ch] =
+							- fwd[ch] * sn[2]
+							+ left[ch] * sn[1]
+							+ up[ch] * sn[0];
+					}
+				} else {
+					for ( ch = 0; ch < 3; ch++ ) {
+						dv->xyz[ch] = origin[ch]
+							+ fwd[ch] * sp[0]
+							+ left[ch] * sp[1]
+							+ up[ch] * sp[2];
+						dv->normal[ch] =
+							fwd[ch] * sn[0]
+							+ left[ch] * sn[1]
+							+ up[ch] * sn[2];
+					}
+				}
+				VectorNormalize( dv->normal );
+				d = DotProduct( dv->normal, pa_toSun );
+				if ( d < 0.0f ) d = 0.0f;
+				/* team tint: Allied green, Axis warm */
+				tint[0] = team ? 1.0f : 0.88f;
+				tint[1] = team ? 0.82f : 1.0f;
+				tint[2] = team ? 0.72f : 0.88f;
+				for ( ch = 0; ch < 3; ch++ ) {
+					dv->color[ch] = PA_Graded(
+						( pa_ambient[ch] +
+						  pa_sunColor[ch] * d ) *
+						tint[ch], ch );
+				}
+				dv->color[3] = 255;
+			}
+			VectorCopy( origin, as->surf->localOrigin );
+			R_AddDrawSurf( (surfaceType_t *)as->surf,
+				as->shader, 0 );
+		}
+		/* third-person weapon at JO_gun (see pool comment) */
+		if ( haveGun && tpSlot < PA_TP_POOL ) {
+			paVmCache_t *vm = PA_VmLoad( widx );
+			if ( vm ) {
+				static qboolean tpLogged[PA_NUM_WEAPONS];
+				int wsi, wv;
+				if ( !pa_tpPoolInit ) {
+					int s3;
+					pa_tpPoolInit = qtrue;
+					for ( s3 = 0; s3 < PA_TP_POOL;
+					      s3++ ) {
+						pa_tpPoolWeapon[s3] = -1;
+					}
+				}
+				if ( !tpLogged[widx] ) {
+					tpLogged[widx] = qtrue;
+					ri.Printf( PRINT_ALL,
+						"PA_TpWeapon: ent %i team %i state %s weapon [%i] %s surfs %i JO_gun model (%.1f %.1f %.1f) barrel (%.2f %.2f %.2f)\n",
+						e->entityNumber, team,
+						pa_bodyAnimNames[state],
+						widx,
+						pa_weapons[widx].hag,
+						vm->numSurfs,
+						gunOrigin[0], gunOrigin[1],
+						gunOrigin[2],
+						gunAxis[2][0], gunAxis[2][1],
+						gunAxis[2][2] );
+				}
+				for ( wsi = 0; wsi < vm->numSurfs;
+				      wsi++ ) {
+					paAmbSurf_t *src =
+						&vm->surfs[wsi];
+					paAmbSurf_t *as =
+						&pa_tpPool[tpSlot][wsi];
+					if ( pa_tpPoolWeapon[tpSlot]
+					     != widx || !as->surf ) {
+						/* clone template surf;
+						   old surf hunk-leaks on
+						   weapon change (rare) */
+						*as = *src;
+						as->surf = PA_AmbNewSurf(
+							src->surf->numVerts,
+							src->surf->numIndexes );
+						memcpy( as->surf->verts,
+							src->surf->verts,
+							sizeof( drawVert_t ) *
+							src->surf->numVerts );
+						memcpy( as->surf->indexes,
+							src->surf->indexes,
+							sizeof( int ) *
+							src->surf->numIndexes );
+					}
+					for ( wv = 0;
+					      wv < as->surf->numVerts;
+					      wv++ ) {
+						const float *sp =
+							&as->srcPos[wv * 3];
+						const float *sn =
+							&as->srcNrm[wv * 3];
+						drawVert_t *dv =
+							&as->surf->verts[wv];
+						float pp[3], pn[3], d;
+						int a, r2;
+						/* weapon game coords:
+						   x fwd = JO_gun native
+						   Z, y left = native X,
+						   z up = native Y --
+						   same cyclic placement
+						   as the viewmodel */
+						for ( r2 = 0; r2 < 3;
+						      r2++ ) {
+							pp[r2] = gunOrigin[r2]
+							  + gunAxis[2][r2] * sp[0]
+							  + gunAxis[0][r2] * sp[1]
+							  + gunAxis[1][r2] * sp[2];
+							pn[r2] =
+							  gunAxis[2][r2] * sn[0]
+							  + gunAxis[0][r2] * sn[1]
+							  + gunAxis[1][r2] * sn[2];
+						}
+						(void)a;
+						if ( dead && !animated ) {
+							for ( ch = 0;
+							      ch < 3;
+							      ch++ ) {
+								dv->xyz[ch] =
+								  origin[ch]
+								  - fwd[ch] * pp[2]
+								  + left[ch] * pp[1]
+								  + up[ch] * pp[0];
+								dv->normal[ch] =
+								  - fwd[ch] * pn[2]
+								  + left[ch] * pn[1]
+								  + up[ch] * pn[0];
+							}
+						} else {
+							for ( ch = 0;
+							      ch < 3;
+							      ch++ ) {
+								dv->xyz[ch] =
+								  origin[ch]
+								  + fwd[ch] * pp[0]
+								  + left[ch] * pp[1]
+								  + up[ch] * pp[2];
+								dv->normal[ch] =
+								  fwd[ch] * pn[0]
+								  + left[ch] * pn[1]
+								  + up[ch] * pn[2];
+							}
+						}
+						VectorNormalize(
+							dv->normal );
+						d = DotProduct(
+							dv->normal,
+							pa_toSun );
+						if ( d < 0.0f ) d = 0.0f;
+						for ( ch = 0; ch < 3;
+						      ch++ ) {
+							dv->color[ch] =
+							  PA_Graded(
+							    pa_ambient[ch] +
+							    pa_sunColor[ch] * d,
+							    ch );
+						}
+						dv->color[3] = 255;
+					}
+					VectorCopy( origin,
+						as->surf->localOrigin );
+					R_AddDrawSurf(
+						(surfaceType_t *)as->surf,
+						as->shader, 0 );
+				}
+				pa_tpPoolWeapon[tpSlot] = widx;
+			}
+		}
+		drawnTeam[team]++;
+		drawn++;
+	}
+	if ( drawn != lastDrawn ) {
+		lastDrawn = drawn;
+		ri.Printf( PRINT_ALL, "PA_Body: drawing %i player bodies\n",
+			drawn );
+	}
 }

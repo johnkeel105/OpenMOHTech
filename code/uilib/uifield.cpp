@@ -22,15 +22,31 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "ui_local.h"
 
+Event EV_UIField_SetMaxChars
+(
+    "SetMaxChars",
+    EV_DEFAULT,
+    "i",
+    "maxchars",
+    "Maximum characters in the field (Pacific Assault)"
+);
+
 CLASS_DECLARATION(UIWidget, UIField, NULL) {
-    {&W_LeftMouseDown, &UIField::Pressed},
-    {NULL,             NULL             }
+    {&W_LeftMouseDown,      &UIField::Pressed    },
+    {&EV_UIField_SetMaxChars, &UIField::SetMaxChars},
+    {NULL,                  NULL                 }
 };
 
 UIField::UIField()
 {
     AllowActivate(qtrue);
     m_iPreStep = 0;
+    m_maxChars = 0;
+}
+
+void UIField::SetMaxChars(Event *ev)
+{
+    m_maxChars = ev->GetInteger(1);
 }
 
 #ifdef __vita__
@@ -304,6 +320,10 @@ void UIField::CharEvent(int ch)
         return;
     }
 
+    if (m_maxChars > 0 && len >= m_maxChars) {
+        return;
+    }
+
     len++; // new printable character was typed
 
     // Fixed in OPM
@@ -369,4 +389,22 @@ void UIField::Pressed(Event *ev)
     }
 
     m_edit.m_cursor = iStep;
+}
+
+CLASS_DECLARATION(UIField, UIPasswordField, NULL) {
+    {NULL, NULL}
+};
+
+UIPasswordField::UIPasswordField() {}
+
+void UIPasswordField::Draw(void)
+{
+    // Mask the buffer for drawing only; the cvar keeps the real
+    // password. Same length, so cursor/prestep math is unchanged.
+    char saved[EDITFIELD_BUFSIZE];
+
+    Q_strncpyz(saved, m_edit.m_buffer, sizeof(saved));
+    memset(m_edit.m_buffer, '*', strlen(m_edit.m_buffer));
+    UIField::Draw();
+    Q_strncpyz(m_edit.m_buffer, saved, sizeof(m_edit.m_buffer));
 }

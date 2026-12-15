@@ -102,6 +102,8 @@ private:
     int    m_iLastBlockTime;
     int    m_iTempAwayState;
     bool   m_bPathing;
+    bool   m_bPADirect;   // PA: steering straight at m_vTargetPos, no navmesh path
+    int    m_iPALastLog;
 
     ///
     /// Collision detection

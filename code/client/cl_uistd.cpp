@@ -251,6 +251,8 @@ UIFakkLabel::UIFakkLabel()
     m_statbar_material            = NULL;
     m_statbar_material_flash      = NULL;
     m_statbar_material_marker     = NULL;
+    m_lastfrac                    = 0;
+    m_flashtime                   = 0;
     m_lastitemindex               = -1;
 }
 
@@ -344,13 +346,26 @@ void UIFakkLabel::LayoutStatbar(Event *ev)
         if (!m_statbar_material) {
             m_statbar_material = uWinMan.RegisterShader("blank");
         }
+    } else if (!str::icmp(_or, "pain_vfx")) {
+        // Pacific Assault damage indicator: args are contraction
+        // distance and alpha percent, not a min/max range. Without
+        // this branch the orientation stayed NONE and Draw() printed
+        // the damage-direction stat as a number over the compass.
+        m_statbar_or = L_STATBAR_PAIN_VFX;
     } else if (!str::icmp(_or, "headingspinner")) {
         m_statbar_or = L_STATBAR_HEADING_SPINNER;
 
         if (!m_statbar_material) {
             m_statbar_material = uWinMan.RegisterShader("blank");
         }
+    } else if (!str::icmp(_or, "medic")) {
+        m_statbar_or = L_STATBAR_MEDIC;
+    } else if (!str::icmp(_or, "directional_indicator")) {
+        m_statbar_or = L_STATBAR_DIRECTIONAL_INDICATOR;
     } else {
+        // Unknown PA statbar types must not fall through to the
+        // plain playerstat-number label in Draw().
+        m_statbar_or = L_STATBAR_UNKNOWN;
         warning("LayoutPlayerStat", "Invalid statbar orientation: \"%s\"", _or.c_str());
     }
 }
@@ -1433,7 +1448,8 @@ void UIFakkLabel::Draw(void)
     }
 
     if (m_stat != -1) {
-        int delta = cl.snap.ps.stats[m_stat];
+        // PA virtual stats are negative (e.g. -3 pitch): no array entry.
+        int delta = m_stat >= 0 ? cl.snap.ps.stats[m_stat] : 0;
 
         if (m_statbar_or == L_STATBAR_NONE) {
             m_font->setColor(m_foreground_color);
@@ -1487,6 +1503,70 @@ void UIFakkLabel::Draw(void)
             } else {
                 delta = m_statbar_min;
             }
+        }
+
+        if (m_statbar_or == L_STATBAR_UNKNOWN) {
+            return;
+        }
+
+        if (m_statbar_or == L_STATBAR_MEDIC) {
+            // Cross only while the medic stat is raised; at rest it
+            // printed a white "0" at the compass corner.
+            if (!delta || !m_statbar_material) {
+                return;
+            }
+            vec4_t col = {1.0f, 1.0f, 1.0f, m_local_alpha};
+            re.SetColor(col);
+            re.DrawStretchPic(
+                0.0, 0.0, m_frame.size.width, m_frame.size.height, 0.0, 0.0, 1.0, 1.0,
+                m_statbar_material->GetMaterial()
+            );
+            return;
+        }
+
+        if (m_statbar_or == L_STATBAR_DIRECTIONAL_INDICATOR) {
+            // Mortar pitch caret (virtual stat -3). No pitch source
+            // yet: draw the caret in its authored rect rather than
+            // printing the stat value.
+            if (!m_statbar_material) {
+                return;
+            }
+            vec4_t col = {1.0f, 1.0f, 1.0f, m_local_alpha};
+            re.SetColor(col);
+            re.DrawStretchPic(
+                0.0, 0.0, m_frame.size.width, m_frame.size.height, 0.0, 0.0, 1.0, 1.0,
+                m_statbar_material->GetMaterial()
+            );
+            return;
+        }
+
+        if (m_statbar_or == L_STATBAR_PAIN_VFX) {
+            // delta is the damage direction (STAT_DAMAGEDIR). At rest
+            // it is 0 and the widget's setalpha 0 keeps its background
+            // and compassback shader hidden; only flash the blood
+            // splotch briefly after the direction changes. Retail
+            // repositions/contracts it by hit direction, which we do
+            // not reproduce yet -- drawing it in its authored rect is
+            // an approximation, invisible when not taking damage.
+            if (!delta || !m_statbar_material) {
+                m_lastfrac = delta;
+                return;
+            }
+            if (delta != m_lastfrac) {
+                m_flashtime = uid.time;
+                m_lastfrac  = delta;
+            }
+            float alpha = 1.0f - (uid.time - m_flashtime) / 1500.0f;
+            if (alpha <= 0.0f) {
+                return;
+            }
+            vec4_t col = {1.0f, 1.0f, 1.0f, alpha * (m_statbar_max > 0.0f ? m_statbar_max / 100.0f : 1.0f)};
+            re.SetColor(col);
+            re.DrawStretchPic(
+                0.0, 0.0, m_frame.size.width, m_frame.size.height, 0.0, 0.0, 1.0, 1.0,
+                m_statbar_material->GetMaterial()
+            );
+            return;
         }
 
         float frac;

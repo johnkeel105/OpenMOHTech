@@ -35,6 +35,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "playerbot.h"
 #include "consoleevent.h"
 #include "g_bot.h"
+#include "g_phys.h"
 
 typedef struct {
     const char *command;
@@ -71,6 +72,7 @@ consolecmd_t G_ConsoleCmds[] = {
     //====
     {"compilescript",   G_CompileScript,      qfalse},
     {"addbot",          G_AddBotCommand,      qfalse},
+    {"pa_bottest",      G_PABotTestCommand,   qtrue},
     {"addbotnamed",     G_AddBotNamedCommand, qfalse},
     {"removebot",       G_RemoveBotCommand,   qfalse},
 #ifdef _DEBUG
@@ -626,6 +628,65 @@ qboolean G_CompileScript(gentity_t *ent)
     }
 
     CompileAssemble(gi.Argv(1), gi.Argv(2));
+    return qtrue;
+}
+
+
+/* PA bot body/hitbox test: line every bot up in front of the caller
+   (180 units, 70 apart), freeze bot movement, log team/health.
+   Fire with +attackprimary; PA_Weapon hit log shows damage. */
+qboolean G_PABotTestCommand(gentity_t *ent)
+{
+    Player *me = ent && ent->entity && ent->entity->IsSubclassOfPlayer()
+        ? static_cast<Player *>(ent->entity) : NULL;
+    Vector fwd, right, up;
+    int    n = 0;
+    if (!me) {
+        gi.Printf("pa_bottest: caller is not a player\n");
+        return qfalse;
+    }
+    if (me->IsSpectator()) {
+        me->PostEvent(EV_Player_AutoJoinDMTeam, 0.1f);
+    }
+    if (gi.Argc() >= 4) {
+        me->setOrigin(Vector(atof(gi.Argv(1)), atof(gi.Argv(2)),
+                             atof(gi.Argv(3))));
+        me->velocity = vec_zero;
+        me->SetViewAngles(Vector(0, gi.Argc() >= 5 ? atof(gi.Argv(4)) : 0, 0));
+    }
+    Vector(0, gi.Argc() >= 5 ? atof(gi.Argv(4))
+                           : ent->client->ps.viewangles[1], 0)
+        .AngleVectors(&fwd, &right, &up);
+    fwd.z = 0;
+    fwd.normalize();
+    right.z = 0;
+    right.normalize();
+    gi.cvar_set("g_bot_manualmove", "1");
+    for (int i = 0; i < game.maxclients; i++) {
+        gentity_t *e = &g_entities[i];
+        Player    *bot;
+        if (!e->inuse || !e->client || !G_IsBot(e) || !e->entity
+            || !e->entity->IsSubclassOfPlayer()) {
+            continue;
+        }
+        bot = static_cast<Player *>(e->entity);
+        bot->setOrigin(me->origin + fwd * 180.0f
+                       + right * (float)(n - 1) * 70.0f
+                       + Vector(0, 0, 8));
+        bot->velocity = vec_zero;
+        if (bot->health > 50) bot->health = 50; /* one Garand shot kills */
+        gi.Printf("PA_BotTest: %s team=%i health=%.0f origin=(%.0f %.0f %.0f) "
+                  "eFlags=0x%x renderfx=0x%x svFlags=0x%x modelindex=%i\n",
+                  e->client->pers.netname, (int)bot->GetTeam(), bot->health,
+                  bot->origin.x, bot->origin.y, bot->origin.z,
+                  e->s.eFlags, e->s.renderfx, e->r.svFlags, e->s.modelindex);
+        gi.Printf("PA_BotTest:   solid=%i takedamage=%i mins=(%.0f %.0f %.0f) maxs=(%.0f %.0f %.0f) contents=%i\n",
+                  (int)bot->getSolidType(), (int)bot->takedamage,
+                  e->r.mins[0], e->r.mins[1], e->r.mins[2],
+                  e->r.maxs[0], e->r.maxs[1], e->r.maxs[2], e->r.contents);
+        n++;
+    }
+    gi.Printf("PA_BotTest: %i bots lined up, g_bot_manualmove 1\n", n);
     return qtrue;
 }
 

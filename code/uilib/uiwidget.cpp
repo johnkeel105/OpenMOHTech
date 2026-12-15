@@ -464,7 +464,29 @@ Event EV_Layout_DontLocalize
     "Disables localization for this widget"
 );
 
+// Pacific Assault: linkcvar value is data (a number), not a
+// localization key -- same effect as dontlocalize for labels.
+Event EV_Layout_DontLinkCvar2LocalizedString
+(
+    "dontlinkcvar2localizedstring",
+    EV_DEFAULT,
+    NULL,
+    NULL,
+    "Do not localize the linkcvar value"
+);
+
 // Added in 2.0
+Event EV_Layout_SetAlpha
+(
+    "setalpha",
+    EV_DEFAULT,
+    "f",
+    "alpha",
+    "Pacific Assault: base alpha for this widget (0 = hidden until a "
+    "statbar/effect raises it, e.g. hud_compass damageindicator; "
+    "0.5 on hud_ammo weapon art)"
+);
+
 Event EV_Layout_FadeSequence
 (
     "fadesequence",
@@ -522,6 +544,7 @@ CLASS_DECLARATION(USignal, UIWidget, NULL) {
     {&EV_Layout_VirtualDim,         &UIWidget::LayoutVirtualDim        },
     {&EV_Widget_DisabledCvar,       &UIWidget::SetDisabledCvar         },
     {&EV_Layout_FadeIn,             &UIWidget::LayoutFadeIn            },
+    {&EV_Layout_SetAlpha,           &UIWidget::LayoutSetAlpha          },
     {&EV_Layout_StopSound,          &UIWidget::LayoutStopSound         },
     {&EV_Layout_ClickSound,         &UIWidget::LayoutClickSound        },
     {&EV_Layout_Stretch,            &UIWidget::LayoutStretch           },
@@ -548,6 +571,7 @@ CLASS_DECLARATION(USignal, UIWidget, NULL) {
     //
 
     {&EV_Layout_DontLocalize,       &UIWidget::SetDontLocalize         },
+    {&EV_Layout_DontLinkCvar2LocalizedString, &UIWidget::SetDontLocalize},
     {&EV_Layout_FadeSequence,       &UIWidget::EventFadeSequence       },
 
     {NULL,                          NULL                               }
@@ -731,6 +755,7 @@ UIWidget::UIWidget()
     m_direction                = D_NONE;
     m_fadetime                 = 0.0f;
     m_alpha                    = 1.0f;
+    m_base_alpha               = 1.0f;
     m_motiontime               = 0.0f;
     m_starttime                = 0.0f;
     m_direction_orig           = D_NONE;
@@ -1444,6 +1469,16 @@ void UIWidget::LayoutFadeIn(Event *ev)
     }
 }
 
+void UIWidget::LayoutSetAlpha(Event *ev)
+{
+    m_base_alpha = ev->GetFloat(1);
+    if (m_base_alpha < 0.0f) {
+        m_base_alpha = 0.0f;
+    } else if (m_base_alpha > 1.0f) {
+        m_base_alpha = 1.0f;
+    }
+}
+
 void UIWidget::LayoutStopSound(Event *ev)
 {
     m_stopsound = ev->GetString(1);
@@ -2059,7 +2094,7 @@ void UIWidget::Display(const UIRect2D& drawframe, float parent_alpha)
         Motion();
     }
 
-    m_local_alpha = m_alpha * parent_alpha;
+    m_local_alpha = m_alpha * m_base_alpha * parent_alpha;
     set2D();
 
     col[3] = m_local_alpha;
@@ -2621,8 +2656,67 @@ void UIWidget::SetScaleCvar(Event *ev)
     m_scaleCvar = uii.Cvar_Find(ev->GetString(1).c_str());
 }
 
+float UIWidget::MenuScale(void)
+{
+    // Slightly smaller than authored by default (user direction
+    // 2026-12-14): menus fill less of a modern screen while
+    // staying readable. ui_menu_scale 1 = authored size.
+    float scale = UI_GetCvarFloat("ui_menu_scale", 0.92f);
+
+    if (scale < 0.5f) {
+        scale = 0.5f;
+    } else if (scale > 1.25f) {
+        scale = 1.25f;
+    }
+    return scale;
+}
+
+void UIWidget::MenuCanvasArea(float& areaX, float& areaY, float& areaW, float& areaH) const
+{
+    areaX = 0;
+    areaY = 0;
+    areaW = uid.vidWidth;
+    areaH = uid.vidHeight;
+
+    if (!m_bVirtual) {
+        return;
+    }
+
+    float dimW = 640.0f;
+    float dimH = 480.0f;
+
+    if (m_childVirtualDim[0] > 0 && m_childVirtualDim[1] > 0) {
+        dimW = m_childVirtualDim[0];
+        dimH = m_childVirtualDim[1];
+    } else if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
+        dimW = m_virtualDim[0];
+        dimH = m_virtualDim[1];
+    } else if (m_parent && m_parent->m_childVirtualDim[0] > 0 && m_parent->m_childVirtualDim[1] > 0) {
+        dimW = m_parent->m_childVirtualDim[0];
+        dimH = m_parent->m_childVirtualDim[1];
+    }
+
+    const float scaleX = uid.vidWidth / dimW;
+    const float scaleY = uid.vidHeight / dimH;
+    const float scale  = (scaleX < scaleY ? scaleX : scaleY) * MenuScale();
+
+    areaW = dimW * scale;
+    areaH = dimH * scale;
+    areaX = (uid.vidWidth - areaW) * 0.5f;
+    areaY = (uid.vidHeight - areaH) * 0.5f;
+}
+
 void UIWidget::SetVirtualScale(vec2_t out)
 {
+    // Aspect-keep (deviation from retail, user direction 2026-12-14):
+    // menus always keep their authored aspect ratio at any resolution.
+    // Retail scaled X and Y independently, stretching the 4:3 shell
+    // UI (virtualdim 1024x768, buttons/logo included) by 33% at
+    // 16:9. Use one uniform scale -- the smaller axis scale -- and
+    // let UIWidgetContainer::AlignPosition pillarbox/letterbox the
+    // authored canvas inside the screen.
+    float dim[2];
+
     if (m_scaleCvar) {
         const float vidRatio  = (float)uid.vidWidth / (float)uid.vidHeight;
         const float minHeight = 480;
@@ -2637,8 +2731,23 @@ void UIWidget::SetVirtualScale(vec2_t out)
         out[0] = uid.vidWidth / m_parent->m_childVirtualDim[0];
         out[1] = uid.vidHeight / m_parent->m_childVirtualDim[1];
     } else {
-        out[0] = uid.vidWidth / 640.0;
-        out[1] = uid.vidHeight / 480.0;
+        if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
+            dim[0] = m_virtualDim[0];
+            dim[1] = m_virtualDim[1];
+        } else if (m_parent && m_parent->m_childVirtualDim[0] > 0 && m_parent->m_childVirtualDim[1] > 0) {
+            dim[0] = m_parent->m_childVirtualDim[0];
+            dim[1] = m_parent->m_childVirtualDim[1];
+        } else {
+            dim[0] = 640.0f;
+            dim[1] = 480.0f;
+        }
+
+        const float scaleX = uid.vidWidth / dim[0];
+        const float scaleY = uid.vidHeight / dim[1];
+        const float scale  = scaleX < scaleY ? scaleX : scaleY;
+
+        out[0] = scale * MenuScale();
+        out[1] = scale * MenuScale();
     }
     out[0] *= m_panelScale;
     out[1] *= m_panelScale;
@@ -2698,22 +2807,36 @@ void UIWidgetContainer::AlignPosition(void)
         scaleFrameVirtualRes(m_frame, m_vVirtualScale, vNewVirtualScale);
     }
 
+    // Aspect-keep: a virtual menu's authored canvas (childVirtualDim
+    // when the widgets declared one, else the 640x480 default) is
+    // pillarboxed/letterboxed inside the screen instead of stretched
+    // to it, and the container aligns within that area. At 1920x1080
+    // the 4:3 canvas is 1440x1080 at x=240, so the left shell menu,
+    // right settings panel, centred MP panels and quit dialog all
+    // keep their authored proportions and relative positions; the
+    // 3D shell scene (aspect-derived FOV) shows in the side strips.
+    // At an authored-aspect resolution the area is the full screen
+    // and this is identical to the old behaviour.
+    float areaX, areaY, areaW, areaH;
+
+    MenuCanvasArea(areaX, areaY, areaW, areaH);
+
     if (m_align & WA_LEFT) {
-        m_frame.pos.x = 0;
+        m_frame.pos.x = areaX;
     } else if (m_align & WA_RIGHT) {
-        m_frame.pos.x = uid.vidWidth - m_frame.size.width;
+        m_frame.pos.x = areaX + areaW - m_frame.size.width;
     } else {
         // default to center
-        m_frame.pos.x = (uid.vidWidth - m_frame.size.width) * 0.5;
+        m_frame.pos.x = areaX + (areaW - m_frame.size.width) * 0.5;
     }
 
     if (m_align & WA_BOTTOM) {
-        m_frame.pos.y = uid.vidHeight - m_frame.size.height;
+        m_frame.pos.y = areaY + areaH - m_frame.size.height;
     } else if (m_align & WA_TOP) {
-        m_frame.pos.y = 0;
+        m_frame.pos.y = areaY;
     } else {
         // default to center
-        m_frame.pos.y = (uid.vidHeight - m_frame.size.height) * 0.5;
+        m_frame.pos.y = areaY + (areaH - m_frame.size.height) * 0.5;
     }
 
     setFrame(m_frame);

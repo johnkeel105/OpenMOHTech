@@ -501,6 +501,116 @@ static void GLimp_ClearProcAddresses( void ) {
 #undef GLE
 }
 
+
+/*
+===============
+GLimp_BootSplash
+
+Early loading indicator: the first thing drawn into the window, as
+soon as a GL context exists, so startup never sits on a black
+screen while filesystem/UI/server load (which can take a while
+before the game's own loading bar appears). Draws the OpenMOHTech
+icon (same pixels as the window icon) centred on a dark background
+with a loading bar under it, then swaps. The image stays in the
+front buffer until the renderer draws its first real frame.
+Fixed-function only for the icon quad; core-profile contexts get
+the background + bar via scissored clears.
+===============
+*/
+static void GLimp_BootSplash( qboolean fixedFunction )
+{
+	int w = glConfig.vidWidth;
+	int h = glConfig.vidHeight;
+	int barW, barH, barX, barY;
+
+	if ( !SDL_window || w <= 0 || h <= 0 ) {
+		return;
+	}
+
+	SDL_ShowWindow( SDL_window );
+	SDL_PumpEvents();
+
+	qglViewport( 0, 0, w, h );
+	qglDisable( GL_SCISSOR_TEST );
+	/* icon.png background is a very dark blue-grey */
+	qglClearColor( 0.07f, 0.09f, 0.11f, 1.0f );
+	qglClear( GL_COLOR_BUFFER_BIT );
+
+	barW = w / 3;
+	barH = h / 90 + 4;
+	barX = ( w - barW ) / 2;
+	barY = h / 4;
+
+	if ( fixedFunction ) {
+		GLuint tex = 0;
+		float size = (float)( w < h ? w : h ) * 0.55f;
+		float x0 = ( w - size ) * 0.5f;
+		float y0 = h * 0.42f;
+
+		qglMatrixMode( GL_PROJECTION );
+		qglLoadIdentity();
+		qglOrtho( 0, w, 0, h, -1, 1 );
+		qglMatrixMode( GL_MODELVIEW );
+		qglLoadIdentity();
+		qglDisable( GL_DEPTH_TEST );
+		qglDisable( GL_CULL_FACE );
+		qglDisable( GL_BLEND );
+
+		/* loading bar track + fill (indeterminate: part-filled) */
+		qglDisable( GL_TEXTURE_2D );
+		qglColor4f( 0.25f, 0.28f, 0.25f, 1.0f );
+		qglBegin( GL_QUADS );
+		qglVertex2f( barX, barY );
+		qglVertex2f( barX + barW, barY );
+		qglVertex2f( barX + barW, barY + barH );
+		qglVertex2f( barX, barY + barH );
+		qglEnd();
+		qglColor4f( 0.76f, 0.64f, 0.38f, 1.0f ); /* icon gold */
+		qglBegin( GL_QUADS );
+		qglVertex2f( barX, barY );
+		qglVertex2f( barX + barW / 3, barY );
+		qglVertex2f( barX + barW / 3, barY + barH );
+		qglVertex2f( barX, barY + barH );
+		qglEnd();
+
+#ifdef USE_ICON
+		qglGenTextures( 1, &tex );
+		qglBindTexture( GL_TEXTURE_2D, tex );
+		qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+		qglTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA,
+			CLIENT_WINDOW_ICON.width, CLIENT_WINDOW_ICON.height, 0,
+			GL_RGBA, GL_UNSIGNED_BYTE, CLIENT_WINDOW_ICON.pixel_data );
+		qglEnable( GL_TEXTURE_2D );
+		qglColor4f( 1.0f, 1.0f, 1.0f, 1.0f );
+		qglBegin( GL_QUADS );
+		/* pixel_data rows are top-first, hence v flipped */
+		qglTexCoord2f( 0, 1 ); qglVertex2f( x0, y0 );
+		qglTexCoord2f( 1, 1 ); qglVertex2f( x0 + size, y0 );
+		qglTexCoord2f( 1, 0 ); qglVertex2f( x0 + size, y0 + size );
+		qglTexCoord2f( 0, 0 ); qglVertex2f( x0, y0 + size );
+		qglEnd();
+		qglDisable( GL_TEXTURE_2D );
+		qglDeleteTextures( 1, &tex );
+#endif
+	} else {
+		/* core profile: scissored clears only */
+		qglEnable( GL_SCISSOR_TEST );
+		qglScissor( barX, barY, barW, barH );
+		qglClearColor( 0.25f, 0.28f, 0.25f, 1.0f );
+		qglClear( GL_COLOR_BUFFER_BIT );
+		qglScissor( barX, barY, barW / 3, barH );
+		qglClearColor( 0.76f, 0.64f, 0.38f, 1.0f );
+		qglClear( GL_COLOR_BUFFER_BIT );
+		qglDisable( GL_SCISSOR_TEST );
+	}
+
+	qglFinish();
+	SDL_GL_SwapWindow( SDL_window );
+	SDL_PumpEvents();
+	ri.Printf( PRINT_ALL, "Boot splash shown (loading)\n" );
+}
+
 /*
 ===============
 GLimp_SetMode
@@ -631,7 +741,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 	const char *glstring;
 	int perChannelColorBits;
 	int colorBits, depthBits, stencilBits;
-	int samples;
+	int samples, requestedSamples;
 	int i = 0;
 	SDL_Surface *icon = NULL;
 	Uint32 flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_OPENGL;
@@ -757,7 +867,12 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		depthBits = r_depthbits->value;
 
 	stencilBits = r_stencilbits->value;
-	samples = r_ext_multisample->value;
+	samples = r_ext_multisample->integer;
+	if ( samples < 0 )
+		samples = 0;
+	if ( samples > 16 )
+		samples = 16;
+	requestedSamples = samples;
 
 	numContexts = 0;
 
@@ -827,7 +942,20 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		// 3 - minus stencil
 		if ((i % 4) == 0 && i)
 		{
-			// one pass, reduce
+			// one pass, reduce. MSAA is a preference, not a
+			// requirement: step samples down so a GPU/driver
+			// without the requested count still gets a window
+			// (llvmpipe/Xvfb rejects any multisample visual).
+			if ( i == 8 && samples > 2 )
+			{
+				samples = 2;
+				ri.Printf( PRINT_ALL, "Retrying with r_ext_multisample 2\n" );
+			}
+			else if ( i == 12 && samples > 0 )
+			{
+				samples = 0;
+				ri.Printf( PRINT_ALL, "Retrying without multisample anti-aliasing\n" );
+			}
 			switch (i / 4)
 			{
 				case 2 :
@@ -1022,9 +1150,10 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 
 		SDL_SetWindowIcon( SDL_window, icon );
 
-		qglClearColor( 0, 0, 0, 1 );
-		qglClear( GL_COLOR_BUFFER_BIT );
-		SDL_GL_SwapWindow( SDL_window );
+		/* Show the boot splash immediately instead of a black
+		 * screen: filesystem/UI/server load happens after this
+		 * and can take a while before any loading bar. */
+		GLimp_BootSplash( fixedFunction );
 
 		if( SDL_GL_SetSwapInterval( r_swapInterval->integer ) == -1 )
 		{
@@ -1038,6 +1167,14 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		SDL_GL_GetAttribute( SDL_GL_STENCIL_SIZE, &glConfig.stencilBits );
 
 		glConfig.colorBits = realColorBits[0] + realColorBits[1] + realColorBits[2];
+
+		{
+			int msBuffers = 0, msSamples = 0;
+			SDL_GL_GetAttribute( SDL_GL_MULTISAMPLEBUFFERS, &msBuffers );
+			SDL_GL_GetAttribute( SDL_GL_MULTISAMPLESAMPLES, &msSamples );
+			ri.Printf( PRINT_ALL, "Multisample anti-aliasing: requested %d, actual %dx\n",
+						requestedSamples, msBuffers ? msSamples : 0 );
+		}
 
 		ri.Printf( PRINT_ALL, "Using %d color bits, %d depth, %d stencil display.\n",
 				glConfig.colorBits, glConfig.depthBits, glConfig.stencilBits );

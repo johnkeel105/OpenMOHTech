@@ -59,30 +59,27 @@ Adjusted for resolution and screen aspect ratio
 ================
 */
 void SCR_AdjustFrom640( float *x, float *y, float *w, float *h ) {
-	float	xscale;
-	float	yscale;
+	float	scale;
 
-#if 0
-		// adjust for wide screens
-		if ( cls.glconfig.vidWidth * 480 > cls.glconfig.vidHeight * 640 ) {
-			*x += 0.5 * ( cls.glconfig.vidWidth - ( cls.glconfig.vidHeight * 640 / 480 ) );
-		}
-#endif
-
-	// scale for screen sizes
-	xscale = cls.glconfig.vidWidth / 640.0;
-	yscale = cls.glconfig.vidHeight / 480.0;
+	// Aspect-keep (deviation, user direction 2026-12-14): one
+	// uniform scale for the 640x480 virtual canvas, pillarboxed /
+	// letterboxed centred, instead of independent X/Y stretch.
+	// Matches UIWidget::SetVirtualScale for menus.
+	scale = cls.glconfig.vidWidth / 640.0;
+	if ( cls.glconfig.vidHeight / 480.0 < scale ) {
+		scale = cls.glconfig.vidHeight / 480.0;
+	}
 	if ( x ) {
-		*x *= xscale;
+		*x = *x * scale + 0.5 * ( cls.glconfig.vidWidth - 640.0 * scale );
 	}
 	if ( y ) {
-		*y *= yscale;
+		*y = *y * scale + 0.5 * ( cls.glconfig.vidHeight - 480.0 * scale );
 	}
 	if ( w ) {
-		*w *= xscale;
+		*w *= scale;
 	}
 	if ( h ) {
-		*h *= yscale;
+		*h *= scale;
 	}
 }
 
@@ -602,8 +599,12 @@ static void DM_Text(float x, float y, const char *text, const float *color)
 	if (!dm_font) {
 		return;
 	}
-	vs[0] = cls.glconfig.vidWidth / 640.0f;
-	vs[1] = cls.glconfig.vidHeight / 480.0f;
+	// Aspect-keep uniform scale + pillarbox offset, matching
+	// SCR_AdjustFrom640 (DrawString scales positions by vs).
+	vs[0] = vs[1] = cls.glconfig.vidWidth / 640.0f < cls.glconfig.vidHeight / 480.0f
+		? cls.glconfig.vidWidth / 640.0f : cls.glconfig.vidHeight / 480.0f;
+	x += 0.5f * (cls.glconfig.vidWidth - 640.0f * vs[0]) / vs[0];
+	y += 0.5f * (cls.glconfig.vidHeight - 480.0f * vs[1]) / vs[1];
 	re.SetColor(color);
 	re.DrawString(dm_font, text, x, y, -1, vs);
 }

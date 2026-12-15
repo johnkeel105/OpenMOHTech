@@ -298,10 +298,9 @@ void UISlider::UpdateData(void)
             Q_snprintf(text, 32, "%.3f", m_value);
         }
 
-        m_command.append(' ');
-        m_command.append(text);
-        m_command.append('\n');
-        Cbuf_AddText(m_command);
+        // Do not append into m_command: it mutated on every
+        // drag step (verify_* <cvar> 50 51 52...).
+        Cbuf_AddText(va("%s %s\n", m_command.c_str(), text));
     }
 }
 

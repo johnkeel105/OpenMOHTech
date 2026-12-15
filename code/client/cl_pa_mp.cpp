@@ -34,14 +34,15 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // mp_create_wizard_6_login vs _nologin).
 //
 // EA/GameSpy account services are gone, so there is no account
-// login here. User design: the retail login page is repurposed as
-// just a name field. Cvar name_only_login (default 1) selects that
-// variant -- call-sign field only, no password/account/Register,
-// Play button straight to the welcome screen. With
-// name_only_login 0 the retail login page is preserved as-is
-// (EA Member Name + password + Register + LAN Only; the EA backend
-// behind Login is dead, LAN Only is the way through, as in retail).
-// Every MP tab is reachable with the local call sign only. The call
+// login here. User design (2026-12-14, simplified): Multiplayer
+// from the shell main menu goes straight to the MP tabs
+// (Welcome/Find Game/...); there is no call-sign or login
+// intermediate menu. The call sign is editable in MP Settings
+// (retail Player Setup field, ui_name). The retail login
+// page code below is kept only for the pa_mp_login console
+// command / name_only_login 0 archaeology; nothing in the
+// normal flow shows it. Every MP tab is reachable with the
+// local call sign only. The call
 // sign (ui_name, the Field in ui/mp_setup_initial.urc) was already
 // independent of the EA profile in retail; it is persisted locally
 // (archived cvar + pa_profile.cfg via pa_saveprofile) and mirrored
@@ -53,6 +54,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "cl_ui.h"
 #include "../uilib/uimenu.h"
+#include "../uilib/uilabel.h"
+#include "../uilib/uilistbox.h"
+#include "../uilib/uiwinman.h"
 
 // Defined in cl_ui.cpp; not declared in cl_ui.h.
 void UI_PopMenu(qboolean restore_cvars);
@@ -71,9 +75,402 @@ PushMenu already hides the current head. The stack grows by one
 per swap; exitMenu pops the whole MP stack.
 ====================
 */
+
+/*
+====================
+Bots row on Create wizard page 3
+
+Retail PA had no bots and Punkbuster is a dead backend, so the
+wizard page 3 Punkbuster row (question label, "Punkbuster:"
+label, pulldown, value label) is repurposed in place -- the
+retail .urc is untouched, same approach as the name-only login
+page. One pulldown covers on/off, count and fill mode, stored
+in archived ui_numbots: 0 = no bots, N = N bots, -1 = fill
+the server (bots backfill empty slots as humans come and go).
+UI_StartDMMap_f translates it to sv_numbots / sv_maxbots /
+sv_minPlayers before the map loads. Applied on every show of
+the page, so it is idempotent.
+====================
+*/
+static void PA_MP_ApplyBotsRow(void)
+{
+    static const struct {
+        int         value;
+        const char *text;
+    } options[] = {
+        {0, "No Bots"},   {1, "1 Bot"},    {2, "2 Bots"},   {3, "3 Bots"},
+        {4, "4 Bots"},    {6, "6 Bots"},   {8, "8 Bots"},   {12, "12 Bots"},
+        {16, "16 Bots"},  {-1, "Fill Server With Bots"}, {0, NULL}
+    };
+    Menu                     *menu = menuManager.FindMenu("mp_create_wizard_3");
+    UIPulldownMenuContainer  *pull = NULL;
+    UILabel                  *value = NULL;
+    float                     pullY = -1.0f;
+    int                       i;
+
+    if (!menu) {
+        return;
+    }
+    Cvar_Get("ui_numbots", "0", CVAR_ARCHIVE);
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid   = menu->m_itemlist.ObjectAt(i);
+        const char *title = wid->getTitle();
+        const char *cvar  = wid->getCvarName();
+
+        if (!Q_stricmp(title, "SHELL:SW3Text3")) {
+            wid->setTitle("Would you like bots to fill out your server?");
+        } else if (!Q_stricmp(title, "SHELL:SW3Menu3")) {
+            wid->setTitle("Bots:");
+        } else if ((!Q_stricmp(cvar, "punkbuster") || !Q_stricmp(cvar, "ui_numbots"))
+                   && wid->isSubclassOf(UILabel)) {
+            value = static_cast<UILabel *>(wid);
+        } else if (wid->isSubclassOf(UIPulldownMenuContainer)
+                   && wid->getFrame().pos.y > pullY) {
+            // Bottom-most pulldown on the page is the Punkbuster one.
+            pull  = static_cast<UIPulldownMenuContainer *>(wid);
+            pullY = wid->getFrame().pos.y;
+        }
+    }
+    if (!pull || !value) {
+        Com_Printf("pa_mp_bots: wizard_3 bots row widgets not found\n");
+        return;
+    }
+
+    pull->ClearPopups();
+    value->ClearLinkStrings();
+    value->LinkCvar("ui_numbots");
+    for (i = 0; options[i].text; i++) {
+        Event *ev = new Event("addpopup");
+        Event *ls = new Event("linkstring");
+
+        ev->AddString("MENU");
+        ev->AddString(options[i].text);
+        ev->AddString("command");
+        ev->AddString(va("set ui_numbots %d", options[i].value));
+        pull->ProcessEvent(ev);
+
+        ls->AddString(va("%d", options[i].value));
+        ls->AddString(options[i].text);
+        value->ProcessEvent(ls);
+    }
+    Com_Printf("pa_mp_bots: ui_numbots %d\n", Cvar_VariableIntegerValue("ui_numbots"));
+}
+
+/*
+====================
+PA_MP_HidePunkBuster
+
+DEVIATION (user decision, 2026-12-14): PunkBuster is gone --
+dead backend, no anti-cheat service to enable. Its remaining
+retail widgets (MP Settings checkbox + "Enable Punkbuster"
+label, Create Advanced Options checkbox + label; wizard page 3
+was already repurposed to Bots) are hidden and disabled on
+every show, retail .urc untouched, same approach as the
+name-only login page. Disable, not just hide: Menu::ShowMenu
+re-shows every enabled widget. The punkbuster cvar is forced
+off so an archived 1 from an old config cannot resurrect it;
+ui_switch_punkbuster_on stays as a no-backend stub because the
+retail .urc checked_commands still name it.
+====================
+*/
+static void PA_MP_HidePunkBuster(const char *name)
+{
+    Menu *menu = menuManager.FindMenu(name);
+    int   i, hidden = 0;
+
+    Cvar_SetValue("punkbuster", 0);
+    if (!menu) {
+        return;
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid   = menu->m_itemlist.ObjectAt(i);
+        const char *wname = wid->getName();
+        const char *title = wid->getTitle();
+        const char *cvar  = wid->getCvarName();
+
+        if (!strnicmp(wname, "PunkBuster", 10) || !Q_stricmp(cvar, "punkbuster")
+            || !Q_stricmp(title, "SHELL:PSCheckBox2")
+            || !Q_stricmp(title, "SHELL:SSOptEnabPunk")) {
+            wid->Disable();
+            wid->setShow(false);
+            hidden++;
+        }
+    }
+    if (hidden) {
+        Com_Printf("pa_mp: hid %d PunkBuster widget(s) on %s\n", hidden, name);
+    }
+}
+
+/*
+====================
+IP Connect (was Find Game)
+
+User decision 2026-12-14: rename Find Game to IP Connect and
+strip the search junk -- no search options, no search results,
+no server list. Just a connect-to-IP field and a Connect button
+(plus the tabs and EXIT). Retail .urc untouched, reshaped in
+place on every show like the name-only login page. The Find Game
+tab keeps its retail baked-texture label.
+The LAN/master browser code (cl_pa_browser.cpp, mp_findgame_vet)
+stays in the tree but is no longer reachable from this screen.
+====================
+*/
+static void PA_MP_SetWidgetRect(UIWidget *wid, float authoredWidth, float x, float y, float w, float h)
+{
+    UIRect2D frame = wid->getFrame();
+    float    scale = authoredWidth > 0 ? frame.size.width / authoredWidth : 1.0f;
+    Event   *ev    = new Event("rect");
+
+    ev->AddFloat(x * scale);
+    ev->AddFloat(y * scale);
+    ev->AddFloat(w * scale);
+    ev->AddFloat(h * scale);
+    wid->ProcessEvent(ev);
+}
+
+static void PA_MP_AlignSelectedTab(const char *name)
+{
+    Menu *menu = menuManager.FindMenu(name);
+    int   i;
+
+    if (!menu) {
+        return;
+    }
+    // The Find Game tab keeps its retail baked-texture label
+    // (B_04_Find_Game*) so all tabs match; it still opens the
+    // server list (mp_findgame_vet via choosefind).
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget *wid      = menu->m_itemlist.ObjectAt(i);
+        str       material = wid->getMaterialName();
+
+        if (strstr(material.c_str(), "B_04_") && strstr(material.c_str(), "_sel")) {
+            // Selected-tab textures (B_04_Welcome_sel,
+            // B_04_Find_Game_sel, etc.) bake their text ~5 virtual
+            // px higher than the unselected tabs, so the selected
+            // tab sits high against the others. Drop the selected
+            // tab widget to authored y=80 (tabs are 105x20 at y=75)
+            // so all tab text shares one baseline. Absolute y, so
+            // re-shows stay idempotent.
+            UIRect2D frame = wid->getFrame();
+            float    scale = frame.size.width / 105.0f;
+            float    x     = scale > 0 ? frame.pos.x / scale : 28.0f;
+
+            PA_MP_SetWidgetRect(wid, 105.0f, x, 80.0f, 105.0f, 20.0f);
+            Com_Printf("pa_mp: aligned selected tab %s x=%.1f\n", material.c_str(), x);
+        }
+    }
+}
+
+static void PA_MP_ApplyIPConnect(void)
+{
+    Menu *menu = menuManager.FindMenu("mp_findgame_basic");
+    int   i, hidden = 0;
+
+    if (!menu) {
+        return;
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid   = menu->m_itemlist.ObjectAt(i);
+        const char *title = wid->getTitle();
+        const char *cvar  = wid->getCvarName();
+        str         cmdStr   = wid->getCommand();
+        const char *cmd      = cmdStr.c_str();
+        str         material = wid->getMaterialName();
+
+        if (!Q_stricmp(title, "SHELL:CPIPConnect")) {
+            // "Connect to IP Address" label, centred over the field.
+            wid->Enable();
+            wid->setShow(true);
+            PA_MP_SetWidgetRect(wid, 281.0f, 179.0f, 205.0f, 281.0f, 20.0f);
+        } else if (!Q_stricmp(cvar, "ia_ip")) {
+            wid->Enable();
+            wid->setShow(true);
+            PA_MP_SetWidgetRect(wid, 281.0f, 179.0f, 235.0f, 281.0f, 20.0f);
+        } else if (strstr(cmd, "acceptserver")) {
+            // Play -> Connect, centred under the field.
+            wid->Enable();
+            wid->setShow(true);
+            wid->setTitle("Connect");
+            PA_MP_SetWidgetRect(wid, 105.0f, 267.0f, 275.0f, 105.0f, 24.0f);
+        } else if (!Q_stricmp(title, "SHELL:CPSearchOptions")
+                   || !Q_stricmp(title, "SHELL:CPSearchResults")
+                   || !Q_stricmp(title, "SHELL:CPGameType")
+                   || !Q_stricmp(title, "SHELL:CPMap")
+                   || !Q_stricmp(title, "SHELL:CPPlayers")
+                   || !Q_stricmp(title, "SHELL:CPConnection")
+                   || !Q_stricmp(cvar, "ia_servername") || !Q_stricmp(cvar, "ia_gametype")
+                   || !Q_stricmp(cvar, "ia_map") || !Q_stricmp(cvar, "ia_maxplayers")
+                   || !Q_stricmp(cvar, "ia_ping") || strstr(cvar, "_found")
+                   || wid->isSubclassOf(UIPulldownMenuContainer)
+                   || strstr(cmd, "mp_findgame_vet") || strstr(cmd, "ia_refresh")
+                   || strstr(cmd, "bookmark") || strstr(cmd, "rejectserver")
+                   || strstr(material.c_str(), "box_buttons")
+                   || (!*title && !*cvar && !*cmd && !material.length()
+                       && wid->getFrame().size.width <= 8.0f)) {
+            // Search options/results, filter pulldowns, found-server
+            // labels, Server List/Refresh/Bookmark/Find Another
+            // buttons, spacers and the empty bottom bar. Disable,
+            // not just hide: ShowMenu re-shows enabled widgets.
+            wid->Disable();
+            wid->setShow(false);
+            hidden++;
+        }
+    }
+    Com_Printf("pa_mp: IP Connect screen, hid %d search widget(s)\n", hidden);
+}
+
+/*
+====================
+Welcome panel without Instant Play
+
+User decision 2026-12-14: the welcome main panel loses the
+Instant Play junk (label, lower box, found-game info labels,
+Find Another / PLAY buttons, the InstantAction widget behind
+them). The upper Welcome box expands down to where the lower
+box ended (authored y 121+166 -> bottom 396 = 323+73) and the
+NewsBuffer area inside it expands with it, leaving one big
+panel with a placeholder info line; real information goes
+there later. Retail .urc untouched, reshaped in place on
+every show. Disable, not just hide: ShowMenu re-shows enabled
+widgets. Rect targets keep authored widths so
+PA_MP_SetWidgetRect stays idempotent across re-shows.
+====================
+*/
+static void PA_MP_ApplyWelcomePanel(void)
+{
+    Menu *menu = menuManager.FindMenu("mp_Welcome_vet");
+    int   i, hidden = 0;
+    bool  placeholderDone = false;
+
+    if (!menu) {
+        return;
+    }
+    Cvar_Get("ui_welcome_info", "Multiplayer information will appear here.", 0);
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid   = menu->m_itemlist.ObjectAt(i);
+        const char *title = wid->getTitle();
+        const char *cvar  = wid->getCvarName();
+        str         material = wid->getMaterialName();
+
+        if (strstr(material.c_str(), "Welcome_upper_box")) {
+            wid->Enable();
+            wid->setShow(true);
+            PA_MP_SetWidgetRect(wid, 574.0f, 34.0f, 121.0f, 574.0f, 275.0f);
+        } else if (!Q_stricmp(wid->getName(), "chatBuffer")) {
+            // NewsBuffer info area, expanded with the box.
+            wid->Enable();
+            wid->setShow(true);
+            PA_MP_SetWidgetRect(wid, 558.0f, 48.0f, 157.0f, 558.0f, 231.0f);
+        } else if (!placeholderDone
+                   && (!Q_stricmp(cvar, "ui_welcome_info") || !Q_stricmp(cvar, "ia_found_game"))
+                   && wid->isSubclassOf(UILabel)) {
+            // First found-game label repurposed as the placeholder
+            // info line inside the expanded panel.
+            UILabel *label = static_cast<UILabel *>(wid);
+            Event   *fg    = new Event("fgcolor");
+
+            placeholderDone = true;
+            label->ClearLinkStrings();
+            label->LinkCvar("ui_welcome_info");
+            fg->AddFloat(0.85f);
+            fg->AddFloat(0.85f);
+            fg->AddFloat(0.85f);
+            fg->AddFloat(1.0f);
+            wid->ProcessEvent(fg);
+            wid->Enable();
+            wid->setShow(true);
+            PA_MP_SetWidgetRect(wid, 360.0f, 48.0f, 184.0f, 360.0f, 16.0f);
+        } else if (!Q_stricmp(title, "SHELL:IPLabel") || !Q_stricmp(title, "SHELL:IPFind")
+                   || !Q_stricmp(title, "SHELL:IPPlay")
+                   || !Q_stricmp(wid->getName(), "vetWelcomeIA")
+                   || strstr(material.c_str(), "Welcome_lower_box")
+                   || !strnicmp(cvar, "ia_", 3)) {
+            wid->Disable();
+            wid->setShow(false);
+            hidden++;
+        }
+    }
+    Com_Printf("pa_mp: welcome panel expanded, hid %d Instant Play widget(s)\n", hidden);
+}
+
+/*
+====================
+PA_MP_ApplyServerList
+
+Server List page (user decision 2026-12-14, revised): the vet
+browser is the default Find Game view (tab keeps its retail
+Find Game baked label so the tabs match).
+Powered by GameSpy logo removed, Filter Set row replaced by the
+IP Connect label (field + Connect button injected in
+uilayout.cpp above the list), Custom Play removed and the
+bottom buttons shifted left into its place.
+====================
+*/
+static void PA_MP_ApplyServerList(const char *name)
+{
+    Menu *menu = menuManager.FindMenu(name);
+    int   i, hidden = 0;
+
+    if (!menu) {
+        return;
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid      = menu->m_itemlist.ObjectAt(i);
+        const char *title    = wid->getTitle();
+        const char *cvar     = wid->getCvarName();
+        str         material = wid->getMaterialName();
+
+        if (!Q_stricmp(title, "SHELL:SBFilterSet")) {
+            wid->Enable();
+            wid->setShow(true);
+            wid->setTitle("IP Connect");
+            PA_MP_SetWidgetRect(wid, 72.0f, 43.0f, 122.0f, 80.0f, 20.0f);
+        } else if (!Q_stricmp(title, "SHELL:SBButtonFilters")) {
+            PA_MP_SetWidgetRect(wid, 96.0f, 112.0f, 432.0f, 96.0f, 21.0f);
+        } else if (!Q_stricmp(title, "SHELL:SBButtonRefresh")) {
+            PA_MP_SetWidgetRect(wid, 96.0f, 210.0f, 432.0f, 96.0f, 21.0f);
+        } else if (!Q_stricmp(title, "SHELL:SBButtonBookmark")
+                   || !Q_stricmp(title, "SHELL:SBButtonRemove")) {
+            PA_MP_SetWidgetRect(wid, 96.0f, 308.0f, 432.0f, 96.0f, 21.0f);
+        } else if (!Q_stricmp(title, "SHELL:IPPlay")) {
+            PA_MP_SetWidgetRect(wid, 105.0f, 406.0f, 432.0f, 105.0f, 21.0f);
+        } else if (strstr(material.c_str(), "powered_by_gamespy")
+                   || !strnicmp(wid->getName(), "FilterSetPulldown", 17)
+                   || !Q_stricmp(cvar, "ui_filter_set_name")
+                   || !Q_stricmp(title, "SHELL:SBButtonCustomPlay")
+                   || (!*title && !*cvar && !material.length()
+                       && wid->getFrame().size.width <= 8.0f)) {
+            wid->Disable();
+            wid->setShow(false);
+            hidden++;
+        }
+    }
+    Com_Printf("pa_mp: Server List screen, hid %d widget(s)\n", hidden);
+}
+
+void CL_PA_MP_ApplySettings(void);
+
 static void PA_MP_SwapMenu(const char *name)
 {
     UI_PushMenu(name);
+    if (!Q_stricmp(name, "mp_create_wizard_3")) {
+        PA_MP_ApplyBotsRow();
+    }
+    if (!Q_stricmp(name, "mp_findgame_basic")) {
+        PA_MP_ApplyIPConnect();
+    }
+    if (!Q_stricmp(name, "mp_findgame_vet")
+        || !Q_stricmp(name, "mp_findgame_vet_expanded")) {
+        PA_MP_ApplyServerList(name);
+    }
+    if (!Q_stricmp(name, "mp_Welcome_vet")) {
+        PA_MP_ApplyWelcomePanel();
+    }
+    if (!Q_stricmp(name, "mp_setup_Settings")) {
+        CL_PA_MP_ApplySettings();
+    }
+    PA_MP_AlignSelectedTab(name);
+    PA_MP_HidePunkBuster(name);
     Com_Printf("swapmenu: %s\n", name);
 }
 
@@ -116,8 +513,84 @@ static void PA_MP_ShowWelcome(const char *why)
     const char *name = PA_MP_SyncCallSign();
 
     Cvar_Set("ui_Welcome_message", va("Welcome, %s", name));
+    if (!Q_stricmp(name, "UnnamedSoldier")) {
+        Cvar_Set("ui_welcome_info",
+                 "Set your call sign in Player Setup.");
+    }
     PA_MP_SwapMenu("mp_Welcome_vet");
     Com_Printf("%s: no login required, welcome '%s'\n", why, name);
+}
+
+// MP entry from the shell main menu (choosewelcome): straight
+// to the Welcome tab, no call-sign/login intermediate menu.
+void CL_PA_MP_Enter(void)
+{
+    PA_MP_ShowWelcome("choosewelcome");
+}
+
+// MP Settings on show (pushmenu from the Setup button, or
+// swapmenu): PunkBuster row is gone, call sign field is the
+// retail Player Setup one, and Enlist -- creating an EA
+// profile -- becomes Save: sync call sign + persist profile,
+// stay on the page.
+void CL_PA_MP_ApplySettings(void)
+{
+    Menu *menu = menuManager.FindMenu("mp_setup_Settings");
+    int   i;
+
+    PA_MP_HidePunkBuster("mp_setup_Settings");
+    PA_MP_AlignSelectedTab("mp_setup_Settings");
+    if (!menu) {
+        return;
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid      = menu->m_itemlist.ObjectAt(i);
+        const char *title    = wid->getTitle();
+        const char *cvar     = wid->getCvarName();
+        str         material = wid->getMaterialName();
+
+        if (!Q_stricmp(wid->getName(), "settingsEnlist")) {
+            wid->setTitle("Save");
+            wid->LinkCommand("applySettings");
+        }
+        // Content rows sat up in the header/tab band (Call Sign
+        // at authored y=104, other MP pages start content at
+        // y~121). Shift the settings rows down 14 authored units
+        // clear of the header; model box/display shrink by the
+        // same amount so their bottoms and the model arrows
+        // below stay put. Absolute rects, idempotent on re-show.
+        if (!Q_stricmp(title, "SHELL:PSCallSign")) {
+            PA_MP_SetWidgetRect(wid, 95.0f, 354.0f, 118.0f, 95.0f, 16.0f);
+        } else if (!Q_stricmp(cvar, "ui_name")) {
+            PA_MP_SetWidgetRect(wid, 161.0f, 448.0f, 118.0f, 161.0f, 16.0f);
+        } else if (!Q_stricmp(title, "SHELL:PSText1")) {
+            PA_MP_SetWidgetRect(wid, 278.0f, 33.0f, 139.0f, 278.0f, 34.0f);
+        } else if (!Q_stricmp(title, "SHELL:PSMenu1")) {
+            PA_MP_SetWidgetRect(wid, 85.0f, 54.0f, 191.0f, 85.0f, 16.0f);
+        } else if (!Q_stricmp(wid->getName(), "ratelist")) {
+            PA_MP_SetWidgetRect(wid, 16.0f, 138.0f, 191.0f, 16.0f, 16.0f);
+        } else if (!Q_stricmp(cvar, "rate")) {
+            PA_MP_SetWidgetRect(wid, 160.0f, 153.0f, 191.0f, 160.0f, 15.0f);
+        } else if (!Q_stricmp(cvar, "ui_tut_disable")) {
+            PA_MP_SetWidgetRect(wid, 16.0f, 137.0f, 223.0f, 16.0f, 16.0f);
+        } else if (!Q_stricmp(title, "SHELL:PSCheckBox1")) {
+            PA_MP_SetWidgetRect(wid, 127.0f, 156.0f, 223.0f, 127.0f, 16.0f);
+        } else if (strstr(material.c_str(), "box_280_300")) {
+            PA_MP_SetWidgetRect(wid, 279.0f, 330.0f, 139.0f, 279.0f, 256.0f);
+        } else if (!Q_stricmp(wid->getName(), "model_display")) {
+            PA_MP_SetWidgetRect(wid, 280.0f, 330.0f, 149.0f, 280.0f, 246.0f);
+        } else if (!Q_stricmp(title, "SHELL:PSAllies")) {
+            PA_MP_SetWidgetRect(wid, 100.0f, 359.0f, 149.0f, 100.0f, 16.0f);
+        } else if (!Q_stricmp(wid->getName(), "preProfileAllies")) {
+            PA_MP_SetWidgetRect(wid, 16.0f, 338.0f, 149.0f, 16.0f, 16.0f);
+        } else if (!Q_stricmp(title, "SHELL:PSAxis")) {
+            PA_MP_SetWidgetRect(wid, 100.0f, 359.0f, 171.0f, 100.0f, 16.0f);
+        } else if (!Q_stricmp(wid->getName(), "preProfileAxis")) {
+            PA_MP_SetWidgetRect(wid, 16.0f, 338.0f, 171.0f, 16.0f, 16.0f);
+        }
+    }
+    Com_Printf("pa_mp: MP Settings, call sign '%s' editable\n",
+               PA_MP_SyncCallSign());
 }
 
 // Welcome tab (from Find/Create/Community/Medals screens).
@@ -133,8 +606,8 @@ static void PA_MP_ChooseFind_f(void)
 {
     PA_MP_SyncCallSign();
     Cvar_SetValue("ui_using_advanced_find", 0);
-    PA_MP_SwapMenu("mp_findgame_basic");
-    Com_Printf("choosefind: LAN/server browser, no login required\n");
+    PA_MP_SwapMenu("mp_findgame_vet");
+    Com_Printf("choosefind: Find Game -> server list, no login required\n");
 }
 
 // Create Game tab: first wizard page (server name/password).
@@ -151,6 +624,14 @@ static void PA_MP_ChooseCreate_f(void)
     if (!*Cvar_VariableString("ui_dmmap")) {
         Cvar_Set("ui_dmmap", "dm/mp_airfield_inv");
     }
+    // Keep the rotation filter in step with the selected mode
+    // (a stale AA "ffa" filter listed the wrong rotation).
+    Cvar_Set(
+        "g_maprotation_filter",
+        Cvar_VariableIntegerValue("ui_gametype") == 6 ? "inv"
+            : Cvar_VariableIntegerValue("ui_gametype") == 2 ? "team"
+                                                            : "ffa"
+    );
     PA_MP_SwapMenu("mp_create_wizard_1");
     Com_Printf("choosecreate: create wizard, no login required\n");
 }
@@ -249,7 +730,32 @@ static void PA_MP_ApplyLoginVariant(void)
 
         wid->setPanelScale(nameOnly ? 0.5f : 1.0f);
         if (!nameOnly) {
-            // Restore retail page.
+            // Retail page, minus the dead EA registration flow
+            // (user decision): the "If you don't have an EA
+            // Member Name yet, please click Register..." text,
+            // the Register button and weblink, and the "Although
+            // Registration is not required..." text with its box
+            // are removed entirely. The remaining two buttons
+            // (LAN Only left, Login right) are centered in their
+            // halves of the panel (authored x 106 / 426 of 640).
+            static int s_darkBoxCount;
+            if (i == 1) {
+                s_darkBoxCount = 0;
+            }
+            if (!Q_stricmp(cmd, "runereg") || !Q_stricmp(title, "SHELL:AccountLoginText2")
+                || !Q_stricmp(title, "SHELL:AccountLoginText3")
+                || !Q_stricmp(title, "SHELL:AccountLoginWeblink1")) {
+                wid->setShow(false);
+                continue;
+            }
+            if (!*wid->getName() && !*title && !*cmd && !*wid->getMaterialName().c_str()) {
+                // Unnamed dark boxes in authored order: welcome
+                // text, "although registration" (removed), forgot
+                // password. Hide only the second.
+                s_darkBoxCount++;
+                wid->setShow(s_darkBoxCount != 2);
+                continue;
+            }
             wid->setShow(true);
             if (!Q_stricmp(cvar, "ui_name") && !Q_stricmp(wid->getName(), "user nick")) {
                 wid->LinkCvar("moho_user_nick");
@@ -257,8 +763,24 @@ static void PA_MP_ApplyLoginVariant(void)
                 wid->setTitle("SHELL:AccountLoginField1");
             } else if (!Q_stricmp(title, "Play")) {
                 wid->setTitle("SHELL:AccountLoginButton3");
-            } else if (!Q_stricmp(title, "Enter your call sign, then click Play. No account or password needed.")) {
-                wid->setTitle("SHELL:AccountLoginText1");
+            } else if (!Q_stricmp(title, "SHELL:AccountLoginText1")
+                       || !Q_stricmp(title, "Enter your call sign, then click Play. No account or password needed.")) {
+                wid->setTitle(
+                    "Welcome to Medal of Honor Pacific Assault(tm) Multiplayer.\nPlease enter your Profile Information below and then click Login to proceed."
+                );
+            }
+            if (!Q_stricmp(cmd, "lanonly") || !Q_stricmp(cmd, "accountLogin")) {
+                // Center each remaining button in its half.
+                UIRect2D frame  = wid->getFrame();
+                float    scale  = frame.size.width / 109.0f;
+                float    target = !Q_stricmp(cmd, "lanonly") ? 106.0f : 426.0f;
+                Event   *ev     = new Event("rect");
+
+                ev->AddFloat(target * scale);
+                ev->AddFloat(frame.pos.y);
+                ev->AddFloat(frame.size.width);
+                ev->AddFloat(frame.size.height);
+                wid->ProcessEvent(ev);
             }
             continue;
         }
@@ -290,9 +812,21 @@ static void PA_MP_ApplyLoginVariant(void)
         } else if (!Q_stricmp(title, "SHELL:AccountLoginText1")) {
             wid->setTitle("Enter your call sign, then click Play. No account or password needed.");
             wid->setShow(true);
-        } else if (!Q_stricmp(cmd, "accountLogin") && !Q_stricmp(title, "SHELL:AccountLoginButton3")) {
+        } else if (!Q_stricmp(cmd, "accountLogin")
+                   && (!Q_stricmp(title, "SHELL:AccountLoginButton3") || !Q_stricmp(title, "Play"))) {
+            UIRect2D frame = wid->getFrame();
+            float    scale = frame.size.width / 109.0f;
+            Event   *ev    = new Event("rect");
+
             wid->setTitle("Play");
             wid->setShow(true);
+            // Sole remaining button: centered (the retail variant
+            // moves it right; keep toggling idempotent).
+            ev->AddFloat(265.0f * scale);
+            ev->AddFloat(frame.pos.y);
+            ev->AddFloat(frame.size.width);
+            ev->AddFloat(frame.size.height);
+            wid->ProcessEvent(ev);
         }
     }
     // Apply the panel scale: container realigns first (halved
@@ -367,21 +901,34 @@ static void PA_MP_PreconnectLogin_f(void)
     Com_Printf("preconnect_mohologin: no login required\n");
 }
 
-// EXIT button on MP screens: pop the MP menu stack back to the
-// shell tent (or to no menu).
+// EXIT button on MP screens: pop the whole MP menu stack back to
+// the shell main menu -- the actual menu the player came from,
+// not the previous MP tab. Every tab/wizard swap pushes, so the
+// stack can be arbitrarily deep. PopMenusTo does it in one go:
+// repeated PopMenu calls only ever popped one tab, because
+// PopMenu locks the menu system for the outgoing motion time
+// and silently no-ops while locked.
 static void PA_MP_ExitMenu_f(void)
 {
-    int i;
+    int   popped;
+    Menu *menu;
 
-    for (i = 0; i < 16; i++) {
-        Menu *menu = menuManager.CurrentMenu();
+    UI_DeactiveFloatingWindows();
+    popped = menuManager.PopMenusTo("shell_mainmenu");
 
-        if (!menu || !Q_stricmp(menu->m_name, "shell_mainmenu")) {
-            break;
-        }
-        UI_PopMenu(qfalse);
+    menu = menuManager.CurrentMenu();
+    if (!menu && menuManager.FindMenu("shell_mainmenu")) {
+        // MP was entered without the shell menu underneath
+        // (console): land on the main menu, not on no menu.
+        menuManager.Unlock(NULL);
+        UI_PushMenu("shell_mainmenu");
+        menu = menuManager.CurrentMenu();
     }
-    Com_Printf("exitMenu: back to shell\n");
+    Com_Printf(
+        "exitMenu: popped %d MP screen(s), now on %s\n",
+        popped,
+        menu ? menu->m_name.c_str() : "(no menu)"
+    );
 }
 
 // applySettings (setup_initial Done, setup Enlist): the fields are
@@ -411,15 +958,435 @@ static void PA_MP_DefaultServerSettings_f(void)
     Cvar_SetValue("ui_gametype", 6);
     Cvar_Set("ui_dmmap", "dm/mp_airfield_inv");
     Cvar_SetValue("ui_maxclients", 16);
+    Cvar_SetValue("ui_numbots", 0);
     Cvar_SetValue("ui_timelimit", 0);
     Cvar_SetValue("ui_fraglimit", 0);
     Com_Printf("defaultServerSettings: reset\n");
 }
 
+/*
+====================
+Create Game map rotation (wizard page 5 / advanced rotation)
+
+Retail commands the PA .urc files stuff but the absorbed AA code
+never had: placedmmapinrotation (wizard page 2 gametype/map
+pulldowns), addtorotation / removefromrotation /
+moveupinrotation / movedowninrotation (page 5 buttons),
+assemblemaplist (Next/Finish), addgametypetorotation and
+ui_setgamemode (advanced rotation radio buttons). Without them
+the rotation list could not be edited and Finish started FFA
+regardless of the selected mode.
+
+Rotation storage is the per-filter ui_maplist_* cvar
+(ui_maplist_inv/team/ffa for PA), entries "dm/mp_<name>_inv".
+The advanced screen's parallel gametype list is stored in
+ui_rotation_gametypes. assemblemaplist copies the rotation to
+sv_maplist and makes its first entry ui_dmmap, which is what
+ui_startdmmap launches.
+====================
+*/
+static const char *PA_MP_RotationCvarName(void)
+{
+    const char *filter = Cvar_VariableString("g_maprotation_filter");
+
+    if (!Q_stricmp(filter, "inv")) {
+        return "ui_maplist_inv";
+    } else if (!Q_stricmp(filter, "team")) {
+        return "ui_maplist_team";
+    }
+    return "ui_maplist_ffa";
+}
+
+static UIListBox *PA_MP_FindList(const char *name)
+{
+    UIWidget *widget = name ? uWinMan.FindWidget(name) : NULL;
+    return widget && widget->isSubclassOf(UIListBox) ? static_cast<UIListBox *>(widget) : NULL;
+}
+
+// Write a rotation list widget back to its cvar (dm/ prefix kept).
+static void PA_MP_StoreRotation(UIListBox *rotation)
+{
+    str stored;
+    int i;
+
+    for (i = 1; i <= rotation->getNumItems(); i++) {
+        str text = rotation->getItemText(i);
+
+        if (!strstr(text.c_str(), "/")) {
+            stored += "dm/";
+        }
+        stored += text;
+        stored += " ";
+    }
+    Cvar_Set(PA_MP_RotationCvarName(), stored);
+    Com_Printf("pa_mp_rotation: %s = \"%s\"\n", PA_MP_RotationCvarName(), stored.c_str());
+}
+
+static void PA_MP_PlaceDMMapInRotation_f(void)
+{
+    // Gametype or start map changed on wizard page 2: make sure
+    // the chosen start map is in the rotation (first), seeding
+    // the default all-invasion-maps rotation when empty (the
+    // rotation list widget seeds on show; do it here too so the
+    // cvar is right even if page 5 is skipped via Finish).
+    const char *dmmap = Cvar_VariableString("ui_dmmap");
+    const char *cvar  = PA_MP_RotationCvarName();
+    str         stored;
+
+    if (!*Cvar_VariableString(cvar)) {
+        char **filenames;
+        int    numfiles;
+        int    i;
+
+        filenames = FS_ListFiles("maps/dm/", ".bsp", qfalse, &numfiles);
+        for (i = 0; i < numfiles; i++) {
+            char   mapName[256];
+            size_t len;
+
+            Q_strncpyz(mapName, filenames[i], sizeof(mapName));
+            mapName[strlen(mapName) - 4] = 0;
+            len                          = strlen(mapName);
+            if (len <= 4 || Q_stricmp(mapName + len - 4, "_inv") || !COM_IsMapValid(mapName)) {
+                continue;
+            }
+            stored += "dm/";
+            stored += mapName;
+            stored += " ";
+        }
+        FS_FreeFileList(filenames);
+        Cvar_Set(cvar, stored);
+    }
+
+    if (*dmmap && !strstr(Cvar_VariableString(cvar), dmmap)) {
+        Cvar_Set(cvar, va("%s %s", dmmap, Cvar_VariableString(cvar)));
+    }
+    Com_Printf("placedmmapinrotation: %s = \"%s\"\n", cvar, Cvar_VariableString(cvar));
+}
+
+static void PA_MP_AddToRotation_f(void)
+{
+    UIListBox *maps     = PA_MP_FindList(Cmd_Argv(1));
+    UIListBox *rotation = PA_MP_FindList(Cmd_Argv(2));
+    int        item     = maps ? maps->getCurrentItem() : 0;
+    int        i;
+
+    if (!maps || !rotation || !item) {
+        Com_Printf("addtorotation: select a map first\n");
+        return;
+    }
+    for (i = 1; i <= rotation->getNumItems(); i++) {
+        if (!Q_stricmp(rotation->getItemText(i).c_str(), va("dm/%s", maps->getItemText(item).c_str()))) {
+            Com_Printf("addtorotation: %s already in rotation\n", maps->getItemText(item).c_str());
+            return;
+        }
+    }
+    rotation->AddItem(va("dm/%s", maps->getItemText(item).c_str()), NULL);
+    rotation->setCurrentItem(rotation->getNumItems());
+    PA_MP_StoreRotation(rotation);
+}
+
+static void PA_MP_RemoveFromRotation_f(void)
+{
+    UIListBox *rotation = PA_MP_FindList(Cmd_Argv(1));
+    int        item     = rotation ? rotation->getCurrentItem() : 0;
+
+    if (!rotation || !item) {
+        Com_Printf("removefromrotation: select a rotation entry first\n");
+        return;
+    }
+    rotation->DeleteItem(item);
+    if (rotation->getNumItems()) {
+        rotation->setCurrentItem(item <= rotation->getNumItems() ? item : rotation->getNumItems());
+    }
+    PA_MP_StoreRotation(rotation);
+}
+
+static void PA_MP_MoveInRotation_f(int direction)
+{
+    UIListBox *rotation = PA_MP_FindList(Cmd_Argv(1));
+    int        item     = rotation ? rotation->getCurrentItem() : 0;
+    int        other    = item + direction;
+    str        text;
+
+    if (!rotation || !item || other < 1 || other > rotation->getNumItems()) {
+        return;
+    }
+    text = rotation->getItemText(item);
+    rotation->DeleteItem(item);
+    rotation->InsertItem(text, other);
+    rotation->setCurrentItem(other);
+    PA_MP_StoreRotation(rotation);
+}
+
+static void PA_MP_MoveUpInRotation_f(void)
+{
+    PA_MP_MoveInRotation_f(-1);
+}
+
+static void PA_MP_MoveDownInRotation_f(void)
+{
+    PA_MP_MoveInRotation_f(1);
+}
+
+static void PA_MP_AssembleMapList_f(void)
+{
+    // assemblemaplist <rotation> [gametypelist]: publish the
+    // rotation as sv_maplist, first entry becomes the start map.
+    UIListBox *rotation = PA_MP_FindList(Cmd_Argv(1));
+
+    if (rotation && rotation->getNumItems()) {
+        PA_MP_StoreRotation(rotation);
+    }
+    PA_MP_PlaceDMMapInRotation_f();
+    Cvar_Set("sv_maplist", Cvar_VariableString(PA_MP_RotationCvarName()));
+    if (*Cvar_VariableString("sv_maplist")) {
+        char first[256];
+
+        Q_strncpyz(first, Cvar_VariableString("sv_maplist"), sizeof(first));
+        strtok(first, " ");
+        Cvar_Set("ui_dmmap", first);
+    }
+    Com_Printf(
+        "assemblemaplist: sv_maplist = \"%s\", start %s, gametype %d\n",
+        Cvar_VariableString("sv_maplist"),
+        Cvar_VariableString("ui_dmmap"),
+        Cvar_VariableIntegerValue("ui_gametype")
+    );
+}
+
+static void PA_MP_AddGametypeToRotation_f(void)
+{
+    // Advanced rotation: stamp the selected gametype onto the
+    // parallel gametype list at the rotation's current entry.
+    UIListBox *types = PA_MP_FindList(Cmd_Argv(1));
+    int        gametype = Cvar_VariableIntegerValue("ui_gametype");
+    str        stored;
+    int        i;
+
+    if (types) {
+        int item = types->getCurrentItem();
+
+        if (item >= 1 && item <= types->getNumItems()) {
+            types->DeleteItem(item);
+            types->InsertItem(gametype == 6 ? "Invader" : gametype == 2 ? "Team DM" : "Free For All", item);
+            types->setCurrentItem(item);
+        }
+        for (i = 1; i <= types->getNumItems(); i++) {
+            str text = types->getItemText(i);
+            stored += !Q_stricmp(text.c_str(), "Invader") ? "6 " : !Q_stricmp(text.c_str(), "Team DM") ? "2 " : "1 ";
+        }
+        Cvar_Set("ui_rotation_gametypes", stored);
+    }
+    Com_Printf("addgametypetorotation: gametype %d\n", gametype);
+}
+
+static void PA_MP_SetGameMode_f(void)
+{
+    // ui_setgamemode <invader|teamdeathmatch|freeforall> <list>:
+    // advanced-rotation radio buttons. Also keeps the wizard
+    // filter in step so page 5 lists the same rotation.
+    const char *mode = Cmd_Argv(1);
+    int         gametype;
+    const char *filter;
+
+    if (!Q_stricmp(mode, "invader")) {
+        gametype = 6;
+        filter   = "inv";
+    } else if (!Q_stricmp(mode, "teamdeathmatch")) {
+        gametype = 2;
+        filter   = "team";
+    } else {
+        gametype = 1;
+        filter   = "ffa";
+    }
+    Cvar_SetValue("ui_gametype", gametype);
+    Cvar_Set("g_maprotation_filter", filter);
+    PA_MP_PlaceDMMapInRotation_f();
+    Com_Printf("ui_setgamemode: %s (ui_gametype %d, filter %s)\n", mode, gametype, filter);
+}
+
+/*
+====================
+Server-setup selections (wizard + advanced)
+
+Every pulldown/checkbox/slider/field on the create screens binds
+a ui_* cvar. Without registered defaults those cvars were empty:
+value labels beside the pulldowns drew blank, restriction sliders
+sat at 0, and Start clamped maxclients to 1. Register the retail
+defaults (archived, so a user's picks persist) and implement the
+remaining stuffed commands the screens use.
+====================
+*/
+static void PA_MP_ServerDefaults(void)
+{
+    static const struct {
+        const char *name;
+        const char *value;
+    } defaults[] = {
+        {"ui_maxclients", "16"},          {"ui_timelimit", "0"},
+        {"ui_numbots", "0"},
+        {"ui_fraglimit", "0"},            {"ui_gametype", "6"},
+        {"ui_dmmap", "dm/mp_airfield_inv"}, {"g_maprotation_filter", "inv"},
+        {"ui_dedicated", "0"},            {"ui_teamdamage", "0"},
+        {"ui_teamautobalance", "0"},      {"ui_voting", "1"},
+        {"ui_votemajority", "51"},        {"ui_mutespectators", "0"},
+        {"ui_use_all_skins", "0"},        {"ui_healthdrop", "0"},
+        {"ui_effectscontroller", "0"},    {"ui_stattracking", "0"},
+        {"ui_stat_tracking", "0"},        {"sv_communitypublic", "0"},
+        {"ui_pure", "0"},
+        {"ui_direct_download", "0"},      {"ui_welcomemessage", ""},
+        {"ui_ablegroupname", "Allies"},   {"ui_bakergroupname", "Axis"},
+        {"ui_spawnmultiple", "-1"},       {"ui_warmup_interval", "0"},
+        {"ui_spawnadvancementdelay", "0"}, {"ui_nodamage", "0"},
+        {"ui_team_spawn_interval", "0"},  {"ui_inactivespectate", "0"},
+        {"ui_inactivekick", "0"},         {"ui_teamkillwarning", "0"},
+        {"ui_teamkillkick", "0"},         {"ui_kickduration", "0"},
+        {"ui_noclasses", "0"},            {"ui_percent_soldier", "100"},
+        {"ui_percent_medic", "100"},      {"ui_percent_demolitions", "100"},
+        {"ui_percent_munitions", "100"},  {"ui_percent_closerange", "100"},
+        {"ui_percent_rifle", "100"},      {"ui_percent_smg", "100"},
+        {"ui_percent_machinegun", "100"}, {"ui_percent_sniperrifle", "100"},
+        {"ui_pingrestrict", "0"},         {"ui_minteambonus", "0"},
+        {"ui_maxteambonus", "0"},         {"ui_minkills", "0"},
+        {"ui_maxkills", "0"},             {"ui_mintimeonline", "0"},
+        {"ui_maxtimeonline", "0"},        {"ui_kickrestrict", "0"},
+        {NULL, NULL}
+    };
+    int i;
+
+    for (i = 0; defaults[i].name; i++) {
+        Cvar_Get(defaults[i].name, defaults[i].value, CVAR_ARCHIVE);
+    }
+}
+
+// verify_class_restrictions / verify_weapon_restrictions <cvar>
+// [value]: restriction sliders stuff this on every change; keep
+// the percentage in range.
+static void PA_MP_VerifyRestrictions_f(void)
+{
+    const char *cvar = Cmd_Argv(1);
+    int         value;
+
+    if (!*cvar) {
+        return;
+    }
+    value = Cmd_Argc() > 2 ? atoi(Cmd_Argv(2)) : Cvar_VariableIntegerValue(cvar);
+    if (value < 0) {
+        value = 0;
+    } else if (value > 100) {
+        value = 100;
+    }
+    Cvar_SetValue(cvar, value);
+}
+
+static void PA_MP_DefaultRestrictions_f(void)
+{
+    static const char *percents[] = {
+        "ui_percent_soldier", "ui_percent_medic", "ui_percent_demolitions",
+        "ui_percent_munitions", "ui_percent_closerange", "ui_percent_rifle",
+        "ui_percent_smg", "ui_percent_machinegun", "ui_percent_sniperrifle", NULL
+    };
+    int i;
+
+    for (i = 0; percents[i]; i++) {
+        Cvar_SetValue(percents[i], 100);
+    }
+    Cvar_SetValue("ui_noclasses", 0);
+    Cvar_SetValue("ui_pingrestrict", 0);
+    Com_Printf("defaultrestrictions: reset\n");
+}
+
+static void PA_MP_ClearRotationList_f(void)
+{
+    UIListBox *list = PA_MP_FindList(Cmd_Argv(1));
+
+    if (list) {
+        while (list->getNumItems()) {
+            list->DeleteItem(1);
+        }
+    }
+    if (Cmd_Argc() > 1 && strstr(Cmd_Argv(1), "Gametype")) {
+        Cvar_Set("ui_rotation_gametypes", "");
+    } else {
+        Cvar_Set(PA_MP_RotationCvarName(), "");
+    }
+    Com_Printf("clearrotationlist: %s cleared\n", Cmd_Argv(1));
+}
+
+static void PA_MP_DefaultRotation_f(void)
+{
+    // defaultrotation <rotation> <gametypelist>: reseed the
+    // all-invasion-maps rotation and refresh both lists.
+    Cvar_Set(PA_MP_RotationCvarName(), "");
+    PA_MP_PlaceDMMapInRotation_f();
+    Cbuf_AddText("widgetcommand advancedRotation RefreshRotationList\n");
+    Cbuf_AddText("widgetcommand advancedRotationGametype RefreshGametypeRotationList\n");
+    Com_Printf("defaultrotation: reseeded\n");
+}
+
+static void PA_MP_AddLocalizedStringToRotation_f(void)
+{
+    // Swap Teams marker row in the rotation/gametype lists.
+    UIListBox *list = PA_MP_FindList(Cmd_Argv(2));
+
+    if (list) {
+        list->AddItem(strstr(Cmd_Argv(1), "Dashes") ? "-----" : "Swap Teams", NULL);
+        list->setCurrentItem(list->getNumItems());
+    }
+    Com_Printf("addlocalizedstringtorotation: %s\n", Cmd_Argv(1));
+}
+
+static void PA_MP_NoBackend_f(void)
+{
+    // launchbrowser / applymods / ui_switch_*_on: EA services and
+    // the mod-download backend are gone; log instead of
+    // "Unknown command" so the screens stay usable.
+    Com_Printf("%s: not available (EA backend gone)\n", Cmd_Argv(0));
+}
+
+// Advanced Mod Browser widgets: no mod backend, but the screen
+// must render and its radio/checkbox selections must work.
+class UIModInfoBox : public UILabel
+{
+public:
+    CLASS_PROTOTYPE(UIModInfoBox);
+    UIModInfoBox() {}
+    void SetDirectDownload(Event *ev)
+    {
+        Cvar_SetValue("ui_direct_download", ev->GetInteger(1));
+    }
+};
+
+Event EV_ModInfoBox_SetDirectDownload("setdirectdownload", EV_DEFAULT, "i", "mode", "Mod download mode");
+
+CLASS_DECLARATION(UILabel, UIModInfoBox, NULL) {
+    {&EV_ModInfoBox_SetDirectDownload, &UIModInfoBox::SetDirectDownload},
+    {NULL, NULL}
+};
+
+class UIModBrowser : public UIListBox
+{
+public:
+    CLASS_PROTOTYPE(UIModBrowser);
+    UIModBrowser() {}
+    void SetDescBox(Event *ev) {}
+    void RefreshModList(Event *ev) {}
+};
+
+Event EV_ModBrowser_SetDescBox("setdescbox", EV_DEFAULT, "s", "name", "Description box widget");
+Event EV_ModBrowser_Refresh("refreshmodlist", EV_DEFAULT, NULL, NULL, "Refresh mod list");
+
+CLASS_DECLARATION(UIListBox, UIModBrowser, NULL) {
+    {&EV_ModBrowser_SetDescBox, &UIModBrowser::SetDescBox},
+    {&EV_ModBrowser_Refresh,    &UIModBrowser::RefreshModList},
+    {NULL, NULL}
+};
+
 void CL_PA_MP_InitCommands(void)
 {
     // Name-only login page by default; 0 = retail EA login page.
     Cvar_Get("name_only_login", "1", CVAR_ARCHIVE);
+    PA_MP_ServerDefaults();
 
     Cmd_AddCommand("pa_mp_login", PA_MP_Login_f);
     Cmd_AddCommand("swapmenu", PA_MP_SwapMenu_f);
@@ -440,6 +1407,29 @@ void CL_PA_MP_InitCommands(void)
     Cmd_AddCommand("exitMenu", PA_MP_ExitMenu_f);
     Cmd_AddCommand("applySettings", PA_MP_ApplySettings_f);
     Cmd_AddCommand("initDisplayModel", PA_MP_InitDisplayModel_f);
+    Cmd_AddCommand("placedmmapinrotation", PA_MP_PlaceDMMapInRotation_f);
+    Cmd_AddCommand("addtorotation", PA_MP_AddToRotation_f);
+    Cmd_AddCommand("removefromrotation", PA_MP_RemoveFromRotation_f);
+    Cmd_AddCommand("moveupinrotation", PA_MP_MoveUpInRotation_f);
+    Cmd_AddCommand("movedowninrotation", PA_MP_MoveDownInRotation_f);
+    Cmd_AddCommand("assemblemaplist", PA_MP_AssembleMapList_f);
+    Cmd_AddCommand("addgametypetorotation", PA_MP_AddGametypeToRotation_f);
+    Cmd_AddCommand("ui_setgamemode", PA_MP_SetGameMode_f);
     Cmd_AddCommand("defaultServerSettings", PA_MP_DefaultServerSettings_f);
     Cmd_AddCommand("defaultoptions", PA_MP_DefaultServerSettings_f);
+    Cmd_AddCommand("verify_class_restrictions", PA_MP_VerifyRestrictions_f);
+    Cmd_AddCommand("verify_weapon_restrictions", PA_MP_VerifyRestrictions_f);
+    Cmd_AddCommand("defaultrestrictions", PA_MP_DefaultRestrictions_f);
+    Cmd_AddCommand("clearrotationlist", PA_MP_ClearRotationList_f);
+    Cmd_AddCommand("defaultrotation", PA_MP_DefaultRotation_f);
+    Cmd_AddCommand("addlocalizedstringtorotation", PA_MP_AddLocalizedStringToRotation_f);
+    Cmd_AddCommand("launchbrowser", PA_MP_NoBackend_f);
+    Cmd_AddCommand("applymods", PA_MP_NoBackend_f);
+    Cmd_AddCommand("ui_switch_punkbuster_on", PA_MP_NoBackend_f);
+    Cmd_AddCommand("ui_switch_stattracking_on", PA_MP_NoBackend_f);
+
+    // Find Game server browser: LAN + direct IP/bookmarks, master
+    // placeholder, no login (cl_pa_browser.cpp).
+    extern void CL_PA_Browser_InitCommands(void);
+    CL_PA_Browser_InitCommands();
 }

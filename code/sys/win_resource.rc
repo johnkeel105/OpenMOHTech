@@ -60,10 +60,10 @@ END
 #    elif TARGET_GAME == 2
        IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/openmohaab.ico"
 #    else
-       IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/openmohaa.ico"
+       IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/mohtech.ico"
 #    endif
 #  else
-       IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/openmohaa.ico"
+       IDI_ICON1               ICON    DISCARDABLE     "../../misc/windows/mohtech.ico"
 #  endif
 #else
 // MinGW windres resolves relative paths from the build directory,
@@ -81,7 +81,7 @@ END
 
 STRINGTABLE DISCARDABLE 
 BEGIN
-    IDS_STRING1             "OpenMoHAA"
+    IDS_STRING1             "OpenMOHTech"
 END
 
 #ifndef NO_RC_MANIFEST

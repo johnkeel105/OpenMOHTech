@@ -1449,6 +1449,53 @@ void CG_DrawCrosshair()
         }
     }
 
+    /* PA Crosshair Dynamic (ui_crosshair 2, retail SelectionLabel
+       Off/Static/Dynamic): retail arm textures offset from centre
+       by the current spread angle (STAT_PA_SPREAD milliradians,
+       published by the server from the authored .hag accuracy
+       model -- movement lerp + stance + fire bloom), so the gap
+       grows as the shot cone widens.  Static (1) draws the fixed
+       16x16 texture below. */
+    if (shader && ui_crosshair->integer >= 2
+        && cg.snap->ps.stats[STAT_PA_SPREAD] > 0) {
+        qboolean friendly = shader
+            == cgi.R_RegisterShaderNoMip(cg_crosshair_friend->string);
+        qhandle_t armH = cgi.R_RegisterShaderNoMip(friendly
+            ? "textures/hud/crosshair_friendly_horizontal"
+            : "textures/hud/crosshair_horizontal");
+        qhandle_t armV = cgi.R_RegisterShaderNoMip(friendly
+            ? "textures/hud/crosshair_friendly_vertical"
+            : "textures/hud/crosshair_vertical");
+        if (armH && armV) {
+            float cx = cgs.glconfig.vidWidth * 0.5f;
+            float cy = cgs.glconfig.vidHeight * 0.5f;
+            float aw = cgi.R_GetShaderWidth(armH) * cgs.uiHiResScale[0];
+            float ah = cgi.R_GetShaderHeight(armH) * cgs.uiHiResScale[1];
+            float vw = cgi.R_GetShaderWidth(armV) * cgs.uiHiResScale[0];
+            float vh = cgi.R_GetShaderHeight(armV) * cgs.uiHiResScale[1];
+            /* angular offset -> pixels at current vertical FOV;
+               half the static inner gap as base so Dynamic sits
+               near Static at rest and expands from there */
+            float fovY = cg.refdef.fov_y > 1 ? cg.refdef.fov_y : 65.0f;
+            float pxPerRad = (cgs.glconfig.vidHeight * 0.5f)
+                             / tan(fovY * (float)M_PI / 360.0f);
+            float gap = 2.5f * cgs.uiHiResScale[1]
+                        + cg.snap->ps.stats[STAT_PA_SPREAD] * 0.001f * pxPerRad;
+            float maxGap = cgs.glconfig.vidHeight * 0.25f;
+            if (gap > maxGap) gap = maxGap;
+#ifdef __vita__
+            aw *= 2.5f; ah *= 2.5f; vw *= 2.5f; vh *= 2.5f;
+#endif
+            cgi.R_SetColor(NULL);
+            /* right / left (U-flipped) / bottom / top (V-flipped) */
+            cgi.R_DrawStretchPic(cx + gap, cy - ah * 0.5f, aw, ah, 0, 0, 1, 1, armH);
+            cgi.R_DrawStretchPic(cx - gap - aw, cy - ah * 0.5f, aw, ah, 1, 0, 0, 1, armH);
+            cgi.R_DrawStretchPic(cx - vw * 0.5f, cy + gap, vw, vh, 0, 0, 1, 1, armV);
+            cgi.R_DrawStretchPic(cx - vw * 0.5f, cy - gap - vh, vw, vh, 0, 1, 1, 0, armV);
+            return;
+        }
+    }
+
     if (shader) {
         width  = cgi.R_GetShaderWidth(shader) * cgs.uiHiResScale[0];
         height = cgi.R_GetShaderHeight(shader) * cgs.uiHiResScale[1];

@@ -37,6 +37,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "misc.h"
 #include "earthquake.h"
 #include "gravpath.h"
+#include "g_bot.h"
 #include "armor.h"
 #include "inventoryitem.h"
 #include "gibs.h"
@@ -54,6 +55,297 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "portableturret.h"
 #include "fixedturret.h"
 #include "clientvote.h"
+
+
+/* Pacific Assault selectable guns (2026-12-14): retail .hag
+   weapon definitions are TIKI-syntax but their skelmodel/
+   animations are .gr2 (Granny), which the TIKI loader rejects --
+   so no Weapon entity exists on PA maps.  Until .hag skinning
+   lands (characters last), parse the authored DM stats from
+   models/weapons/*.hag at runtime (inventory + arms idle paths
+   in qcommon/pa_weapons.h; data/weapon_mapping.xml is parsed
+   for the record census) and fire them directly.  Renderer
+   draws the bind-pose .gr2 viewmodel per gun (tr_pa_world.c);
+   pa_vm_kick_seq is the recoil bridge, STAT_EQUIPPED_WEAPON
+   (index+1) tells cgame/renderer which gun.  Gate: PA map
+   (.wld companion) + MP + no active Weapon.  Selection: the
+   retail class keys cycle within pistol/rifle/smg/mg/heavy,
+   grenade key cycles melee, next/prev cycle all, and the
+   pa_weapon cvar selects by name substring (listen/test). */
+#include "../qcommon/pa_weapons.h"
+struct PAWeaponDef {
+    char  name[64];
+    char  type[16];
+    char  firetype[16];
+    char  sound[64];
+    float damage, delay, range, spread, knockback;
+    /* retail accuracy model: bulletspread min/max (world-unit
+       offset at bulletrange, max at top movement speed),
+       crouch/prone variants, firespreadmult add/falloff/cap/
+       maxtime.  spread above mirrors spreadMin for logging. */
+    float spreadMin, spreadMax, crouchMin, crouchMax, proneMin, proneMax;
+    float fireAdd, fireFalloff, fireCap, fireTimeCap;
+    int   clipsize, startammo, semiauto, bulletcount;
+    int   cantpartial, tracerfreq;
+    bool  ok;
+};
+static PAWeaponDef pa_defs[PA_NUM_WEAPONS];
+static bool        pa_defsParsed = false;
+
+static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth);
+static void PA_ParseHagFile(const char *path, PAWeaponDef *d, int depth)
+{
+    char *buf = NULL;
+    if (depth > 3 || gi.FS_ReadFile(path, (void **)&buf, qtrue) == -1 || !buf) {
+        return;
+    }
+    PA_ParseHagText(buf, d, depth);
+    gi.FS_FreeFile(buf);
+}
+/* dm value wins over sp over unprefixed: track rank per field */
+struct PAFieldRank { int damage, delay, range, spread, crouch, prone, fire, startammo, bulletcount; };
+static PAFieldRank pa_rank;
+static int PA_ModeRank(const char *mode)
+{
+    if (!mode) return 1;
+    if (!Q_stricmp(mode, "dm")) return 3;
+    if (!Q_stricmp(mode, "sp")) return 2;
+    return 0; /* realism/dmrealism/sprealism: ignore */
+}
+static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
+{
+    const char *p = text;
+    while (*p) {
+        char line[512];
+        int  n = 0;
+        while (p[n] && p[n] != '\n' && n < (int)sizeof(line) - 1) n++;
+        memcpy(line, p, n);
+        line[n] = 0;
+        p += n + (p[n] == '\n' ? 1 : 0);
+        char *comment = strstr(line, "//");
+        if (comment) *comment = 0;
+        char tok[8][96];
+        int  nt = 0;
+        const char *q = line;
+        while (*q && nt < 8) {
+            while (*q == ' ' || *q == '\t' || *q == '\r') q++;
+            if (!*q) break;
+            int t = 0;
+            if (*q == '"') {
+                q++;
+                while (*q && *q != '"' && t < 95) tok[nt][t++] = *q++;
+                if (*q == '"') q++;
+            } else {
+                while (*q && *q != ' ' && *q != '\t' && *q != '\r' && t < 95) tok[nt][t++] = *q++;
+            }
+            tok[nt][t] = 0;
+            nt++;
+        }
+        if (!nt) continue;
+        if (!Q_stricmp(tok[0], "$include") && nt > 1) {
+            PA_ParseHagFile(tok[1], d, depth + 1);
+            continue;
+        }
+        if (!Q_stricmp(tok[0], "entry") && nt > 2
+            && (!Q_stricmp(tok[1], "sound") || !Q_stricmp(tok[1], "soundnostomp"))) {
+            /* prefer *_snd_fire, else first fire/loop alias */
+            if (strstr(tok[2], "_snd_fire") || !d->sound[0]) {
+                Q_strncpyz(d->sound, tok[2], sizeof(d->sound));
+            }
+            continue;
+        }
+        int         base = 0;
+        const char *mode = NULL;
+        if (nt > 1 && (!Q_stricmp(tok[0], "dm") || !Q_stricmp(tok[0], "sp")
+                       || !Q_stricmp(tok[0], "realism") || !Q_stricmp(tok[0], "dmrealism")
+                       || !Q_stricmp(tok[0], "sprealism"))) {
+            mode = tok[0];
+            base = 1;
+        }
+        if (base >= nt) continue;
+        const char *key = tok[base];
+        const char *val = base + 1 < nt ? tok[base + 1] : "1";
+        if (!Q_stricmp(key, "secondary")) continue;
+        int rank = PA_ModeRank(mode);
+        if (!rank && mode) continue;
+        if (!mode && !Q_stricmp(key, "name")) Q_strncpyz(d->name, val, sizeof(d->name));
+        else if (!mode && !Q_stricmp(key, "weapontype")) Q_strncpyz(d->type, val, sizeof(d->type));
+        else if (!mode && !Q_stricmp(key, "firetype")) Q_strncpyz(d->firetype, val, sizeof(d->firetype));
+        else if (!mode && !Q_stricmp(key, "clipsize")) d->clipsize = atoi(val);
+        else if (!mode && !Q_stricmp(key, "semiauto")) d->semiauto = atoi(val) ? 1 : 0;
+        else if (!mode && !Q_stricmp(key, "cantpartialreload")) d->cantpartial = atoi(val) ? 1 : 0;
+        else if (!Q_stricmp(key, "bulletdamage") && rank >= pa_rank.damage) { pa_rank.damage = rank; d->damage = atof(val); }
+        else if (!Q_stricmp(key, "firedelay") && rank >= pa_rank.delay) { pa_rank.delay = rank; d->delay = atof(val); }
+        else if (!Q_stricmp(key, "bulletrange") && rank >= pa_rank.range) { pa_rank.range = rank; d->range = atof(val); }
+        else if (!Q_stricmp(key, "bulletspread") && rank >= pa_rank.spread) {
+            pa_rank.spread = rank;
+            d->spread = d->spreadMin = atof(val);
+            d->spreadMax = nt > base + 3 ? atof(tok[base + 3]) : d->spreadMin;
+        }
+        else if (!Q_stricmp(key, "crouchbulletspread") && rank >= pa_rank.crouch) {
+            pa_rank.crouch = rank;
+            d->crouchMin = atof(val);
+            d->crouchMax = nt > base + 3 ? atof(tok[base + 3]) : d->crouchMin;
+        }
+        else if (!Q_stricmp(key, "pronebulletspread") && rank >= pa_rank.prone) {
+            pa_rank.prone = rank;
+            d->proneMin = atof(val);
+            d->proneMax = nt > base + 3 ? atof(tok[base + 3]) : d->proneMin;
+        }
+        else if (!Q_stricmp(key, "firespreadmult") && rank >= pa_rank.fire) {
+            pa_rank.fire = rank;
+            d->fireAdd     = atof(val);
+            d->fireFalloff = nt > base + 2 ? atof(tok[base + 2]) : 0;
+            d->fireCap     = nt > base + 3 ? atof(tok[base + 3]) : 0;
+            d->fireTimeCap = nt > base + 4 ? atof(tok[base + 4]) : 0;
+        }
+        else if (!Q_stricmp(key, "startammo") && rank >= pa_rank.startammo) { pa_rank.startammo = rank; d->startammo = atoi(val); }
+        else if (!Q_stricmp(key, "bulletcount") && rank >= pa_rank.bulletcount) { pa_rank.bulletcount = rank; d->bulletcount = atoi(val); }
+        else if (!Q_stricmp(key, "bulletknockback")) d->knockback = atof(val);
+        else if (!Q_stricmp(key, "tracerfrequency")) d->tracerfreq = atoi(val);
+    }
+}
+static void PA_ParseWeaponDefs()
+{
+    if (pa_defsParsed) return;
+    pa_defsParsed = true;
+    /* weapon_mapping.xml census: 38 WeaponRecords expected */
+    {
+        char *buf = NULL;
+        int   records = 0;
+        if (gi.FS_ReadFile("data/weapon_mapping.xml", (void **)&buf, qtrue) != -1 && buf) {
+            const char *p = buf;
+            while ((p = strstr(p, "class=\"WeaponRecord\"")) != NULL) { records++; p++; }
+            gi.FS_FreeFile(buf);
+        }
+        gi.Printf("PA_Weapons: weapon_mapping.xml %i records, %i selectable guns\n",
+                   records, PA_NUM_WEAPONS);
+    }
+    for (int i = 0; i < PA_NUM_WEAPONS; i++) {
+        PAWeaponDef &d = pa_defs[i];
+        memset(&d, 0, sizeof(d));
+        memset(&pa_rank, 0, sizeof(pa_rank));
+        d.bulletcount = 1;
+        d.knockback   = 25.0f;
+        char path[MAX_QPATH];
+        Com_sprintf(path, sizeof(path), "models/weapons/%s", pa_weapons[i].hag);
+        PA_ParseHagFile(path, &d, 0);
+        d.ok = d.damage > 0 && d.delay > 0;
+        gi.Printf("PA_WeaponDef[%i] %s (%s/%s) dmg=%.0f delay=%.3f clip=%i "
+                   "start=%i semi=%i spread=%.0f-%.0f range=%.0f pellets=%i snd=%s%s\n",
+                   i, d.name, d.type, d.firetype, d.damage, d.delay, d.clipsize,
+                   d.startammo, d.semiauto, d.spreadMin, d.spreadMax, d.range, d.bulletcount,
+                   d.sound, d.ok ? "" : " [PARSE FAIL]");
+    }
+}
+struct PAWeaponState {
+    int   cur;
+    int   clip[PA_NUM_WEAPONS];
+    int   reserve[PA_NUM_WEAPONS];
+    bool  init[PA_NUM_WEAPONS];
+    float nextFire;
+    float reloadDone;
+    float fireUntil; /* EF_PA_FIRING held until this level.time */
+    float fireMult;      /* firespreadmult accumulator */
+    float fireMultTime;  /* last decay update */
+    float lastShotTime;
+    bool  initAll;
+};
+static PAWeaponState pa_weap[64];
+static bool PA_IsPacificMap()
+{
+    static char cachedMap[64] = "";
+    static bool cached = false;
+    if (Q_stricmp(cachedMap, level.mapname.c_str())) {
+        char wldPath[MAX_QPATH];
+        Q_strncpyz(cachedMap, level.mapname.c_str(), sizeof(cachedMap));
+        Com_sprintf(wldPath, sizeof(wldPath), "maps/%s.wld", cachedMap);
+        cached = gi.FS_ReadFile(wldPath, NULL, qtrue) != -1;
+    }
+    return cached;
+}
+static PAWeaponState &PA_WeapState(int entnum)
+{
+    PA_ParseWeaponDefs();
+    PAWeaponState &st = pa_weap[entnum & 63];
+    if (!st.initAll) {
+        st.initAll    = true;
+        st.cur        = PA_DEFAULT_WEAPON;
+        st.nextFire   = 0;
+        st.reloadDone = 0;
+        st.fireUntil  = 0;
+        st.fireMult   = 0;
+        st.fireMultTime = 0;
+        st.lastShotTime = -100;
+    }
+    return st;
+}
+static void PA_InitWeaponAmmo(PAWeaponState &st, int idx)
+{
+    if (st.init[idx]) return;
+    st.init[idx] = true;
+    const PAWeaponDef &d = pa_defs[idx];
+    st.clip[idx]    = d.clipsize > 0 ? (d.startammo < d.clipsize ? d.startammo : d.clipsize) : 0;
+    st.reserve[idx] = d.startammo - st.clip[idx];
+    if (st.reserve[idx] < 0) st.reserve[idx] = 0;
+}
+static void PA_SelectWeapon(PAWeaponState &st, int idx, const char *why)
+{
+    if (idx < 0 || idx >= PA_NUM_WEAPONS || !pa_defs[idx].ok) return;
+    st.cur        = idx;
+    st.reloadDone = 0;
+    st.fireMult   = 0;
+    PA_InitWeaponAmmo(st, idx);
+    gi.Printf("PA_Weapon: select [%i] %s (%s) clip=%i reserve=%i\n",
+               idx, pa_defs[idx].name, why, st.clip[idx], st.reserve[idx]);
+}
+static void PA_CycleWeapon(PAWeaponState &st, const char *type, int dir)
+{
+    for (int step = 1; step <= PA_NUM_WEAPONS; step++) {
+        int idx = (st.cur + dir * step) % PA_NUM_WEAPONS;
+        if (idx < 0) idx += PA_NUM_WEAPONS;
+        if (!pa_defs[idx].ok) continue;
+        if (type && Q_stricmp(pa_defs[idx].type, type)
+            && !(type[0] == 'h' && !Q_stricmp(pa_defs[idx].type, "shotgun"))
+            && !(type[0] == 'm' && type[1] == 'e' && !Q_stricmp(pa_defs[idx].type, "sword"))) {
+            continue;
+        }
+        PA_SelectWeapon(st, idx, type ? type : "cycle");
+        return;
+    }
+}
+
+/* Current authored spread (world units at bulletrange), mirroring
+   Weapon::GetSpreadFactor + firespreadmult: lerp min->max by
+   speed/top-speed, stance selects the spread set, firing adds
+   fireAdd per shot decaying at fireFalloff/s (reset after
+   fireTimeCap without a shot), total scaled by 1+fireMult.
+   Drives both BulletAttack and STAT_PA_SPREAD (dynamic crosshair),
+   so the reticle expansion matches the actual shot cone. */
+static float PA_CurrentSpread(PAWeaponState &st, const PAWeaponDef &d,
+                              float speed, int movePosFlags, float now)
+{
+    if (d.fireAdd != 0) {
+        if (now - st.lastShotTime > d.fireTimeCap) {
+            st.fireMult = 0;
+        } else if (now > st.fireMultTime) {
+            st.fireMult -= (now - st.fireMultTime) * d.fireFalloff;
+            if (st.fireMult < 0) st.fireMult = 0;
+        }
+        st.fireMultTime = now;
+    }
+    float mn = d.spreadMin, mx = d.spreadMax;
+    if ((movePosFlags & MPF_POSITION_PRONE) && d.proneMax > 0) {
+        mn = d.proneMin; mx = d.proneMax;
+    } else if ((movePosFlags & MPF_POSITION_CROUCHING) && d.crouchMax > 0) {
+        mn = d.crouchMin; mx = d.crouchMax;
+    }
+    float factor = sv_runspeed && sv_runspeed->value > 0
+                       ? speed / sv_runspeed->value : 0;
+    if (factor > 1) factor = 1;
+    if (factor < 0) factor = 0;
+    return (mn + (mx - mn) * factor) * (1.0f + st.fireMult);
+}
 
 const Vector power_color(0.0, 1.0, 0.0);
 const Vector acolor(1.0, 1.0, 1.0);
@@ -2521,6 +2813,38 @@ void Player::InitModel(void)
         }
     }
 
+    if (!edict->tiki) {
+        // Pacific Assault: player bodies are .hag/Granny, no .tik
+        // exists in PA data.  Do NOT hideModel(): that sets
+        // SVF_NOCLIENT (solid is still trigger at this point), so
+        // other clients never receive the entity -- bots were
+        // invisible and the hitbox unshootable-looking.  Keep the
+        // entity networked; cgame/renderer draw the bind-pose
+        // .gr2 body from a marker (CG_PA_PlayerBodyMarker), team
+        // from EF_ALLIES/EF_AXIS set here (the normal path below
+        // is unreachable without a tiki).
+        if (g_gametype->integer != GT_SINGLE_PLAYER && IsSpectator()) {
+            hideModel();
+        } else {
+            showModel();
+        }
+        edict->s.eFlags &= ~EF_ANY_TEAM;
+        edict->s.eFlags &= ~EF_PA_FIRING;
+        if (dm_team == TEAM_AXIS) {
+            edict->s.eFlags |= EF_AXIS;
+        } else if (dm_team == TEAM_ALLIES) {
+            edict->s.eFlags |= EF_ALLIES;
+        }
+        /* modelindex 0 entities are dropped from snapshots
+           unless SVF_SENDPVS (sv_snapshot.c) */
+        edict->r.svFlags |= SVF_SENDPVS;
+        /* authored PA hitbox: setsize "-16 -16 0" "16 16 92"
+           in the MP .hag (AA default is 72 tall) */
+        setSize(Vector(-16, -16, 0), Vector(16, 16, 92));
+        G_SetClientConfigString(edict);
+        return;
+    }
+
     SetControllerTag(HEAD_TAG, gi.Tag_NumForName(edict->tiki, "Bip01 Head"));
     SetControllerTag(TORSO_TAG, gi.Tag_NumForName(edict->tiki, "Bip01 Spine2"));
     SetControllerTag(ARMS_TAG, gi.Tag_NumForName(edict->tiki, "Bip01 Spine1"));
@@ -3183,6 +3507,7 @@ void Player::Killed(Event *ev)
 
         PostEvent(EV_Player_DMDeathDrop, 0.1f);
         edict->s.eFlags |= EF_DEAD;
+        edict->s.eFlags &= ~EF_PA_FIRING;
     }
 
     edict->clipmask = MASK_DEADSOLID;
@@ -4881,6 +5206,131 @@ void Player::Think(void)
             }
         } else {
             m_iPlayerSpectating = 0;
+        }
+    }
+
+
+    /* PA selectable-gun fire + selection (see PAWeaponState) */
+    if (g_gametype->integer != GT_SINGLE_PLAYER && !IsSpectator()
+        && !IsDead() && deadflag == DEAD_NO && !GetActiveWeapon(WEAPON_MAIN)
+        && PA_IsPacificMap()) {
+        PAWeaponState &pw = PA_WeapState(entnum);
+        PA_InitWeaponAmmo(pw, pw.cur);
+        /* pa_weapon cvar: select by name substring (listen/test) */
+        {
+            static char lastPaWeapon[64] = "";
+            cvar_t     *sel = gi.Cvar_Get("pa_weapon", "", 0);
+            if (sel->string[0] && Q_stricmp(sel->string, lastPaWeapon)) {
+                Q_strncpyz(lastPaWeapon, sel->string, sizeof(lastPaWeapon));
+                for (int i = 0; i < PA_NUM_WEAPONS; i++) {
+                    if (strstr(pa_defs[i].name, sel->string)
+                        || strstr(pa_weapons[i].hag, sel->string)) {
+                        PA_SelectWeapon(pw, i, "pa_weapon cvar");
+                        break;
+                    }
+                }
+            }
+        }
+        /* retail class keys cycle within class; next/prev all */
+        {
+            unsigned int cmd = G_GetWeaponCommand(server_new_buttons);
+            const char  *type = NULL;
+            int          dir  = 1;
+            switch (cmd) {
+            case WEAPON_COMMAND_USE_PISTOL:  type = "pistol"; break;
+            case WEAPON_COMMAND_USE_RIFLE:   type = "rifle"; break;
+            case WEAPON_COMMAND_USE_SMG:     type = "smg"; break;
+            case WEAPON_COMMAND_USE_MG:      type = "mg"; break;
+            case WEAPON_COMMAND_USE_HEAVY:   type = "heavy"; break;
+            case WEAPON_COMMAND_USE_GRENADE: type = "melee"; break;
+            case WEAPON_COMMAND_USE_NEXT_WEAPON: break;
+            case WEAPON_COMMAND_USE_PREV_WEAPON: dir = -1; break;
+            default: cmd = 0; break;
+            }
+            if (cmd) {
+                PA_CycleWeapon(pw, type, dir);
+                server_new_buttons &= ~G_GetWeaponCommandMask();
+            }
+        }
+        const PAWeaponDef &def = pa_defs[pw.cur];
+        if (pw.reloadDone && level.time >= pw.reloadDone) {
+            int need = def.clipsize - pw.clip[pw.cur];
+            if (need > pw.reserve[pw.cur]) need = pw.reserve[pw.cur];
+            pw.clip[pw.cur] += need;
+            pw.reserve[pw.cur] -= need;
+            pw.reloadDone = 0;
+            gi.Printf("PA_Weapon: %s reloaded clip=%i reserve=%i\n",
+                       def.name, pw.clip[pw.cur], pw.reserve[pw.cur]);
+        }
+        bool wantFire = def.semiauto ? (server_new_buttons & BUTTON_ATTACKLEFT) != 0
+                                     : (buttons & BUTTON_ATTACKLEFT) != 0;
+        if (wantFire && level.time >= pw.nextFire && !pw.reloadDone && def.ok) {
+            pw.nextFire = level.time + def.delay;
+            bool melee  = !Q_stricmp(def.firetype, "melee");
+            if (melee || pw.clip[pw.cur] > 0) {
+                Vector fwd, right, up;
+                if (!melee) pw.clip[pw.cur]--;
+                v_angle.AngleVectors(&fwd, &right, &up);
+                {
+                    float curSpread = PA_CurrentSpread(
+                        pw, def, velocity.length(), m_iMovePosFlags, level.time);
+                    float dealt = BulletAttack(
+                        EyePosition(), EyePosition(), fwd, right, up,
+                        def.range, def.damage, 1, def.knockback, 0, MOD_BULLET,
+                        Vector(curSpread, curSpread, 0), def.bulletcount, this,
+                        def.tracerfreq, NULL, 0, 0, NULL, 0
+                    );
+                    gi.Printf("PA_Weapon: %s fire %s dealt=%.0f clip=%i\n",
+                              client ? client->pers.netname : "?",
+                              def.name, dealt, pw.clip[pw.cur]);
+                    for (int i = 0; i < game.maxclients; i++) {
+                        gentity_t *e = &g_entities[i];
+                        if (e->inuse && e->client && e->entity
+                            && e->entity->IsSubclassOfPlayer()
+                            && e->entity != this) {
+                            Player *other = static_cast<Player *>(e->entity);
+                            gi.Printf("PA_Weapon:   %s health=%.0f dead=%i\n",
+                                      e->client->pers.netname, other->health,
+                                      (int)other->IsDead());
+                        }
+                    }
+                }
+                /* fire-anim trigger for other clients: cgame packs
+                   EF_PA_FIRING into the PA body marker, renderer
+                   plays mrsai_Aim_Shoot (0.367s) while held */
+                pw.fireUntil = level.time + 0.367f;
+                /* firespreadmult: bloom for subsequent shots */
+                pw.lastShotTime = level.time;
+                pw.fireMultTime = level.time;
+                pw.fireMult += def.fireAdd;
+                if (def.fireCap > 0 && pw.fireMult > def.fireCap) {
+                    pw.fireMult = def.fireCap;
+                }
+                if (pw.fireMult < 0) pw.fireMult = 0;
+                if (def.sound[0]) {
+                    Sound(def.sound, CHAN_WEAPON, 1.0f, 300.0f);
+                }
+                {
+                    cvar_t *kick = gi.Cvar_Get("pa_vm_kick_seq", "0", 0);
+                    kick->value += 1.0f;
+                    kick->integer = (int)kick->value;
+                }
+                gi.Printf("PA_Weapon: fire %s clip=%i reserve=%i\n",
+                           def.name, pw.clip[pw.cur], pw.reserve[pw.cur]);
+                if (!melee && pw.clip[pw.cur] == 0 && pw.reserve[pw.cur] > 0) {
+                    pw.reloadDone = level.time + 2.0f;
+                }
+            } else if (pw.reserve[pw.cur] > 0) {
+                pw.reloadDone = level.time + 2.0f;
+                gi.Printf("PA_Weapon: %s empty, reloading\n", def.name);
+            } else {
+                gi.Printf("PA_Weapon: %s dry (no ammo)\n", def.name);
+            }
+        }
+        if (level.time < pw.fireUntil) {
+            edict->s.eFlags |= EF_PA_FIRING;
+        } else {
+            edict->s.eFlags &= ~EF_PA_FIRING;
         }
     }
 
@@ -7575,6 +8025,33 @@ void Player::UpdateStats(void)
         }
     }
 
+
+    /* PA FFA ammo HUD: no Weapon entity, feed stats directly */
+    if (!activeweap && !m_pTurret && g_gametype->integer != GT_SINGLE_PLAYER
+        && PA_IsPacificMap()) {
+        PAWeaponState &pw                  = PA_WeapState(entnum);
+        PA_InitWeaponAmmo(pw, pw.cur);
+        client->ps.stats[STAT_AMMO]        = pw.reserve[pw.cur];
+        client->ps.stats[STAT_MAXAMMO]     = 200;
+        client->ps.stats[STAT_CLIPAMMO]    = pw.clip[pw.cur];
+        client->ps.stats[STAT_MAXCLIPAMMO] = pa_defs[pw.cur].clipsize;
+        client->ps.stats[STAT_EQUIPPED_WEAPON] = pw.cur + 1;
+        /* dynamic crosshair (ui_crosshair 2): current spread as
+           milliradians so cgame can place the arms at the true
+           angular offset for its FOV */
+        {
+            const PAWeaponDef &d = pa_defs[pw.cur];
+            float cur = PA_CurrentSpread(pw, d, velocity.length(),
+                                         m_iMovePosFlags, level.time);
+            client->ps.stats[STAT_PA_SPREAD] =
+                d.range > 0 ? (int)(cur * 1000.0f / d.range + 0.5f) : 0;
+        }
+        /* third-person weapon in hand: skinNum is networked and
+           unused for PA players (no .tik body), so carry the PA
+           weapon index+1 to other clients' body renderer */
+        edict->s.skinNum = pw.cur + 1;
+    }
+
     //
     // set boss health
     //
@@ -7659,7 +8136,14 @@ void Player::UpdateStats(void)
     client->ps.stats[STAT_CROSSHAIR] =
         ((!client->ps.stats[STAT_INZOOM] || client->ps.stats[STAT_INZOOM] > 30)
          && (activeweap && !activeweap->IsSubclassOfInventoryItem() && activeweap->GetUseCrosshair()))
-        || m_pTurret || (m_pVehicle && m_pVehicle->IsSubclassOfVehicleTank());
+        || m_pTurret || (m_pVehicle && m_pVehicle->IsSubclassOfVehicleTank())
+        /* PA FFA: Garand has no Weapon entity (see PAWeaponState),
+           but retail PA ships textures/hud/crosshair.dds and the
+           player is armed -- show the crosshair while alive. */
+        || (!activeweap && !m_pTurret && !IsSpectator() && !IsDead()
+            && deadflag == DEAD_NO
+            && g_gametype->integer != GT_SINGLE_PLAYER
+            && PA_IsPacificMap());
 
     client->ps.stats[STAT_COMPASSNORTH] = ANGLE2SHORT(world->m_fNorth);
 
@@ -9656,7 +10140,9 @@ void Player::Auto_Join_DM_Team(Event *ev)
 
     Event event(EV_Player_JoinDMTeam, 1);
 
-    if (dmManager.GetAutoJoinTeam() == TEAM_AXIS) {
+    teamtype_t autoTeam = dmManager.GetAutoJoinTeam();
+    G_PA_AssignBotName(edict, autoTeam);
+    if (autoTeam == TEAM_AXIS) {
         event.AddString("axis");
     } else {
         event.AddString("allies");

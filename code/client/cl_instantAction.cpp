@@ -90,6 +90,10 @@ UIInstantAction::UIInstantAction()
     doneList[1]     = false;
     serverList[0]   = NULL;
     serverList[1]   = NULL;
+    currentServer   = -1;
+    m_paLan         = false;
+    m_paScanStart   = 0;
+    m_paIndex       = -1;
 
     ReadIniFile();
     EnableServerInfo(false);
@@ -121,10 +125,104 @@ void UIInstantAction::CleanUp()
     }
 }
 
+/*
+====================
+Pacific Assault basic Find Game (Custom Play)
+
+The PA screen's InstantAction widget is named "basicFindIA" and
+its result labels bind ia_*_found cvars. Retail searched the
+GameSpy master behind the EA login; we search the LAN (broadcast
+getinfo) plus the direct-IP field, no login. Filters are the
+screen's own cvars: ia_servername (substring), ia_gametype
+(0 any, 1 Invader, 2 Team DM, 3 Free For All), ia_map,
+ia_maxplayers, ia_ping. Refresh rescans, Find Another cycles to
+the next match, Play joins the found server (or ia_ip if typed).
+====================
+*/
+void UIInstantAction::PA_LanInit()
+{
+    // IP Connect screen (user decision 2026-12-14): no search, no
+    // LAN scan, no results -- the widget only routes the Connect
+    // button to the typed ia_ip address.
+    m_paLan       = true;
+    m_paIndex     = -1;
+    m_paScanStart = cls.realtime;
+    state         = IA_FINISHED;
+    Com_Printf("pa_browser: IP Connect screen (no search, no login)\n");
+}
+
+void UIInstantAction::PA_LanPick(int startIndex)
+{
+    int         wantType = Cvar_VariableIntegerValue("ia_gametype");
+    const char *wantMap  = Cvar_VariableString("ia_map");
+    const char *wantName = Cvar_VariableString("ia_servername");
+    int         maxPlayers = Cvar_VariableIntegerValue("ia_maxplayers");
+    int         maxPing    = Cvar_VariableIntegerValue("ia_ping");
+    int         i;
+
+    // ia_gametype: 1 Invader (g_gametype 6), 2 Team DM (2), 3 FFA (1)
+    wantType = wantType == 1 ? 6 : wantType == 2 ? 2 : wantType == 3 ? 1 : 0;
+
+    for (i = 0; i < cls.numlocalservers; i++) {
+        int                 index = (startIndex + i) % cls.numlocalservers;
+        const serverInfo_t& info  = cls.localServers[index];
+
+        if (wantType && info.gameType != wantType) {
+            continue;
+        }
+        if (wantMap && *wantMap && Q_stricmp(wantMap, "no_preference")
+            && Q_stricmp(wantMap, info.mapName)
+            && Q_stricmp(va("dm/%s", wantMap), info.mapName)) {
+            continue;
+        }
+        if (wantName && *wantName && !strstr(info.hostName, wantName)) {
+            continue;
+        }
+        if (maxPlayers > 0 && info.maxClients > maxPlayers) {
+            continue;
+        }
+        if (maxPing > 0 && info.ping > maxPing) {
+            continue;
+        }
+
+        m_paIndex = index;
+        Cvar_Set("ia_servername_found", info.hostName);
+        Cvar_Set("ia_gametype_found", info.gameTypeString);
+        Cvar_Set("ia_map_found", info.mapName);
+        Cvar_Set("ia_players_found", va("%d / %d", info.clients, info.maxClients));
+        Cvar_Set("ia_ping_found", va("%d", info.ping));
+        Com_Printf(
+            "pa_browser: found LAN server %s (%s, %s) at %s\n",
+            info.hostName,
+            info.mapName,
+            info.gameTypeString,
+            NET_AdrToStringwPort(info.adr)
+        );
+        return;
+    }
+
+    m_paIndex = -1;
+    Cvar_Set("ia_servername_found", "No LAN server found");
+    Cvar_Set("ia_gametype_found", "");
+    Cvar_Set("ia_map_found", "");
+    Cvar_Set("ia_players_found", "");
+    Cvar_Set("ia_ping_found", "");
+}
+
+void UIInstantAction::PA_LanPoll()
+{
+    // IP Connect: nothing to poll.
+}
+
 void UIInstantAction::Init()
 {
     const char *secret_key;
     const char *game_name;
+
+    if (!Q_stricmp(getName(), "basicFindIA")) {
+        PA_LanInit();
+        return;
+    }
 
     static const unsigned int iNumConcurrent = 10;
 
@@ -399,6 +497,19 @@ void UIInstantAction::FindServer()
 
 void UIInstantAction::Connect(Event *ev)
 {
+    if (m_paLan) {
+        const char *ip = Cvar_VariableString("ia_ip");
+
+        if (ip && *ip) {
+            Com_Printf("pa_browser: joining direct IP %s\n", ip);
+            UI_SetReturnMenuToCurrent();
+            CL_Connect(ip, netadrtype_t::NA_UNSPEC);
+        } else {
+            Com_Printf("pa_browser: Connect with no IP entered\n");
+        }
+        return;
+    }
+
     char *gameVer;
     float fGameVer;
     bool  bDiffVersion;
@@ -461,12 +572,28 @@ void UIInstantAction::Connect(Event *ev)
 
 void UIInstantAction::Reject(Event *ev)
 {
+    if (m_paLan) {
+        // IP Connect has no Find Another.
+        return;
+    }
+    if (currentServer < 0 || currentServer >= numFoundServers) {
+        return;
+    }
     servers[currentServer].rejected = 1;
     FindServer();
 }
 
 void UIInstantAction::Draw()
 {
+    if (m_paLan || !Q_stricmp(getName(), "basicFindIA")) {
+        if (state == IA_INITIALIZE) {
+            Init();
+        } else {
+            PA_LanPoll();
+        }
+        return;
+    }
+
     switch (state) {
     case IA_INITIALIZE:
         Init();
@@ -540,6 +667,10 @@ int UIInstantAction::AddServer(GServer server, const ServerGame_t& serverGame)
 
 void UIInstantAction::CancelRefresh(Event *ev)
 {
+    if (m_paLan || !Q_stricmp(getName(), "basicFindIA")) {
+        state = IA_FINISHED;
+        return;
+    }
     state = IA_FINISHED;
     ServerListHalt(serverList[0]);
     ServerListHalt(serverList[1]);

@@ -370,6 +370,25 @@ static void IN_ActivateMouse( qboolean isFullscreen )
 	if (!mouseAvailable || !SDL_WasInit( SDL_INIT_VIDEO ) )
 		return;
 
+#if !defined(__vita__) && !defined(__SWITCH__)
+	/* Alt-tab desync: SDL (Windows especially) drops relative mode and
+	 * grab internally when the window loses focus, but mouseActive can
+	 * stay qtrue if no IN_Frame ran while unfocused/minimized. Then the
+	 * re-apply below is skipped: the OS cursor stays hidden while
+	 * IN_IsCursorActive() is false, so the engine doesn't draw its
+	 * software menu cursor either — no cursor at all until something
+	 * (e.g. ESC) toggles state. Don't trust the cached flag; if SDL's
+	 * actual relative mode doesn't match what we want, re-apply. */
+	if( mouseActive )
+	{
+		qboolean wantRelative = ( isFullscreen || !in_nograb->integer ) ? qtrue : qfalse;
+		if( ( SDL_GetRelativeMouseMode( ) == SDL_TRUE ) != wantRelative )
+			mouseActive = qfalse;
+		else if( wantRelative && !SDL_GetWindowGrab( SDL_window ) )
+			mouseActive = qfalse;
+	}
+#endif
+
 	if( !mouseActive )
 	{
 #if defined(__vita__) || defined(__SWITCH__)
@@ -416,10 +435,13 @@ static void IN_DeactivateMouse( qboolean isFullscreen )
 	if( !SDL_WasInit( SDL_INIT_VIDEO ) )
 		return;
 
-	// Always show the cursor when the mouse is disabled,
-	// but not when fullscreen
-	if( !isFullscreen )
-		SDL_ShowCursor( SDL_TRUE );
+	// Always show the cursor when the mouse is disabled. Fullscreen
+	// included: relative mode hid the OS cursor, and if we alt-tabbed
+	// out it must come back; IN_ActivateMouse re-hides it via relative
+	// mode on return. (SDL_ShowCursor is state-guarded, not a counter,
+	// so calling this every unfocused frame is harmless.)
+	(void)isFullscreen;
+	SDL_ShowCursor( SDL_TRUE );
 
 	if( !mouseAvailable )
 		return;
@@ -1558,8 +1580,20 @@ static void IN_ProcessEvents( void )
 					case SDL_WINDOWEVENT_MINIMIZED:    Cvar_SetValue( "com_minimized", 1 ); break;
 					case SDL_WINDOWEVENT_RESTORED:
 					case SDL_WINDOWEVENT_MAXIMIZED:    Cvar_SetValue( "com_minimized", 0 ); break;
-					case SDL_WINDOWEVENT_FOCUS_LOST:   Cvar_SetValue( "com_unfocused", 1 ); break;
-					case SDL_WINDOWEVENT_FOCUS_GAINED: Cvar_SetValue( "com_unfocused", 0 ); break;
+					case SDL_WINDOWEVENT_FOCUS_LOST:
+						Cvar_SetValue( "com_unfocused", 1 );
+						/* Release grab/relative now and give the OS
+						 * cursor back, even fullscreen (alt-tab). */
+						IN_DeactivateMouse( cls.glconfig.isFullscreen );
+						break;
+					case SDL_WINDOWEVENT_FOCUS_GAINED:
+						Cvar_SetValue( "com_unfocused", 0 );
+						/* SDL may have dropped relative mode/grab
+						 * while unfocused; force IN_ActivateMouse to
+						 * re-apply on the next IN_Frame instead of
+						 * trusting the cached mouseActive flag. */
+						mouseActive = qfalse;
+						break;
 				}
 				break;
 

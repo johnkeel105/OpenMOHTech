@@ -497,7 +497,17 @@ void ScriptMaster::RegisterAliasAndCache(Event *ev)
             gi.GlobalAlias_Add(ev->GetString(1), ev->GetString(2), parameters);
         }
 
-        CacheResource(ev->GetString(2));
+        // OpenMOHTech: on a dedicated server, do not precache every
+        // aliascache sound into the MAX_SOUNDS configstring table.
+        // Pacific Assault ubersound has ~1,178 dm-matching aliascache
+        // lines, which overflowed the 512-slot table and killed the
+        // dedicated server during map precache. Clients parse ubersound
+        // and cache alias sounds locally; the server still registers
+        // the alias above and creates a sound configstring on demand
+        // when a sound is actually played.
+        if (!gi.Cvar_Get("dedicated", "0", 0)->integer) {
+            CacheResource(ev->GetString(2));
+        }
     }
 }
 

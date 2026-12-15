@@ -660,7 +660,7 @@ void UIFAKKServerList::NewServerList(void)
     int         iNumConcurrent;
     const char *secret_key;
     const char *game_name;
-    cvar_t     *pRateCvar = Cvar_Get("rate", "5000", CVAR_ARCHIVE | CVAR_USERINFO);
+    cvar_t     *pRateCvar = Cvar_Get("rate", "30000", CVAR_ARCHIVE | CVAR_USERINFO);
 
     if (pRateCvar->integer > 25000) {
         iNumConcurrent = 15;
@@ -921,6 +921,14 @@ int UIFAKKServerList::ServerCompareFunction(const UIListCtrlItem *i1, const UILi
 
 void UIFAKKServerList::Draw(void)
 {
+    // Pacific Assault vet screens embed a hidden 0x0 FAKKServerList
+    // ("netgamelist1/2") that the retail ServerBrowser relied on.
+    // Our PA browser (cl_pa_browser.cpp) does its own LAN scan, so
+    // this widget must not auto-query the AA GameSpy master there.
+    if (!Q_stricmpn(getName(), "netgamelist", 11)) {
+        return;
+    }
+
     if (m_serverList[0]) {
         GServerListState listState[2];
 

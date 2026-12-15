@@ -1531,7 +1531,10 @@ UI_OpenConsole
 void UI_OpenConsole(void)
 {
     if (!fakk_console) {
-        return;
+        // Created at UI init only when ui_console/developer was on;
+        // an archived ui_console 0 from an older config must not
+        // leave the console key dead. Create it on first use.
+        fakk_console = getNewConsole();
     }
 
     fakk_console->setShow(true);
@@ -1579,11 +1582,7 @@ UI_ToggleConsole
 */
 void UI_ToggleConsole(void)
 {
-    if (!fakk_console) {
-        return;
-    }
-
-    if (fakk_console->IsVisible()) {
+    if (fakk_console && fakk_console->IsVisible()) {
         UI_CloseConsole();
     } else {
         UI_OpenConsole();
@@ -1716,11 +1715,50 @@ UI_ClearBackground
 */
 void UI_ClearBackground(void)
 {
+    // Loading splash instead of a plain black screen: this is drawn
+    // whenever no menu/scene is up yet (connecting, server loading,
+    // primed), which on Pacific data can be a long stretch before
+    // the game's own loading bar appears. Dark background matching
+    // icon.png, gold indeterminate bar, product name.
+    static fontheader_t *splash_font = NULL;
+    vec4_t bg    = {0.07f, 0.09f, 0.11f, 1.0f};
+    vec4_t track = {0.25f, 0.28f, 0.25f, 1.0f};
+    vec4_t gold  = {0.76f, 0.64f, 0.38f, 1.0f};
+    vec4_t white = {0.92f, 0.90f, 0.85f, 1.0f};
+    float  barW  = uid.vidWidth / 3.0f;
+    float  barH  = uid.vidHeight / 90.0f + 4.0f;
+    float  barX  = (uid.vidWidth - barW) / 2.0f;
+    float  barY  = uid.vidHeight * 0.62f;
+    float  segW  = barW / 3.0f;
+    float  frac  = (cls.realtime % 1800) / 1800.0f;
+    float  segX  = barX + frac * (barW - segW);
+
     re.Set2DWindow(0, 0, uid.vidWidth, uid.vidHeight, 0, uid.vidWidth, uid.vidHeight, 0, -1, 1);
     re.Scissor(0, 0, uid.vidWidth, uid.vidHeight);
-    re.SetColor(g_color_table[0]);
+    re.SetColor(bg);
     re.DrawBox(0, 0, uid.vidWidth, uid.vidHeight);
+    re.SetColor(track);
+    re.DrawBox(barX, barY, barW, barH);
+    re.SetColor(gold);
+    re.DrawBox(segX, barY, segW, barH);
     re.SetColor(NULL);
+
+    if (!splash_font) {
+        splash_font = re.LoadFont("verdana-14");
+    }
+    if (splash_font) {
+        // Aspect-keep uniform scale + pillarbox offset (DrawString
+        // scales positions by vs), matching the menu scaling.
+        float vs[2];
+        vs[0] = vs[1] = uid.vidWidth / 640.0f < uid.vidHeight / 480.0f
+            ? uid.vidWidth / 640.0f : uid.vidHeight / 480.0f;
+        const float ox = 0.5f * (uid.vidWidth - 640.0f * vs[0]) / vs[0];
+        const float oy = 0.5f * (uid.vidHeight - 480.0f * vs[1]) / vs[1];
+        re.SetColor(white);
+        re.DrawString(splash_font, "OpenMOHTech", 272 + ox, 205 + oy, -1, vs);
+        re.DrawString(splash_font, "Loading...", 288 + ox, 228 + oy, -1, vs);
+        re.SetColor(NULL);
+    }
 }
 
 /*
@@ -1820,6 +1858,29 @@ Updates the UI.
 */
 static void UI_PA_PollShellCvars(void);
 
+/*
+====================
+UI_PA_IsShellMap
+
+Pacific Assault shell maps (shell_start and the campaign-stage
+variants) are the main menu: the root menu is drawn over the live
+scene and there is no gameplay HUD. Retail shows shell_mainmenu
+from its shell scripts; nothing in the absorbed AA flow pushes it
+on devmap, so UI_PA_PollShellCvars does (once per shell entry).
+====================
+*/
+static qboolean UI_PA_IsShellMap(void)
+{
+    const char *base;
+
+    if (clc.state != CA_ACTIVE || !menuManager.FindMenu("shell_mainmenu")) {
+        return qfalse;
+    }
+
+    base = COM_SkipPath(cl.mapname);
+    return Q_stricmpn(base, "shell_", 6) == 0 ? qtrue : qfalse;
+}
+
 void UI_Update(void)
 {
     Menu    *currentMenu;
@@ -1839,7 +1900,7 @@ void UI_Update(void)
         frame = uWinMan.getFrame();
         view3d->Display(frame, 1.0);
 
-        if (ui_hud && !view3d->LetterboxActive()) {
+        if (ui_hud && !view3d->LetterboxActive() && !UI_PA_IsShellMap()) {
             // draw the health hud
             if (hud_health) {
                 hud_health->ForceShow();
@@ -1972,9 +2033,12 @@ void UI_Update(void)
         }
     }
 
-    // Hide the HUD when necessary
+    // Hide the HUD when necessary. Pacific shell maps are the main
+    // menu, not gameplay: no compass/health/weapons HUD there, even
+    // though shell_mainmenu itself is not a fullscreen menu.
     if (!ui_hud || clc.state != CA_ACTIVE || view3d->LetterboxActive() || (currentMenu && currentMenu->isFullscreen())
-        || server_loading || ((cl.snap.ps.pm_flags & PMF_NO_HUD) || (cl.snap.ps.pm_flags & PMF_INTERMISSION))) {
+        || server_loading || UI_PA_IsShellMap()
+        || ((cl.snap.ps.pm_flags & PMF_NO_HUD) || (cl.snap.ps.pm_flags & PMF_INTERMISSION))) {
         if (crosshairhud) {
             crosshairhud->ForceHide();
         }
@@ -2698,6 +2762,12 @@ void UI_PushMenu(const char *name)
 
     UI_FocusMenuIfExists();
 
+    if (!str::icmp(name, "mp_setup_settings")) {
+        // MP Settings reshaped on show (call sign field space,
+        // Enlist -> Save); entered via pushmenu, not swapmenu.
+        extern void CL_PA_MP_ApplySettings(void);
+        CL_PA_MP_ApplySettings();
+    }
     if (!str::cmp(name, "main")) {
         UI_MainMenuWidgetsUpdate();
     } else if (!str::cmp(name, "dm_main")) {
@@ -3226,6 +3296,9 @@ static void UI_PA_RefreshShellProfile(void)
     // Profile identity, persisted in the config file.
     Cvar_Get("ui_name", "", CVAR_ARCHIVE);
     Cvar_Get("ui_profile_created", "0", CVAR_ARCHIVE);
+    // Uniform menu scale, slightly smaller than authored by
+    // default for modern screens (1 = authored size).
+    Cvar_Get("ui_menu_scale", "0.92", CVAR_ARCHIVE);
     Cvar_Get("ui_Welcome_message", "", 0);
 
     // Statistics values (ui/stats.inc linkcvars). Most are already
@@ -3387,6 +3460,37 @@ static void UI_PA_PollShellCvars(void)
         return;
     }
 
+    // Show the shell root menu on entering a shell map. Retail's
+    // shell scripts do this; the absorbed AA flow only ever pushes
+    // "main" (which Pacific data does not have), so a plain
+    // `devmap shell_start` used to land in the scene with no menu
+    // and the gameplay HUD up. Once per entry: tracked by map name
+    // so popping a submenu back to the root, or the MP screens
+    // pushed over it, never re-pushes. Cleared off shell maps so
+    // re-entering the shell shows the menu again.
+    {
+        static char shellMenuMap[MAX_QPATH];
+
+        if (UI_PA_IsShellMap()) {
+            if (Q_stricmp(shellMenuMap, cl.mapname)) {
+                Menu *current = menuManager.CurrentMenu();
+
+                if (!current) {
+                    Q_strncpyz(shellMenuMap, cl.mapname, sizeof(shellMenuMap));
+                    UI_PA_RefreshShellProfile();
+                    Cvar_SetValue("cv_shell_running", 1);
+                    UI_PushMenu("shell_mainmenu");
+                    Com_Printf("UI: Pacific Assault shell menu shown (%s)\n", cl.mapname);
+                } else if (!Q_stricmp(current->m_name, "shell_mainmenu")) {
+                    Q_strncpyz(shellMenuMap, cl.mapname, sizeof(shellMenuMap));
+                }
+                // Another menu (e.g. loading) is up: retry next frame.
+            }
+        } else if (clc.state != CA_ACTIVE || cl.mapname[0]) {
+            shellMenuMap[0] = 0;
+        }
+    }
+
     mission = Cvar_VariableIntegerValue("shell_next_stats_mission");
     if (mission) {
         Cvar_SetValue("shell_next_stats_mission", 0);
@@ -3433,39 +3537,32 @@ static void UI_PA_PollShellCvars(void)
 
 void UI_ChooseWelcome_f(void)
 {
+    // Simplified MP flow (user, 2026-12-14): Multiplayer from
+    // the shell main menu goes straight to the MP tabs. No
+    // first-time call-sign screen, no login page; the call
+    // sign is editable in MP Settings. A missing profile is
+    // created silently from the player name.
+    const char *name;
+
     UI_PA_RefreshShellProfile();
-    if (Cvar_VariableIntegerValue("ui_profile_created")) {
-        const char *name = Cvar_VariableString("ui_name");
-        Cvar_Set("ui_Welcome_message", va("Welcome back, %s", name && *name ? name : "Marine"));
-        // The MP welcome/setup screens are fullscreen menus, not
-        // shell slot panels: push them like the quit dialog.
-        // pa_mp_login (cl_pa_mp.cpp) shows the login page first:
-        // name-only by default (name_only_login 1), retail EA
-        // login page when name_only_login is 0.
-        // Direct call, not Cbuf: queued text would run after any
-        // commands already buffered behind choosewelcome.
-        {
-            extern void CL_PA_MP_Login(void);
-            CL_PA_MP_Login();
-        }
-        Com_Printf("choosewelcome: existing profile '%s', showing login page\n", name);
-    } else {
-        // First run: create the default profile from the player
-        // name and show the first-time setup (call sign) screen.
-        const char *name = Cvar_VariableString("ui_name");
-        if (!name || !*name) {
-            name = Cvar_VariableString("name");
-        }
-        if (!name || !*name || !Q_stricmpn(name, "UnnamedSoldier", 14)) {
-            name = "UnnamedSoldier";
-        }
-        Cvar_Set("ui_name", name);
-        Cvar_SetValue("ui_profile_created", 1);
-        Cvar_Set("ui_Welcome_message", va("Welcome, %s", name));
-        UI_PA_SaveShellProfile();
-        Cbuf_AddText("pushmenu mp_setup_initial\n");
-        Com_Printf("choosewelcome: created default profile '%s', showing mp_setup_initial\n", name);
+    name = Cvar_VariableString("ui_name");
+    if (!name || !*name) {
+        name = Cvar_VariableString("name");
     }
+    if (!name || !*name || !Q_stricmpn(name, "UnnamedSoldier", 14)) {
+        name = "UnnamedSoldier";
+    }
+    Cvar_Set("ui_name", name);
+    if (!Cvar_VariableIntegerValue("ui_profile_created")) {
+        Cvar_SetValue("ui_profile_created", 1);
+        UI_PA_SaveShellProfile();
+    }
+    Cvar_Set("ui_Welcome_message", va("Welcome, %s", name));
+    {
+        extern void CL_PA_MP_Enter(void);
+        CL_PA_MP_Enter();
+    }
+    Com_Printf("choosewelcome: straight to MP tabs, call sign '%s'\n", name);
 }
 
 void UI_SetUIName_f(void)
@@ -3683,6 +3780,23 @@ void UI_MenuEscape(const char *name)
         return;
     }
 
+    // Pacific shell: the root menu IS the game state. ESC must not
+    // pop it into a menu-less HUD view, and with no menu up it
+    // re-shows the shell root instead of the AA "main" menu, which
+    // Pacific data does not have. Submenus/MP screens pushed over
+    // the root still pop normally, back to the root.
+    if (UI_PA_IsShellMap()) {
+        Menu *current = menuManager.CurrentMenu();
+
+        if (!current) {
+            UI_PushMenu("shell_mainmenu");
+        } else if (Q_stricmp(current->m_name, "shell_mainmenu")) {
+            menuManager.PopMenu(qtrue);
+        }
+        UI_FocusMenuIfExists();
+        return;
+    }
+
     if (menuManager.CurrentMenu()) {
         menuManager.PopMenu(qtrue);
     } else if (!Q_stricmp(name, "main") && clc.state > CA_PRIMED && cg_gametype->integer > 0) {
@@ -3890,6 +4004,14 @@ void UI_StartDMMap_f(void)
                 pszMapListCvar = Cmd_Argv(3);
             }
         }
+    } else if (Cvar_VariableIntegerValue("ui_gametype")) {
+        // Pacific Assault create wizard/advanced Finish buttons
+        // stuff plain "ui_startdmmap"; the mode selected on
+        // wizard page 2 / advanced rotation lives in ui_gametype
+        // (1 Free For All, 2 Team Death Match, 6 Invasion).
+        // Without this every PA server started as FFA.
+        iGameType         = Cvar_VariableIntegerValue("ui_gametype");
+        pszGameTypeString = iGameType == 6 ? "Invasion" : iGameType == 2 ? "Team Death Match" : "Free-For-All";
     }
 
     pszMapName = CvarGetForUI("ui_dmmap", "");
@@ -3983,6 +4105,33 @@ void UI_StartDMMap_f(void)
 
     Cvar_Set("ui_hostname", szHostName);
 
+    // Pacific Assault Create wizard bots row (ui_numbots, archived):
+    // 0 = no bots, N = N bots, -1 = fill the server. Translate to
+    // the bot cvars before the map loads (sv_maxbots is latched).
+    // Fill mode uses sv_minPlayers so bots backfill empty slots as
+    // humans join/leave; count mode pins sv_numbots. PA maps only,
+    // so AA console-set bot cvars are never clobbered.
+    int iNumBots    = Cvar_VariableIntegerValue("sv_numbots");
+    int iMaxBots    = Cvar_VariableIntegerValue("sv_maxbots");
+    int iMinPlayers = Cvar_VariableIntegerValue("sv_minPlayers");
+    if (strstr(pszMapName, "_inv") || strstr(pszMapName, "_INV")) {
+        int uiNumBots = Cvar_VariableIntegerValue("ui_numbots");
+
+        iNumBots = iMaxBots = iMinPlayers = 0;
+
+        if (uiNumBots < 0) {
+            iMinPlayers = iMaxClients;
+            iMaxBots    = iMaxClients;
+        } else if (uiNumBots > 0) {
+            iNumBots = uiNumBots > 32 ? 32 : uiNumBots;
+            iMaxBots = iNumBots;
+        }
+        Com_Printf(
+            "ui_startdmmap: ui_numbots %d -> sv_numbots %d sv_maxbots %d sv_minPlayers %d\n",
+            uiNumBots, iNumBots, iMaxBots, iMinPlayers
+        );
+    }
+
     Cbuf_AddText(
         va("set dedicated %i;"
            "set sv_maxclients %i;"
@@ -3996,6 +4145,9 @@ void UI_StartDMMap_f(void)
            "set g_inactivekick %i;"
            "set sv_maplist \"%s\";"
            "set sv_hostname \"%s\";"
+           "set sv_numbots %i;"
+           "set sv_maxbots %i;"
+           "set sv_minPlayers %i;"
            "set cheats 0;"
            "wait;"
            "map \"%s\"\n",
@@ -4011,6 +4163,9 @@ void UI_StartDMMap_f(void)
            iInactiveKick,
            pszMapListString,
            szHostName,
+           iNumBots,
+           iMaxBots,
+           iMinPlayers,
            pszMapName)
     );
 }
@@ -4711,7 +4866,10 @@ void UI_ServerLoaded(void)
     pCurrentMenu = menuManager.CurrentMenu();
 
     if (pCurrentMenu != ui_pLoadingMenu || !pCurrentMenu->GetNamedWidget("continuebutton") || !com_sv_running->integer
-        || pMaxClients->integer > 1) {
+        || pMaxClients->integer > 1
+        // Multiplayer (incl. PA DM/FFA on invasion maps) never waits
+        // on the single-player CONTINUE/START GAME button.
+        || (g_gametype && g_gametype->integer != GT_SINGLE_PLAYER)) {
         UI_FinishLoadingScreen_f();
         return;
     }
@@ -5060,11 +5218,65 @@ static bool isMissionLogVisible;
 
 /*
 ====================
+UI_PA_ScoreboardMenu
+
+Pacific Assault scoreboards are retail menus (dm/tdm/inv_scoreboard.urc
+in pak5) with a Scoreboard listing widget, titlebar/team cvars and a
+background shader. The cgame still asks for the Allied Assault menu
+names, so translate by gametype when PA data is mounted (the shell
+root menu only exists there) and feed the cvars the .urc labels bind.
+Returns the PA menu name, or NULL for Allied Assault data.
+====================
+*/
+static const char *UI_PA_ScoreboardMenu(void)
+{
+    if (!menuManager.FindMenu("shell_mainmenu")) {
+        UI_ScoreboardSetPacificAssault(false);
+        return NULL;
+    }
+    UI_ScoreboardSetPacificAssault(true);
+
+    const int gametype = Cvar_VariableIntegerValue("g_gametype");
+    const char *menu   = gametype == 2 ? "tdm_scoreboard" : gametype == 6 ? "inv_scoreboard" : "dm_scoreboard";
+    const char *mode   = gametype == 2 ? "Team Deathmatch" : gametype == 6 ? "Invasion" : "Free For All";
+    const char *map    = Cvar_VariableString("mapname");
+
+    Cvar_Set("ui_scoreboard_titlebar", *map ? va("%s - %s", mode, map) : mode);
+    Cvar_Set("ui_scoreboard_message", "");
+    Cvar_Set("com_groupalliesname", Cvar_VariableString("ui_ablegroupname"));
+    Cvar_Set("com_groupaxisname", Cvar_VariableString("ui_bakergroupname"));
+    if (!*Cvar_VariableString("com_groupalliesname")) {
+        Cvar_Set("com_groupalliesname", "Allies");
+    }
+    if (!*Cvar_VariableString("com_groupaxisname")) {
+        Cvar_Set("com_groupaxisname", "Axis");
+    }
+    // Team totals are filled from the header rows in
+    // UI_SetScoreBoardItem; default to 0 until scores arrive.
+    if (!Cvar_FindVar("ui_ablescore")) {
+        Cvar_Set("ui_ablescore", "0");
+    }
+    if (!Cvar_FindVar("ui_bakerscore")) {
+        Cvar_Set("ui_bakerscore", "0");
+    }
+    Cvar_Set("ui_scoreboard_objective", "");
+    // Invasion objective text/icon have no objective source yet;
+    // keep the authored row populated rather than blank/broken.
+    Cvar_Set("ui_scoreboard_team_icon", "textures/hud/scoreboard_allies");
+    return menu;
+}
+
+/*
+====================
 UI_ShowScoreboard_f
 ====================
 */
 void UI_ShowScoreboard_f(const char *pszMenuName)
 {
+    if (const char *paMenu = UI_PA_ScoreboardMenu()) {
+        pszMenuName = paMenu;
+    }
+
     if (pszMenuName) {
         if (scoreboard_menuname.length() && str::icmp(scoreboard_menuname, pszMenuName) && scoreboard_menu) {
             scoreboard_menu->ForceHide();
@@ -5098,7 +5310,9 @@ void UI_ShowScoreboard_f(const char *pszMenuName)
             }
         }
 
-        if (scoreboardlist && !scoreboardlist->IsVisible()) {
+        // Pacific Assault menus carry their own Scoreboard widget;
+        // the hardcoded AA list would draw over the retail art.
+        if (scoreboardlist && !UI_ScoreboardIsPacificAssault() && !scoreboardlist->IsVisible()) {
             scoreboardlist->setShow(true);
         }
     }
@@ -5223,7 +5437,8 @@ void UI_CreateScoreboard(void)
     scoreboard_h = h;
 
     SCR_AdjustFrom640(&x, &y, &w, &h);
-    fColumnScale = uid.vidWidth / 640.0;
+    // Aspect-keep uniform scale, matching SCR_AdjustFrom640 above
+    fColumnScale = uid.vidWidth / 640.0 < uid.vidHeight / 480.0 ? uid.vidWidth / 640.0 : uid.vidHeight / 480.0;
     cge->CG_GetScoreBoardColor(&fR, &fG, &fB, &fA);
     cge->CG_GetScoreBoardFontColor(&fFontR, &fFontG, &fFontB, &fFontA);
 
@@ -5231,13 +5446,24 @@ void UI_CreateScoreboard(void)
     scoreboardlist->setBackgroundColor(UColor(fR, fG, fB, fA), true);
     scoreboardlist->setForegroundColor(UColor(fFontR, fFontG, fFontB, fFontA));
 
-    for (i = 0; i < 8; i++) {
-        pszColumnName = cge->CG_GetColumnName(i, &iColumnWidth);
-        if (!pszColumnName) {
-            break;
-        }
+    {
+        const char *colNames[8];
+        int         colWidths[8];
+        int         numCols = 0;
 
-        scoreboardlist->AddColumn(pszColumnName, i, iColumnWidth * fColumnScale + 0.5, false, false);
+        for (i = 0; i < 8; i++) {
+            pszColumnName = cge->CG_GetColumnName(i, &iColumnWidth);
+            if (!pszColumnName) {
+                break;
+            }
+
+            scoreboardlist->AddColumn(pszColumnName, i, iColumnWidth * fColumnScale + 0.5, false, false);
+            colNames[numCols]  = pszColumnName;
+            colWidths[numCols] = iColumnWidth;
+            numCols++;
+        }
+        // Same columns feed the Pacific Assault Scoreboard widget.
+        UI_ScoreboardSetColumns(colNames, colWidths, numCols);
     }
 
     scoreboard_header = cge->CG_GetScoreBoardDrawHeader();
@@ -5342,6 +5568,25 @@ void UI_SetScoreBoardItem(
             }
 
             pItem->SetTitleItem(bIsHeader);
+
+            // Same row feeds the Pacific Assault Scoreboard widget.
+            {
+                const char *cols[8] = {pszData1, pszData2, pszData3, pszData4,
+                                       pszData5, pszData6, pszData7, pszData8};
+                UI_ScoreboardSetRow(iItemNumber, cols, pTextColor, pBackColor, bIsHeader != qfalse);
+
+                // Team header rows carry the team total in the kills
+                // column; mirror it into the PA titlebar score cvars.
+                if (bIsHeader && UI_ScoreboardIsPacificAssault()) {
+                    const char *title = *pszData1 ? pszData1 : pszData2;
+                    const char *score = *pszData1 ? pszData2 : pszData3;
+                    if (strstr(title, "Allies")) {
+                        Cvar_Set("ui_ablescore", score);
+                    } else if (strstr(title, "Axis")) {
+                        Cvar_Set("ui_bakerscore", score);
+                    }
+                }
+            }
         }
     }
 }
@@ -5353,7 +5598,8 @@ UI_DeleteScoreBoardItems
 */
 void UI_DeleteScoreBoardItems(int iMaxIndex)
 {
-    while (iMaxIndex + 1 <= scoreboardlist->getNumItems()) {
+    UI_ScoreboardDeleteRows(iMaxIndex);
+    while (scoreboardlist && iMaxIndex + 1 <= scoreboardlist->getNumItems()) {
         scoreboardlist->DeleteItem(scoreboardlist->getNumItems());
     }
 }
@@ -5932,6 +6178,51 @@ void CL_ShutdownUI(void)
 
 /*
 ====================
+UI_PA_HideSinglePlayer
+
+DEVIATION (user decision, 2026-12-14): the shell root menu's
+Single Player entry is hidden for now -- campaign gameplay is not
+in yet, Multiplayer is the first item. Both retail SinglePlayer
+buttons (Continue / New Game, same rect, gated by ui_allowContinue)
+are hidden and the remaining entries shift up one 33px slot.
+Retail .urc data is untouched; to restore Single Player, comment
+out the call in CL_InitializeUI below.
+====================
+*/
+static void UI_PA_HideSinglePlayer(Menu *shellRoot)
+{
+    int i;
+
+    for (i = 1; i <= shellRoot->m_itemlist.NumObjects(); i++) {
+        UIWidget *wid  = shellRoot->m_itemlist.ObjectAt(i);
+        const char *name = wid->getName();
+
+        if (!Q_stricmp(name, "SinglePlayer")) {
+            // Disable, not just hide: Menu::ShowMenu re-shows every
+            // enabled widget, which would resurrect Single Player
+            // on top of the shifted-up Multiplayer button.
+            wid->Disable();
+            wid->setShow(false);
+        } else if (!Q_stricmp(name, "Multiplayer") || !Q_stricmp(name, "Options")
+                   || !Q_stricmp(name, "Intelligence") || !Q_stricmp(name, "Quit")) {
+            // Shift up into the vacated Single Player slot. Sent as
+            // a rect event so m_startingpos moves too and the
+            // RealignMenus pass below scales from the new position.
+            UIRect2D frame = wid->getFrame();
+            Event   *ev    = new Event("rect");
+
+            ev->AddFloat(frame.pos.x);
+            ev->AddFloat(frame.pos.y - 33.0f);
+            ev->AddFloat(frame.size.width);
+            ev->AddFloat(frame.size.height);
+            wid->ProcessEvent(ev);
+        }
+    }
+    Com_Printf("UI: Pacific Assault Single Player hidden (deviation), Multiplayer first\n");
+}
+
+/*
+====================
 CL_InitUI
 ====================
 */
@@ -5947,7 +6238,10 @@ void CL_InitializeUI(void)
     ui_minicon         = Cvar_Get("ui_minicon", "0", 1);
     ui_gmbox           = Cvar_Get("ui_gmbox", "1", 1);
     ui_consoleposition = Cvar_Get("ui_consoleposition", "", 1);
-    ui_console         = Cvar_Get("ui_console", "0", 1);
+    // Default on: retail Pacific config sets ui_console 1, and with
+    // the old default 0 the console key did nothing at all in
+    // single-player/shell (no DM chat console to fall back to).
+    ui_console         = Cvar_Get("ui_console", "1", 1);
     ui_crosshair       = Cvar_Get("ui_crosshair", "1", 1);
     ui_weaponsbar      = Cvar_Get("ui_weaponsbar", "1", 1);
     ui_weaponsbartime  = Cvar_Get("ui_weaponsbartime", "2500", 1);
@@ -6202,6 +6496,9 @@ void CL_InitializeUI(void)
                 mainmenu->m_itemlist.NumObjects()
             );
             UI_PA_RefreshShellProfile();
+            // DEVIATION: Single Player hidden, Multiplayer first.
+            // Comment this call out to restore the retail menu.
+            UI_PA_HideSinglePlayer(mainmenu);
         }
     }
 

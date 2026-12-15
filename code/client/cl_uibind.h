@@ -65,6 +65,9 @@ public:
     UColor                   activebordercolor;
     UColor                   inactivefgcolor;
     UColor                   inactivebgcolor;
+    // Pacific Assault bind.scr odd-row variants (alpha 0 = not authored)
+    UColor                   inactivefgcolorodd;
+    UColor                   inactivebgcolorodd;
     UColor                   highlightfgcolor;
     UColor                   highlightbgcolor;
     UColor                   selectfgcolor;
@@ -113,6 +116,8 @@ public:
     void TitleBackgroundColor(Event *ev);
     void InactiveForegroundColor(Event *ev);
     void InactiveBackgroundColor(Event *ev);
+    void InactiveForegroundColorOdd(Event *ev);
+    void InactiveBackgroundColorOdd(Event *ev);
     void ActiveForegroundColor(Event *ev);
     void ActiveBackgroundColor(Event *ev);
     void ActiveBorderColor(Event *ev);

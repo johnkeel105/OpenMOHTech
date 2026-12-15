@@ -393,6 +393,7 @@ movement on the server game.
 
 // entityState_t->eFlags
 // su44: eFlags used in MoHAA
+#define EF_PA_FIRING  0x00000001 // OpenMOHTech PA: player fired recently (fire-anim trigger; bit 0 was unused, inside the 16-bit net field)
 #define EF_EVERYFRAME 0x00000008
 #define EF_CLIMBWALL  0x00000010
 #define EF_UNARMED    0x00000020 // su44: this player has his weapon holstered
@@ -553,6 +554,7 @@ movement on the server game.
         STAT_INFOCLIENT_HEALTH,
         STAT_DAMAGEDIR,
         STAT_SECONDARY_AMMO, // added in 2.0
+        STAT_PA_SPREAD,      // PA dynamic crosshair: current spread milliradians (spread/range*1000)
         STAT_LAST_STAT
     } playerstat_t;
 

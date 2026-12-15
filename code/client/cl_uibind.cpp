@@ -34,6 +34,8 @@ bind_t::bind_t()
     alternatekeyheight = 20;
     fillwidth          = 16;
     fillmaterial       = NULL;
+    inactivefgcolorodd.a = 0;
+    inactivebgcolorodd.a = 0;
 
     for (i = 0; i < ARRAY_LEN(headermats); i++) {
         headermats[i] = NULL;
@@ -146,9 +148,9 @@ CLASS_DECLARATION(Listener, bindlistener, NULL) {
     {&EV_Bind_TitleBackgroundColor,     &bindlistener::TitleBackgroundColor    },
     {&EV_Bind_InactiveForegroundColor,  &bindlistener::InactiveForegroundColor },
     {&EV_Bind_InactiveBackgroundColor,  &bindlistener::InactiveBackgroundColor },
-    {&EV_Bind_InactiveForegroundColorOdd,  &bindlistener::InactiveForegroundColor },
+    {&EV_Bind_InactiveForegroundColorOdd,  &bindlistener::InactiveForegroundColorOdd},
     {&EV_Bind_InactiveForegroundColorEven, &bindlistener::InactiveForegroundColor },
-    {&EV_Bind_InactiveBackgroundColorOdd,  &bindlistener::InactiveBackgroundColor },
+    {&EV_Bind_InactiveBackgroundColorOdd,  &bindlistener::InactiveBackgroundColorOdd},
     {&EV_Bind_InactiveBackgroundColorEven, &bindlistener::InactiveBackgroundColor },
     {&EV_Bind_ActiveForegroundColor,    &bindlistener::ActiveForegroundColor   },
     {&EV_Bind_ActiveBackgroundColor,    &bindlistener::ActiveBackgroundColor   },
@@ -270,6 +272,22 @@ void bindlistener::InactiveBackgroundColor(Event *ev)
     bind->inactivebgcolor.g = ev->GetFloat(2);
     bind->inactivebgcolor.b = ev->GetFloat(3);
     bind->inactivebgcolor.a = ev->GetFloat(4);
+}
+
+void bindlistener::InactiveForegroundColorOdd(Event *ev)
+{
+    bind->inactivefgcolorodd.r = ev->GetFloat(1);
+    bind->inactivefgcolorodd.g = ev->GetFloat(2);
+    bind->inactivefgcolorodd.b = ev->GetFloat(3);
+    bind->inactivefgcolorodd.a = ev->GetFloat(4);
+}
+
+void bindlistener::InactiveBackgroundColorOdd(Event *ev)
+{
+    bind->inactivebgcolorodd.r = ev->GetFloat(1);
+    bind->inactivebgcolorodd.g = ev->GetFloat(2);
+    bind->inactivebgcolorodd.b = ev->GetFloat(3);
+    bind->inactivebgcolorodd.a = ev->GetFloat(4);
 }
 
 void bindlistener::HighlightForegroundColor(Event *ev)

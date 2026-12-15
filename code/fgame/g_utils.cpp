@@ -1432,7 +1432,10 @@ int G_FindConfigstringIndex(char *name, int start, int max, qboolean create)
     }
 
     if (i == max) {
-        gi.Error(ERR_DROP, "G_FindConfigstringIndex: overflow");
+        // OpenMOHTech: degrade to index 0 instead of dropping the
+        // server when a configstring table (e.g. sounds) fills up.
+        gi.Printf("WARNING: G_FindConfigstringIndex: overflow start %d max %d name %s (dropped)\n", start, max, name);
+        return 0;
     }
 
     gi.setConfigstring(start + i, name);

@@ -26,6 +26,33 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 static int maxFallHeight = 400;
 
+// Pacific Assault maps ship a .wld companion (placement/terrain) that AA
+// maps do not.  The Recast navmesh is built from BSP geometry, so on PA
+// maps it does not cover the .ter terrain bots actually walk on and
+// FindPath returns no nodes.  g_pa_bot_steer (default on) falls back to
+// steering straight at the target over the terrain heightfield, with the
+// existing blocked/temp-away logic unsticking the bot.  Bots themselves
+// remain opt-in via sv_maxbots/sv_numbots (retail PA had none).
+static bool PA_BotSteerActive()
+{
+    static str  cachedMap;
+    static bool cachedPA = false;
+
+    if (!g_pa_bot_steer || !g_pa_bot_steer->integer) {
+        return false;
+    }
+    if (cachedMap != level.mapname) {
+        char wldPath[MAX_QPATH];
+        cachedMap = level.mapname;
+        Com_sprintf(wldPath, sizeof(wldPath), "maps/%s.wld", level.mapname.c_str());
+        cachedPA = gi.FS_ReadFile(wldPath, NULL, qtrue) != -1;
+        if (cachedPA) {
+            gi.Printf("PA_Bot: direct steering enabled on %s (g_pa_bot_steer 1)\n", level.mapname.c_str());
+        }
+    }
+    return cachedPA;
+}
+
 BotMovement::BotMovement()
 {
     controlledEntity = NULL;
@@ -34,6 +61,8 @@ BotMovement::BotMovement()
     m_iLastMoveTime = 0;
 
     m_bPathing       = false;
+    m_bPADirect      = false;
+    m_iPALastLog     = 0;
     m_iTempAwayState = 0;
     m_fAttractTime   = 0;
 
@@ -106,6 +135,19 @@ void BotMovement::MoveThink(usercmd_t& botcmd)
     }
 
     vDelta = m_pPath->GetCurrentDelta();
+    if (m_bPADirect && !m_pPath->GetNodeCount()) {
+        vDelta = m_vTargetPos - controlledEntity->origin;
+        if (level.inttime >= m_iPALastLog + 10000) {
+            m_iPALastLog = level.inttime;
+            gi.Printf(
+                "PA_Bot: %s at (%.0f %.0f %.0f) -> target (%.0f %.0f %.0f) dist %.0f\n",
+                controlledEntity->client ? controlledEntity->client->pers.netname : "?",
+                controlledEntity->origin.x, controlledEntity->origin.y, controlledEntity->origin.z,
+                m_vTargetPos.x, m_vTargetPos.y, m_vTargetPos.z,
+                (float)sqrt((double)vDelta.lengthXYSquared())
+            );
+        }
+    }
     vDelta = FixDeltaFromCollision(vDelta);
 
     if (m_pPath->GetNodeCount()) {
@@ -215,7 +257,14 @@ void BotMovement::MoveThink(usercmd_t& botcmd)
         }
     }
 
-    if (m_pPath->GetNodeCount() || m_iTempAwayState != 0) {
+    if (m_bPADirect && !m_pPath->GetNodeCount()) {
+        if (m_iTempAwayState == 0
+            && (m_vTargetPos - controlledEntity->origin).lengthXYSquared() <= Square(64)) {
+            ClearMove();
+        } else if (m_iTempAwayState == 0) {
+            m_vCurrentGoal = m_vTargetPos;
+        }
+    } else if (m_pPath->GetNodeCount() || m_iTempAwayState != 0) {
         if ((m_vTargetPos - controlledEntity->origin).lengthSquared() <= Square(16)) {
             ClearMove();
         }
@@ -544,11 +593,22 @@ void BotMovement::AvoidPath(
     NewMove();
 
     if (!m_pPath->GetNodeCount()) {
+        if (PA_BotSteerActive()) {
+            Vector dir = vDir;
+            dir.z      = 0;
+            dir.normalize();
+            m_bPADirect    = true;
+            m_vTargetPos   = controlledEntity->origin + dir * Q_min(fAvoidRadius, 2048.0f);
+            m_vCurrentGoal = m_vTargetPos;
+            m_iLastMoveTime = level.inttime;
+            return;
+        }
         // Random movements
         m_vTargetPos = controlledEntity->origin + Vector(G_Random(256) - 128, G_Random(256) - 128, G_Random(256) - 128);
         m_vCurrentGoal = m_vTargetPos;
         return;
     }
+    m_bPADirect = false;
 
     m_iLastMoveTime = level.inttime;
     m_vTargetPos    = m_pPath->GetDestination();
@@ -579,9 +639,17 @@ void BotMovement::MoveNear(Vector vNear, float fRadius, float *vLeashHome, float
     NewMove();
 
     if (!m_pPath->GetNodeCount()) {
+        if (PA_BotSteerActive()) {
+            m_bPADirect     = true;
+            m_vTargetPos    = vNear;
+            m_vCurrentGoal  = vNear;
+            m_iLastMoveTime = level.inttime;
+            return;
+        }
         m_bPathing = false;
         return;
     }
+    m_bPADirect = false;
 
     m_iLastMoveTime = level.inttime;
     m_vTargetPos    = m_pPath->GetDestination();
@@ -610,14 +678,35 @@ void BotMovement::MoveTo(Vector vPos, float *vLeashHome, float fLeashRadius)
         m_pPath = IPather::CreatePather();
     }
 
+    if (PA_BotSteerActive()) {
+        // Skip the Recast query entirely: it does not cover PA terrain
+        // and is expensive on invasion-sized navmeshes.
+        if (!m_pPath) {
+            m_pPath = IPather::CreatePather();
+        }
+        m_pPath->Clear();
+        NewMove();
+        m_bPADirect     = true;
+        m_vCurrentGoal  = m_vTargetPos;
+        m_iLastMoveTime = level.inttime;
+        return;
+    }
+
     m_pPath->FindPath(controlledEntity->origin, vPos, parameters);
 
     NewMove();
 
     if (!m_pPath->GetNodeCount()) {
+        if (PA_BotSteerActive()) {
+            m_bPADirect     = true;
+            m_vCurrentGoal  = m_vTargetPos;
+            m_iLastMoveTime = level.inttime;
+            return;
+        }
         m_bPathing = false;
         return;
     }
+    m_bPADirect = false;
 
     m_iLastMoveTime = level.inttime;
     CheckEndPos(controlledEntity);
@@ -1011,6 +1100,9 @@ bool BotMovement::MoveDone()
     }
 
     if (!m_pPath->GetNodeCount()) {
+        if (m_bPADirect) {
+            return (m_vTargetPos - controlledEntity->origin).lengthXYSquared() <= Square(64);
+        }
         return true;
     }
 
@@ -1044,6 +1136,7 @@ Stop the bot from moving
 void BotMovement::ClearMove(void)
 {
     m_bPathing   = false;
+    m_bPADirect  = false;
     m_iNumBlocks = 0;
 
     if (m_pPath) {
@@ -1060,7 +1153,7 @@ Return the current goal, usually the nearest node the player should look at
 */
 Vector BotMovement::GetCurrentGoal() const
 {
-    if (!m_pPath->GetNodeCount()) {
+    if (!m_pPath || !m_pPath->GetNodeCount()) {
         return m_vCurrentGoal;
     }
 
@@ -1074,5 +1167,8 @@ Vector BotMovement::GetCurrentGoal() const
 
 Vector BotMovement::GetCurrentPathDirection() const
 {
+    if (!m_pPath) {
+        return m_vCurrentDir;
+    }
     return m_pPath->GetCurrentDirection();
 }

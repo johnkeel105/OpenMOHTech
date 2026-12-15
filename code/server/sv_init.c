@@ -190,7 +190,10 @@ int SV_FindIndex( const char *name, int start, int max, qboolean create ) {
 	}
 
 	if( result == max ) {
-		Com_Error( 1, "SV_FindIndex: overflow  max%d create%d  name %s", max, create, name );
+		// OpenMOHTech: overflow must not kill the server (Pacific
+		// Assault precache exceeds MAX_SOUNDS). Index 0 = none/silent.
+		Com_Printf( "WARNING: SV_FindIndex: overflow max%d create%d name %s (dropped)\n", max, create, name );
+		return 0;
 	}
 
 	SV_SetConfigstring( start + result, name );
@@ -1089,7 +1092,7 @@ void SV_Init (void)
 	Cvar_Get( "protocol", va( "%i", PROTOCOL_VERSION ), CVAR_SERVERINFO | CVAR_ROM );
 	sv_mapname = Cvar_Get( "mapname", "nomap", CVAR_SERVERINFO | CVAR_ROM );
 	sv_privateClients = Cvar_Get( "sv_privateClients", "0", CVAR_SERVERINFO );
-	sv_hostname = Cvar_Get( "sv_hostname", "Nameless OpenMoHAA Battle", CVAR_SERVERINFO | CVAR_ARCHIVE );
+	sv_hostname = Cvar_Get( "sv_hostname", "Nameless OpenMOHTech Battle", CVAR_SERVERINFO | CVAR_ARCHIVE );
 	sv_maxclients = Cvar_Get( "sv_maxclients", "1", CVAR_SERVERINFO | CVAR_LATCH );
 
 	sv_minRate = Cvar_Get ("sv_minRate", "0", CVAR_ARCHIVE | CVAR_SERVERINFO );

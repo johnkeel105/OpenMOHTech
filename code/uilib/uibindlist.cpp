@@ -47,6 +47,41 @@ CLASS_DECLARATION(UIWidget, UIFakkBindList, NULL) {
     {NULL,                        NULL                     }
 };
 
+// Pacific Assault ships no textures/bind/* key-cap art (Allied Assault
+// does); a missing shader renders as a white gradient cell. Only keep
+// the material when it actually resolves, so the authored bind.scr
+// cell colours show instead.
+static UIReggedMaterial *BindMaterialIfExists(const char *name)
+{
+    UIReggedMaterial *mat = uWinMan.RegisterShader(name);
+    return (mat && mat->GetMaterial()) ? mat : NULL;
+}
+
+// Column widths stretched to the list frame: bind.scr authors
+// 210+1+63+1+63+1 = 339 virtual px, but the PA panel gives the list
+// ~568, leaving the right half empty at authored widths. Reserve
+// 16 virtual px for the scrollbar.
+struct BindColumns {
+    float command, fill, primary, alternate;
+    float PrimaryX(void) const { return command + fill; }
+    float AlternateX(void) const { return command + fill * 2 + primary; }
+};
+
+static BindColumns BindColumnWidths(const bind_t *bind, float frameVirtualWidth)
+{
+    float total = bind->commandwidth + bind->primarykeywidth + bind->alternatekeywidth + bind->fillwidth * 3;
+    float scale = total > 0 ? (frameVirtualWidth - 16.0f) / total : 1.0f;
+    if (scale < 0.5f) {
+        scale = 0.5f;
+    }
+    BindColumns col;
+    col.command   = bind->commandwidth * scale;
+    col.fill      = bind->fillwidth * scale;
+    col.primary   = bind->primarykeywidth * scale;
+    col.alternate = bind->alternatekeywidth * scale;
+    return col;
+}
+
 UIFakkBindList::UIFakkBindList()
 {
     m_scroll  = new UIVertScroll();
@@ -56,7 +91,11 @@ UIFakkBindList::UIFakkBindList()
     m_activerow    = 0;
     m_activeitem   = 2;
     m_presskey_wid = NULL;
-    m_presskey_mat = uWinMan.RegisterShader("textures/menu/presskey");
+    m_presskey_mat = BindMaterialIfExists("textures/menu/presskey");
+    if (!m_presskey_mat) {
+        // Pacific Assault path for the same art.
+        m_presskey_mat = BindMaterialIfExists("textures/mohmenu/presskey");
+    }
 }
 
 UIFakkBindList::~UIFakkBindList()
@@ -69,6 +108,23 @@ UIFakkBindList::~UIFakkBindList()
 
 void UIFakkBindList::Filename(Event *ev)
 {
+    // Bind children are parented to the list, not the menu container,
+    // so without this they miss the container's childVirtualDim
+    // (1024x768 on the PA shell panels) and fall back to the 640x480
+    // scale: frames get repositioned at the list scale but fonts
+    // render ~60% too large and clip in the 16px rows.
+    if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
+        m_childVirtualDim[0] = m_virtualDim[0];
+        m_childVirtualDim[1] = m_virtualDim[1];
+    } else if (m_parent) {
+        float dim[2];
+        m_parent->getChildVirtualDim(dim);
+        if (dim[0] > 0 && dim[1] > 0) {
+            m_childVirtualDim[0] = dim[0];
+            m_childVirtualDim[1] = dim[1];
+        }
+    }
+
     m_bind = new bind_t();
     CL_LoadBind(ev->GetString(1), m_bind);
 
@@ -103,6 +159,8 @@ void UIFakkBindList::CreateBindWidgets(void)
     Event evVirtualRes(EV_Layout_VirtualRes);
     evVirtualRes.AddInteger(1);
 
+    const BindColumns col = BindColumnWidths(m_bind, getSize().width / m_vVirtualScale[0]);
+
     //
     // List label 1
     //
@@ -113,10 +171,10 @@ void UIFakkBindList::CreateBindWidgets(void)
     }
 
     listlabel->InitFrame(
-        this, 0, 0, m_bind->commandwidth * m_vVirtualScale[0], m_bind->commandheight * m_vVirtualScale[1], 1
+        this, 0, 0, col.command * m_vVirtualScale[0], m_bind->commandheight * m_vVirtualScale[1], 0
     );
     listlabel->setName(m_bind->headers[0]);
-    listlabel->setMaterial(uWinMan.RegisterShader("textures/bind/emptylabel"));
+    listlabel->setMaterial(BindMaterialIfExists("textures/bind/emptylabel"));
     listlabel->setTitle(m_bind->headers[0]);
     listlabel->setForegroundColor(m_bind->titlefgcolor);
     listlabel->setBackgroundColor(m_bind->titlebgcolor, true);
@@ -132,14 +190,14 @@ void UIFakkBindList::CreateBindWidgets(void)
 
     listlabel->InitFrame(
         this,
-        m_bind->primarykeywidth * m_vVirtualScale[0],
+        col.PrimaryX() * m_vVirtualScale[0],
         0,
-        m_bind->primarykeywidth * m_vVirtualScale[0],
+        col.primary * m_vVirtualScale[0],
         m_bind->commandheight * m_vVirtualScale[1],
-        1
+        0
     );
     listlabel->setName(m_bind->headers[1]);
-    listlabel->setMaterial(uWinMan.RegisterShader("textures/bind/emptykey"));
+    listlabel->setMaterial(BindMaterialIfExists("textures/bind/emptykey"));
     listlabel->setTitle(m_bind->headers[1]);
     listlabel->setForegroundColor(m_bind->titlefgcolor);
     listlabel->setBackgroundColor(m_bind->titlebgcolor, true);
@@ -155,14 +213,14 @@ void UIFakkBindList::CreateBindWidgets(void)
 
     listlabel->InitFrame(
         this,
-        (m_bind->fillwidth * 2 + m_bind->commandwidth + m_bind->primarykeywidth) * m_vVirtualScale[0],
+        col.AlternateX() * m_vVirtualScale[0],
         0,
-        m_bind->alternatekeywidth * m_vVirtualScale[0],
+        col.alternate * m_vVirtualScale[0],
         m_bind->commandheight * m_vVirtualScale[1],
-        1
+        0
     );
     listlabel->setName(m_bind->headers[2]);
-    listlabel->setMaterial(uWinMan.RegisterShader("textures/bind/emptykey"));
+    listlabel->setMaterial(BindMaterialIfExists("textures/bind/emptykey"));
     listlabel->setTitle(m_bind->headers[2]);
     listlabel->setForegroundColor(m_bind->titlefgcolor);
     listlabel->setBackgroundColor(m_bind->titlebgcolor, true);
@@ -180,13 +238,13 @@ void UIFakkBindList::CreateBindWidgets(void)
 
         label->InitFrame(
             this,
-            (m_bind->commandwidth) * m_vVirtualScale[0],
+            col.command * m_vVirtualScale[0],
             0,
-            m_bind->fillwidth * m_vVirtualScale[0],
+            col.fill * m_vVirtualScale[0],
             m_frame.size.height * m_vVirtualScale[1],
             0
         );
-        label->setMaterial(m_bind->fillmaterial);
+        label->setMaterial(m_bind->fillmaterial && m_bind->fillmaterial->GetMaterial() ? m_bind->fillmaterial : NULL);
         label->setShow(true);
 
         //
@@ -201,13 +259,13 @@ void UIFakkBindList::CreateBindWidgets(void)
 
         label->InitFrame(
             this,
-            (m_bind->fillwidth + m_bind->commandwidth + m_bind->primarykeywidth) * m_vVirtualScale[0],
+            (col.PrimaryX() + col.primary) * m_vVirtualScale[0],
             0,
-            m_bind->fillwidth * m_vVirtualScale[0],
+            col.fill * m_vVirtualScale[0],
             m_frame.size.height * m_vVirtualScale[1],
             0
         );
-        label->setMaterial(m_bind->fillmaterial);
+        label->setMaterial(m_bind->fillmaterial && m_bind->fillmaterial->GetMaterial() ? m_bind->fillmaterial : NULL);
         label->setShow(true);
 
         //
@@ -222,14 +280,13 @@ void UIFakkBindList::CreateBindWidgets(void)
 
         label->InitFrame(
             this,
-            (m_bind->fillwidth * 2 + m_bind->alternatekeywidth + m_bind->commandwidth + m_bind->primarykeywidth)
-                * m_vVirtualScale[0],
+            (col.AlternateX() + col.alternate) * m_vVirtualScale[0],
             0,
-            m_bind->fillwidth * m_vVirtualScale[0],
+            col.fill * m_vVirtualScale[0],
             m_frame.size.height * m_vVirtualScale[1],
             0
         );
-        label->setMaterial(m_bind->fillmaterial);
+        label->setMaterial(m_bind->fillmaterial && m_bind->fillmaterial->GetMaterial() ? m_bind->fillmaterial : NULL);
         label->setShow(true);
     }
 
@@ -251,15 +308,20 @@ void UIFakkBindList::CreateBindWidgets(void)
             this,
             0,
             (m_bind->commandheight * i) * m_vVirtualScale[1],
-            m_bind->commandwidth * m_vVirtualScale[0],
+            col.command * m_vVirtualScale[0],
             m_bind->commandheight * m_vVirtualScale[1],
             0
         );
         listlabel->setName(bi->name);
         listlabel->setForegroundColor(m_bind->inactivefgcolor);
         listlabel->setBackgroundColor(m_bind->inactivebgcolor, true);
-        listlabel->setMaterial(uWinMan.RegisterShader("textures/bind/emptylabel"));
+        listlabel->setMaterial(BindMaterialIfExists("textures/bind/emptylabel"));
         listlabel->setTitle(bi->name);
+        {
+            Event evAlign("textalign");
+            evAlign.AddToken("left");
+            listlabel->ProcessEvent(evAlign);
+        }
         m_widgetlist.AddObject(listlabel);
 
         //
@@ -273,9 +335,9 @@ void UIFakkBindList::CreateBindWidgets(void)
 
         button->InitFrame(
             this,
-            (m_bind->commandwidth + m_bind->fillwidth) * m_vVirtualScale[0],
+            col.PrimaryX() * m_vVirtualScale[0],
             (m_bind->commandheight * i) * m_vVirtualScale[1],
-            m_bind->primarykeywidth * m_vVirtualScale[0],
+            col.primary * m_vVirtualScale[0],
             m_bind->primarykeyheight * m_vVirtualScale[1],
             0
         );
@@ -295,9 +357,9 @@ void UIFakkBindList::CreateBindWidgets(void)
 
         button->InitFrame(
             this,
-            (m_bind->fillwidth * 2 + m_bind->commandwidth + m_bind->primarykeywidth) * m_vVirtualScale[0],
+            col.AlternateX() * m_vVirtualScale[0],
             (m_bind->commandheight * i) * m_vVirtualScale[1],
-            m_bind->alternatekeywidth * m_vVirtualScale[0],
+            col.alternate * m_vVirtualScale[0],
             m_bind->alternatekeyheight * m_vVirtualScale[1],
             0
         );
@@ -353,152 +415,47 @@ void UIFakkBindList::DestroyBindWidgets(void)
 
 void UIFakkBindList::RepositionBindWidgets(void)
 {
-    int       i;
-    UIWidget *pWidget;
+    if (!m_created || !m_bind) {
+        return;
+    }
 
     Event evVirtualRes(EV_Layout_VirtualRes);
     evVirtualRes.AddInteger(1);
 
-    //
-    // Index 1
-    //
-    pWidget = m_miscwidgets.ObjectAt(1);
-    if (m_bVirtual) {
-        pWidget->ProcessEvent(evVirtualRes);
-        pWidget->Realign();
-    }
+    const BindColumns col = BindColumnWidths(m_bind, getSize().width / m_vVirtualScale[0]);
+    const float       sx  = m_vVirtualScale[0];
+    const float       sy  = m_vVirtualScale[1];
+    const float       rh  = m_bind->commandheight * sy;
 
-    pWidget->setFrame(
-        UIRect2D(0, 0, m_bind->commandwidth * m_vVirtualScale[0], m_bind->commandheight * m_vVirtualScale[1])
-    );
+    auto place = [&](UIWidget *wid, float x, float y, float w, float h) {
+        if (!wid) {
+            return;
+        }
+        if (m_bVirtual) {
+            wid->ProcessEvent(&evVirtualRes);
+            wid->Realign();
+        }
+        wid->setFrame(UIRect2D(x * sx, y * sy, w * sx, h));
+    };
 
-    //
-    // Index 2
-    //
-    pWidget = m_miscwidgets.ObjectAt(2);
-    if (m_bVirtual) {
-        pWidget->ProcessEvent(evVirtualRes);
-        pWidget->Realign();
-    }
+    // Headers
+    place(m_miscwidgets.ObjectAt(1), 0, 0, col.command, rh);
+    place(m_miscwidgets.ObjectAt(2), col.PrimaryX(), 0, col.primary, rh);
+    place(m_miscwidgets.ObjectAt(3), col.AlternateX(), 0, col.alternate, rh);
 
-    pWidget->setFrame(UIRect2D(
-        (m_bind->commandwidth + m_bind->fillwidth) * m_vVirtualScale[0],
-        0,
-        m_bind->primarykeywidth * m_vVirtualScale[0],
-        m_bind->commandheight * m_vVirtualScale[1]
-    ));
-
-    //
-    // Index 3
-    //
-    pWidget = m_miscwidgets.ObjectAt(3);
-    if (m_bVirtual) {
-        pWidget->ProcessEvent(evVirtualRes);
-        pWidget->Realign();
-    }
-    pWidget->setFrame(UIRect2D(
-        (m_bind->fillwidth * 2 + m_bind->commandwidth + m_bind->primarykeywidth) * m_vVirtualScale[0],
-        0,
-        m_bind->alternatekeywidth * m_vVirtualScale[0],
-        m_bind->commandheight * m_vVirtualScale[1]
-    ));
-
+    // Fill strips between/after columns
     if (m_bind->fillwidth) {
-        //
-        // Index 4
-        //
-        pWidget = m_miscwidgets.ObjectAt(4);
-        if (m_bVirtual) {
-            pWidget->ProcessEvent(evVirtualRes);
-            pWidget->Realign();
-        }
-
-        pWidget->setFrame(UIRect2D(
-            m_bind->commandwidth * m_vVirtualScale[0], 0, m_bind->fillwidth * m_vVirtualScale[0], m_frame.size.height
-        ));
-
-        //
-        // Index 5
-        //
-        pWidget = m_miscwidgets.ObjectAt(5);
-        if (m_bVirtual) {
-            pWidget->ProcessEvent(evVirtualRes);
-            pWidget->Realign();
-        }
-
-        pWidget->setFrame(UIRect2D(
-            (m_bind->fillwidth + m_bind->commandwidth + m_bind->primarykeywidth) * m_vVirtualScale[0],
-            0,
-            m_bind->fillwidth * m_vVirtualScale[0],
-            m_frame.size.height
-        ));
-
-        //
-        // Index 6
-        //
-        pWidget = m_miscwidgets.ObjectAt(6);
-        if (m_bVirtual) {
-            pWidget->ProcessEvent(evVirtualRes);
-            pWidget->Realign();
-        }
-
-        pWidget->setFrame(UIRect2D(
-            (m_bind->fillwidth * 2 + m_bind->alternatekeywidth + m_bind->commandwidth + m_bind->primarykeywidth)
-                * m_vVirtualScale[0],
-            0,
-            m_bind->fillwidth * m_vVirtualScale[0],
-            m_frame.size.height
-        ));
+        place(m_miscwidgets.ObjectAt(4), col.command, 0, col.fill, m_frame.size.height);
+        place(m_miscwidgets.ObjectAt(5), col.PrimaryX() + col.primary, 0, col.fill, m_frame.size.height);
+        place(m_miscwidgets.ObjectAt(6), col.AlternateX() + col.alternate, 0, col.fill, m_frame.size.height);
     }
 
-    for (i = 0; i < m_bind->binds.NumObjects(); i++) {
-        //
-        // Subindex 1
-        //
-        pWidget = m_widgetlist.ObjectAt(i * 3 + 1);
-        if (m_bVirtual) {
-            pWidget->ProcessEvent(evVirtualRes);
-            pWidget->Realign();
-        }
-
-        pWidget->setFrame(UIRect2D(
-            0,
-            (m_bind->commandheight * i) * m_vVirtualScale[1],
-            m_bind->commandwidth * m_vVirtualScale[0],
-            m_bind->commandheight * m_vVirtualScale[1]
-        ));
-
-        //
-        // Subindex 2
-        //
-        pWidget = m_widgetlist.ObjectAt(i * 3 + 2);
-        if (m_bVirtual) {
-            pWidget->ProcessEvent(evVirtualRes);
-            pWidget->Realign();
-        }
-
-        pWidget->setFrame(UIRect2D(
-            (m_bind->commandwidth + m_bind->fillwidth) * m_vVirtualScale[0],
-            (m_bind->commandheight * i) * m_vVirtualScale[1],
-            m_bind->primarykeywidth * m_vVirtualScale[0],
-            m_bind->primarykeyheight * m_vVirtualScale[1]
-        ));
-
-        //
-        // Subindex 3
-        //
-        pWidget = m_widgetlist.ObjectAt(i * 3 + 3);
-        if (m_bVirtual) {
-            pWidget->ProcessEvent(evVirtualRes);
-            pWidget->Realign();
-        }
-
-        pWidget->setFrame(UIRect2D(
-            (m_bind->fillwidth * 2 + m_bind->commandwidth + m_bind->primarykeywidth) * m_vVirtualScale[0],
-            (m_bind->commandheight * i) * m_vVirtualScale[1],
-            m_bind->alternatekeywidth * m_vVirtualScale[0],
-            m_bind->alternatekeyheight * m_vVirtualScale[1]
-        ));
+    // Rows (Draw() sets the scrolled y each frame)
+    for (int i = 0; i < m_bind->binds.NumObjects(); i++) {
+        const float y = m_bind->commandheight * i;
+        place(m_widgetlist.ObjectAt(i * 3 + 1), 0, y, col.command, rh);
+        place(m_widgetlist.ObjectAt(i * 3 + 2), col.PrimaryX(), y, col.primary, rh);
+        place(m_widgetlist.ObjectAt(i * 3 + 3), col.AlternateX(), y, col.alternate, rh);
     }
 }
 
@@ -668,6 +625,23 @@ void UIFakkBindList::Draw(void)
         return;
     }
 
+    // The PA Controls page reshapes the list after load; pick up the
+    // new frame (column stretch, scrollbar) without a vid_restart.
+    {
+        static UIFakkBindList *sizedFor = NULL;
+        static float           sizedW = 0, sizedH = 0;
+        if (sizedFor != this || sizedW != getSize().width || sizedH != getSize().height) {
+            sizedFor = this;
+            sizedW   = getSize().width;
+            sizedH   = getSize().height;
+            RepositionBindWidgets();
+            m_scroll->setPageHeight(
+                (getSize().height / m_vVirtualScale[1] - m_bind->commandheight) / m_bind->commandheight
+            );
+            m_scroll->InitFrameAlignRight(this, 0, 0);
+        }
+    }
+
     topRow = m_scroll->getTopItem();
     if (m_presskey_wid) {
         m_presskey_wid->setShow(false);
@@ -713,8 +687,16 @@ void UIFakkBindList::Draw(void)
             UIRect2D rect = wid->getFrame();
 
             if (m_activerow != row) {
-                wid->setForegroundColor(m_bind->inactivefgcolor);
-                wid->setBackgroundColor(m_bind->inactivebgcolor, true);
+                // bind.scr odd/even row colours (PA); fall back to the
+                // single inactive colours when not authored.
+                const bool odd = (row & 1) != 0;
+                wid->setForegroundColor(
+                    odd && m_bind->inactivefgcolorodd.a ? m_bind->inactivefgcolorodd : m_bind->inactivefgcolor
+                );
+                wid->setBackgroundColor(
+                    odd && m_bind->inactivebgcolorodd.a ? m_bind->inactivebgcolorodd : m_bind->inactivebgcolor,
+                    true
+                );
             }
 
             if (row < topRow) {
@@ -741,8 +723,9 @@ void UIFakkBindList::Realign(void)
     if (m_bVirtual) {
         float vNewVirtualScale[2];
 
-        vNewVirtualScale[0] = uid.vidWidth / 640.f;
-        vNewVirtualScale[1] = uid.vidHeight / 480.f;
+        // Aspect-keep uniform scale (see UIWidget::SetVirtualScale)
+        vNewVirtualScale[0] = vNewVirtualScale[1] =
+            uid.vidWidth / 640.f < uid.vidHeight / 480.f ? uid.vidWidth / 640.f : uid.vidHeight / 480.f;
         bVirtualChanged     = VectorCompare2D(m_vVirtualScale, vNewVirtualScale) == 0;
     }
 
@@ -807,7 +790,7 @@ void UIFakkBindListLabel::Draw(void)
         return;
     }
 
-    m_font->setColor(m_background_color);
+    m_font->setColor(m_foreground_color);
 
     UIRect2D frame = getClientFrame();
     m_font->PrintJustified(

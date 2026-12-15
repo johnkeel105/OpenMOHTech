@@ -1,0 +1,1027 @@
+/*
+===========================================================================
+Copyright (C) 2025 the OpenMoHAA team
+
+This file is part of OpenMoHAA source code.
+
+OpenMoHAA source code is free software; you can redistribute it
+and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation; either version 2 of the License,
+or (at your option) any later version.
+
+OpenMoHAA source code is distributed in the hope that it will be
+useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with OpenMoHAA source code; if not, write to the Free Software
+Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+===========================================================================
+*/
+
+// cl_pa_browser.cpp : Pacific Assault Find Game server browser.
+//
+// Retail screens (pak5/pak9 ui/mp_findgame_*.urc):
+//   basic (Custom Play): InstantAction filters + one found server,
+//     Refresh / Find Another / Play, direct-IP field, Bookmark,
+//     "Server List" button to the vet screen. Handled in
+//     cl_instantAction.cpp (LAN mode for the basicFindIA widget).
+//   vet / vet_expanded (Server List): ServerBrowser list with
+//     ServerInfo + PlayerInfo boxes, FilterSet DynamicPulldown,
+//     Filters / Refresh / Bookmark / Play (joingame) buttons, and a
+//     hidden 0x0 FAKKServerList the retail widget relied on.
+//   mp_filters: FilterList + ui_hide_* checkboxes + ui_max_ping.
+//
+// None of ServerBrowser / ServerInfo / PlayerInfo / DynamicPulldown
+// / FilterList existed in this codebase, so the vet screen rendered
+// as empty boxes and the list never populated.
+//
+// What works now, with no account/login of any kind:
+//   * LAN browse: broadcast getinfo scan (CL_LocalServers_f, ports
+//     PORT_SERVER..+3) merged into the list as replies arrive.
+//   * The local listen server (when hosting) is listed too.
+//   * Direct IP + bookmarks: pa_bookmarks (archived, ";" separated
+//     host[:port] list) merged into the list; Bookmark toggles the
+//     selected server (or the ia_ip field on the basic screen).
+//   * Join: Play button / double-click / Enter connects to the
+//     selected server; selection fills ServerInfo and queries
+//     getstatus for the PlayerInfo box.
+//   * Filters: ui_hide_empty/full/invader/tdm/ffa + ui_max_ping.
+//
+// Internet master is a placeholder, deliberately: retail used
+// GameSpy (gamename "mohpa", port 13203) behind the EA login.
+// 333networks serves mohaa/mohaas/mohaab today but not mohpa yet,
+// and xNULL Reborn is going down, so there is no master to query
+// honestly yet. pa_master_host / pa_master_port /
+// pa_master_gamename record where it will point; Refresh reports
+// the placeholder in the status line instead of faking results.
+// When a mohpa master exists it needs no login either -- server
+// lists never did; only the EA account gate did, and that is gone.
+
+#include "cl_ui.h"
+#include "cl_pa_browser.h"
+#include "../uilib/uilistctrl.h"
+#include "../uilib/uipulldownmenucontainer.h"
+
+#include <vector>
+
+// Defined in cl_uilangame.cpp ("joingame").
+extern Event EV_LANGame_JoinGame;
+
+struct PABrowserServer {
+    str  name;
+    str  map;
+    str  gametype;
+    str  address;     // display host:port
+    str  joinAddress; // what CL_Connect gets
+    int  clients;
+    int  maxClients;
+    int  ping; // -1 unknown
+    int  gameType;
+    bool bookmark;
+    bool local; // own listen server
+};
+
+static std::vector<PABrowserServer> g_servers;
+static int                          g_selected    = -1;
+static int                          g_version     = 0; // bumped on rebuild/selection
+static bool                         g_scanning    = false;
+static int                          g_scanStart   = 0;
+static int                          g_lastLanCount = -1;
+static str                          g_status;
+
+static void PA_Browser_SetStatus(const char *status)
+{
+    g_status = status;
+    Cvar_Set("pa_browser_status", status);
+    Cvar_Set("dm_serverstatus", status);
+    Cvar_Set("cl_langamerefreshstatus", status);
+}
+
+static void PA_Browser_Defaults(void)
+{
+    Cvar_Get("pa_bookmarks", "", CVAR_ARCHIVE);
+    Cvar_Get("pa_browser_status", "", 0);
+    // Master placeholder (see file header): no login, not queried yet.
+    Cvar_Get("pa_master_host", "master.333networks.com", CVAR_ARCHIVE);
+    Cvar_Get("pa_master_port", "27900", CVAR_ARCHIVE);
+    Cvar_Get("pa_master_gamename", "mohpa", CVAR_ARCHIVE);
+    // Filter screen cvars (mp_filters.urc checkboxes/pulldown).
+    Cvar_Get("ui_filter_set_name", "LAN Servers", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_invader", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_tdm", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_ffa", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_demo", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_locked", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_empty", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_full", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_non_dedicated", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_pure", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_restricted", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_modded", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_tracked", "0", CVAR_ARCHIVE);
+    Cvar_Get("ui_hide_internet", "1", CVAR_ARCHIVE);
+    Cvar_Get("ui_max_ping", "0", CVAR_ARCHIVE);
+    // Basic screen (InstantAction) filter/found cvars.
+    Cvar_Get("ia_servername", "", CVAR_ARCHIVE);
+    Cvar_Get("ia_gametype", "0", CVAR_ARCHIVE);
+    Cvar_Get("ia_map", "no_preference", CVAR_ARCHIVE);
+    Cvar_Get("ia_maxplayers", "0", CVAR_ARCHIVE);
+    Cvar_Get("ia_ping", "0", CVAR_ARCHIVE);
+    Cvar_Get("ia_ip", "", CVAR_ARCHIVE);
+    Cvar_Get("ia_servername_found", "", 0);
+    Cvar_Get("ia_gametype_found", "", 0);
+    Cvar_Get("ia_map_found", "", 0);
+    Cvar_Get("ia_players_found", "", 0);
+    Cvar_Get("ia_ping_found", "", 0);
+}
+
+static bool PA_Browser_IsBookmarked(const char *address)
+{
+    const char *list = Cvar_VariableString("pa_bookmarks");
+    str         needle = va(";%s;", address);
+    str         haystack = va(";%s;", list);
+
+    return strstr(haystack.c_str(), needle.c_str()) != NULL;
+}
+
+static void PA_Browser_SetBookmarked(const char *address, bool bookmark)
+{
+    std::vector<str> kept;
+    const char      *list = Cvar_VariableString("pa_bookmarks");
+    char             buf[1024];
+    char            *tok;
+    str              out;
+    size_t           i;
+
+    Q_strncpyz(buf, list, sizeof(buf));
+    for (tok = strtok(buf, ";"); tok; tok = strtok(NULL, ";")) {
+        if (Q_stricmp(tok, address)) {
+            kept.push_back(tok);
+        }
+    }
+    if (bookmark) {
+        kept.push_back(address);
+    }
+    for (i = 0; i < kept.size(); i++) {
+        if (i) {
+            out += ";";
+        }
+        out += kept[i];
+    }
+    Cvar_Set("pa_bookmarks", out.c_str());
+}
+
+static bool PA_Browser_Filtered(const PABrowserServer& server)
+{
+    int maxPing = Cvar_VariableIntegerValue("ui_max_ping");
+
+    if (server.bookmark || server.local) {
+        return false; // explicit entries always show
+    }
+    if (Cvar_VariableIntegerValue("ui_hide_empty") && server.clients <= 0) {
+        return true;
+    }
+    if (Cvar_VariableIntegerValue("ui_hide_full") && server.maxClients > 0
+        && server.clients >= server.maxClients) {
+        return true;
+    }
+    if (Cvar_VariableIntegerValue("ui_hide_invader") && server.gameType == 6) {
+        return true;
+    }
+    if (Cvar_VariableIntegerValue("ui_hide_tdm") && server.gameType == 2) {
+        return true;
+    }
+    if (Cvar_VariableIntegerValue("ui_hide_ffa") && server.gameType == 1) {
+        return true;
+    }
+    if (maxPing > 0 && server.ping > maxPing) {
+        return true;
+    }
+    return false;
+}
+
+// Merge LAN replies + bookmarks + own listen server into g_servers.
+static void PA_Browser_Rebuild(void)
+{
+    str selectedAddress;
+    int i;
+
+    if (g_selected >= 0 && g_selected < (int)g_servers.size()) {
+        selectedAddress = g_servers[g_selected].address;
+    }
+    g_servers.clear();
+
+    // Own listen server first, so a host can see/join their game
+    // even where broadcast loopback does not come back.
+    if (Cvar_VariableIntegerValue("sv_running")
+        && Cvar_VariableIntegerValue("g_gametype") != 0) {
+        PABrowserServer server;
+
+        server.name       = Cvar_VariableString("sv_hostname");
+        if (!server.name.length()) {
+            server.name = "Local Server";
+        }
+        server.name += " (this server)";
+        server.map        = Cvar_VariableString("mapname");
+        server.gametype   = Cvar_VariableString("g_gametypestring");
+        server.address    = va("127.0.0.1:%d", Cvar_VariableIntegerValue("net_port"));
+        server.joinAddress = "localhost";
+        server.clients    = -1;
+        server.maxClients = Cvar_VariableIntegerValue("sv_maxclients");
+        server.ping       = 0;
+        server.gameType   = Cvar_VariableIntegerValue("g_gametype");
+        server.bookmark   = false;
+        server.local      = true;
+        g_servers.push_back(server);
+    }
+
+    for (i = 0; i < cls.numlocalservers; i++) {
+        const serverInfo_t& info = cls.localServers[i];
+        PABrowserServer     server;
+
+        server.name        = info.hostName[0] ? info.hostName : "(unnamed server)";
+        server.map         = info.mapName;
+        server.gametype    = info.gameTypeString;
+        server.address     = NET_AdrToStringwPort(info.adr);
+        server.joinAddress = server.address;
+        server.clients     = info.clients;
+        server.maxClients  = info.maxClients;
+        server.ping        = info.ping;
+        server.gameType    = info.gameType;
+        server.bookmark    = PA_Browser_IsBookmarked(server.address.c_str());
+        server.local       = false;
+        if (!PA_Browser_Filtered(server)) {
+            g_servers.push_back(server);
+        }
+    }
+
+    // Bookmarks that did not answer the LAN scan (direct-IP entries).
+    {
+        char  buf[1024];
+        char *tok;
+
+        Q_strncpyz(buf, Cvar_VariableString("pa_bookmarks"), sizeof(buf));
+        for (tok = strtok(buf, ";"); tok; tok = strtok(NULL, ";")) {
+            bool found = false;
+            size_t j;
+
+            for (j = 0; j < g_servers.size(); j++) {
+                if (!Q_stricmp(g_servers[j].address.c_str(), tok)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                PABrowserServer server;
+
+                server.name        = "Bookmarked server";
+                server.map         = "-";
+                server.gametype    = "-";
+                server.address     = tok;
+                server.joinAddress = tok;
+                server.clients     = -1;
+                server.maxClients  = -1;
+                server.ping        = -1;
+                server.gameType    = 0;
+                server.bookmark    = true;
+                server.local       = false;
+                g_servers.push_back(server);
+            }
+        }
+    }
+
+    g_selected = -1;
+    for (i = 0; i < (int)g_servers.size(); i++) {
+        if (selectedAddress.length()
+            && !Q_stricmp(g_servers[i].address.c_str(), selectedAddress.c_str())) {
+            g_selected = i;
+            break;
+        }
+    }
+    if (g_selected < 0 && !g_servers.empty()) {
+        g_selected = 0;
+    }
+    g_version++;
+    Com_Printf(
+        "pa_browser: %d server(s) listed (%d LAN), selected %d\n",
+        (int)g_servers.size(),
+        cls.numlocalservers,
+        g_selected
+    );
+}
+
+void CL_PA_Browser_Refresh(void)
+{
+    PA_Browser_Defaults();
+    // LAN broadcast scan; replies land in cls.localServers.
+    CL_LocalServers_f();
+    g_scanning     = true;
+    g_scanStart    = cls.realtime;
+    g_lastLanCount = -1;
+    PA_Browser_Rebuild();
+    PA_Browser_SetStatus(
+        va("Searching LAN... (Internet master %s:%d gamename %s: placeholder, no login needed)",
+           Cvar_VariableString("pa_master_host"),
+           Cvar_VariableIntegerValue("pa_master_port"),
+           Cvar_VariableString("pa_master_gamename"))
+    );
+    Com_Printf(
+        "pa_browser: LAN scan started; master placeholder %s:%d gamename %s (not queried, no login)\n",
+        Cvar_VariableString("pa_master_host"),
+        Cvar_VariableIntegerValue("pa_master_port"),
+        Cvar_VariableString("pa_master_gamename")
+    );
+}
+
+// Poll scan progress; called from the browser widget Draw.
+static void PA_Browser_Poll(void)
+{
+    if (!g_scanning) {
+        return;
+    }
+    if (cls.numlocalservers != g_lastLanCount) {
+        g_lastLanCount = cls.numlocalservers;
+        PA_Browser_Rebuild();
+    }
+    if (cls.realtime - g_scanStart > 3000) {
+        g_scanning = false;
+        PA_Browser_Rebuild();
+        if (g_servers.empty()) {
+            PA_Browser_SetStatus(
+                "No LAN servers found. Host a game, bookmark an IP, or Refresh. "
+                "(Internet master: placeholder, no login needed)"
+            );
+        } else {
+            PA_Browser_SetStatus(
+                va("%d server(s) found on LAN. Select one and click Play.",
+                   (int)g_servers.size())
+            );
+        }
+        Com_Printf("pa_browser: LAN scan done, %s\n", g_status.c_str());
+    }
+}
+
+static const PABrowserServer *PA_Browser_Selected(void)
+{
+    if (g_selected < 0 || g_selected >= (int)g_servers.size()) {
+        return NULL;
+    }
+    return &g_servers[g_selected];
+}
+
+static void PA_Browser_JoinSelected(void)
+{
+    const PABrowserServer *server = PA_Browser_Selected();
+    const char            *ip     = Cvar_VariableString("ia_ip");
+
+    if (!server && ip && *ip) {
+        Com_Printf("pa_browser: joining direct IP %s\n", ip);
+        UI_SetReturnMenuToCurrent();
+        CL_Connect(ip, netadrtype_t::NA_UNSPEC);
+        return;
+    }
+    if (!server) {
+        PA_Browser_SetStatus("No server selected. Refresh, or enter an IP on Custom Play.");
+        Com_Printf("pa_browser: join with no server selected\n");
+        return;
+    }
+    Com_Printf(
+        "pa_browser: joining %s (%s, %s)\n",
+        server->address.c_str(),
+        server->name.c_str(),
+        server->map.c_str()
+    );
+    UI_SetReturnMenuToCurrent();
+    CL_Connect(server->joinAddress.c_str(), netadrtype_t::NA_UNSPEC);
+}
+
+static void PA_Browser_ToggleBookmark(void)
+{
+    const PABrowserServer *server = PA_Browser_Selected();
+    const char            *ip     = Cvar_VariableString("ia_ip");
+    str                    address;
+
+    if (server && !server->local) {
+        address = server->address;
+    } else if (ip && *ip) {
+        address = ip;
+        if (!strchr(address.c_str(), ':')) {
+            address += va(":%d", PORT_SERVER);
+        }
+    }
+    if (!address.length()) {
+        PA_Browser_SetStatus("Select a server or enter an IP to bookmark it.");
+        return;
+    }
+    bool now = !PA_Browser_IsBookmarked(address.c_str());
+
+    PA_Browser_SetBookmarked(address.c_str(), now);
+    Com_Printf("pa_browser: %s %s\n", now ? "bookmarked" : "unbookmarked", address.c_str());
+    PA_Browser_SetStatus(va("%s %s", now ? "Bookmarked" : "Removed bookmark", address.c_str()));
+    PA_Browser_Rebuild();
+}
+
+// ------------------------------------------------------------------
+// List item
+// ------------------------------------------------------------------
+
+class PABrowserItem : public UIListCtrlItem
+{
+    str m_strings[6];
+
+public:
+    explicit PABrowserItem(const PABrowserServer& server)
+    {
+        m_strings[0] = server.bookmark && !server.local
+            ? str(va("* %s", server.name.c_str()))
+            : server.name;
+        m_strings[1] = server.map;
+        m_strings[2] = server.clients >= 0
+            ? va("%d/%d", server.clients, server.maxClients)
+            : va("-/%d", server.maxClients > 0 ? server.maxClients : 0);
+        m_strings[3] = server.gametype;
+        m_strings[4] = server.ping >= 0 ? str(va("%d", server.ping)) : str("-");
+        m_strings[5] = server.address;
+    }
+    PABrowserItem(const char *a, const char *b)
+    {
+        m_strings[0] = a;
+        m_strings[1] = b;
+    }
+
+    griditemtype_t getListItemType(int) const override
+    {
+        return griditemtype_t::TYPE_STRING;
+    }
+    int getListItemValue(int i) const override
+    {
+        return atoi(m_strings[i].c_str());
+    }
+    str getListItemString(int i) const override
+    {
+        return m_strings[i];
+    }
+    void DrawListItem(int, const UIRect2D&, bool, UIFont *) override {}
+    qboolean IsHeaderEntry() const override
+    {
+        return qfalse;
+    }
+};
+
+// Accept-and-ignore handlers for the retail colour/layout props.
+class PABrowserListBase : public UIListCtrl
+{
+protected:
+    void IgnoreProp(Event *) {}
+    void SetHeaderFontProp(Event *ev)
+    {
+        setHeaderFont(ev->GetString(1));
+    }
+    void SetRowColors(Event *ev)
+    {
+        // colorroweven/colorrowtext land here via distinct events;
+        // approximate with the list background/foreground.
+        UColor color(ev->GetFloat(1), ev->GetFloat(2), ev->GetFloat(3), ev->GetFloat(4));
+
+        if (!Q_stricmp(ev->getName(), "colorrowtext")) {
+            setForegroundColor(color);
+        } else if (!Q_stricmp(ev->getName(), "colorroweven")) {
+            setBackgroundColor(color, true);
+        }
+    }
+};
+
+static Event EV_PA_HeaderBorderSize("headerbordersize", EV_DEFAULT, "f", "size", "Header border");
+static Event EV_PA_ColorHeaderBox("colorheaderbox", EV_DEFAULT, "ffff", "r g b a", "Header colour");
+static Event EV_PA_ColorHeaderBoxText("colorheaderboxtext", EV_DEFAULT, "ffff", "r g b a", "Header text colour");
+static Event EV_PA_ColorRowOdd("colorrowodd", EV_DEFAULT, "ffff", "r g b a", "Odd row colour");
+static Event EV_PA_ColorRowEven("colorroweven", EV_DEFAULT, "ffff", "r g b a", "Even row colour");
+static Event EV_PA_ColorRowText("colorrowtext", EV_DEFAULT, "ffff", "r g b a", "Row text colour");
+static Event EV_PA_ColorRowSelected("colorrowselected", EV_DEFAULT, "ffff", "r g b a", "Selected row colour");
+static Event EV_PA_ColorRowSelectedText(
+    "colorrowselectedtext", EV_DEFAULT, "ffff", "r g b a", "Selected row text colour"
+);
+static Event EV_PA_SetHeaderFont("setheaderfont", EV_DEFAULT, "s", "font", "Header font");
+static Event EV_PA_InfoWidget("infowidget", EV_DEFAULT, "s", "name", "Server info widget");
+static Event EV_PA_NetBrowser("netbrowser", EV_DEFAULT, "s", "name", "Hidden FAKK list");
+static Event EV_PA_PlayerInfoWidget("playerinfowidget", EV_DEFAULT, "s", "name", "Player info widget");
+static Event EV_PA_Refresh("refresh", EV_DEFAULT, NULL, NULL, "Refresh server list");
+static Event EV_PA_Bookmark("bookmark", EV_DEFAULT, NULL, NULL, "Bookmark selected server");
+
+// ------------------------------------------------------------------
+// ServerBrowser (browserShort / browserTall)
+// ------------------------------------------------------------------
+
+class UIServerBrowser : public PABrowserListBase
+{
+    int m_seenVersion;
+
+public:
+    CLASS_PROTOTYPE(UIServerBrowser);
+    UIServerBrowser()
+        : m_seenVersion(-1)
+    {
+        Connect(this, EV_UIListBase_ItemDoubleClicked, EV_UIListBase_ItemDoubleClicked);
+        Connect(this, EV_UIListBase_ItemSelected, EV_UIListBase_ItemSelected);
+        AllowActivate(true);
+    }
+
+    void UpdateUIElement(void) override
+    {
+        float width = getClientFrame().size.width;
+
+        if (width <= 0) {
+            width = 574;
+        }
+        RemoveAllColumns();
+        AddColumn("Server Name", 0, width * 0.30f, false, false);
+        AddColumn("Map", 1, width * 0.20f, false, false);
+        AddColumn("Players", 2, width * 0.10f, true, true);
+        AddColumn("Game Type", 3, width * 0.16f, false, false);
+        AddColumn("Ping", 4, width * 0.08f, true, false);
+        AddColumn("Address", 5, width * 0.16f, false, false);
+        setHeaderFont("Arial-12");
+        m_seenVersion = -1;
+        SyncItems();
+        uWinMan.ActivateControl(this);
+    }
+
+    void SyncItems(void)
+    {
+        size_t i;
+
+        DeleteAllItems();
+        for (i = 0; i < g_servers.size(); i++) {
+            AddItem(new PABrowserItem(g_servers[i]));
+        }
+        if (g_selected >= 0) {
+            // UIListCtrl has no public setCurrentItem; selection is
+            // driven by clicks/keys, g_selected is the truth for
+            // the info boxes and Play.
+            m_currentItem = g_selected + 1;
+        }
+        m_seenVersion = g_version;
+    }
+
+    void Draw(void) override
+    {
+        PA_Browser_Poll();
+        if (m_seenVersion != g_version) {
+            SyncItems();
+        }
+        UIListCtrl::Draw();
+    }
+
+    void SelectServer(Event *)
+    {
+        int item = getCurrentItem();
+
+        if (item >= 1 && item <= (int)g_servers.size()) {
+            g_selected = item - 1;
+            g_version++;
+            Com_Printf(
+                "pa_browser: selected %s (%s)\n",
+                g_servers[g_selected].address.c_str(),
+                g_servers[g_selected].name.c_str()
+            );
+        }
+    }
+
+    void JoinServer(Event *)
+    {
+        SelectServer(NULL);
+        PA_Browser_JoinSelected();
+    }
+
+    void Refresh(Event *)
+    {
+        CL_PA_Browser_Refresh();
+    }
+
+    void Bookmark(Event *)
+    {
+        SelectServer(NULL);
+        PA_Browser_ToggleBookmark();
+    }
+
+    qboolean KeyEvent(int key, unsigned int time) override
+    {
+        switch (key) {
+        case K_ENTER:
+        case K_KP_ENTER:
+            JoinServer(NULL);
+            return qtrue;
+        case K_UPARROW:
+            if (getCurrentItem() > 1) {
+                TrySelectItem(getCurrentItem() - 1);
+                SelectServer(NULL);
+            }
+            return qtrue;
+        case K_DOWNARROW:
+            if (getCurrentItem() < getNumItems()) {
+                TrySelectItem(getCurrentItem() + 1);
+                SelectServer(NULL);
+            }
+            return qtrue;
+        default:
+            return UIListBase::KeyEvent(key, time);
+        }
+    }
+};
+
+CLASS_DECLARATION(UIListCtrl, UIServerBrowser, NULL) {
+    {&EV_UIListBase_ItemSelected,      &UIServerBrowser::SelectServer},
+    {&EV_UIListBase_ItemDoubleClicked, &UIServerBrowser::JoinServer  },
+    {&EV_LANGame_JoinGame,             &UIServerBrowser::JoinServer  },
+    {&EV_PA_Refresh,                   &UIServerBrowser::Refresh     },
+    {&EV_PA_Bookmark,                  &UIServerBrowser::Bookmark    },
+    {&EV_PA_InfoWidget,                &UIServerBrowser::IgnoreProp  },
+    {&EV_PA_NetBrowser,                &UIServerBrowser::IgnoreProp  },
+    {&EV_PA_HeaderBorderSize,          &UIServerBrowser::IgnoreProp  },
+    {&EV_PA_ColorHeaderBox,            &UIServerBrowser::IgnoreProp  },
+    {&EV_PA_ColorHeaderBoxText,        &UIServerBrowser::IgnoreProp  },
+    {&EV_PA_ColorRowOdd,               &UIServerBrowser::IgnoreProp  },
+    {&EV_PA_ColorRowEven,              &UIServerBrowser::SetRowColors},
+    {&EV_PA_ColorRowText,              &UIServerBrowser::SetRowColors},
+    {&EV_PA_ColorRowSelected,          &UIServerBrowser::IgnoreProp  },
+    {&EV_PA_ColorRowSelectedText,      &UIServerBrowser::IgnoreProp  },
+    {&EV_PA_SetHeaderFont,             &UIServerBrowser::SetHeaderFontProp},
+    {NULL,                             NULL                          }
+};
+
+// ------------------------------------------------------------------
+// ServerInfo / PlayerInfo boxes under the list
+// ------------------------------------------------------------------
+
+class UIServerInfo : public PABrowserListBase
+{
+    int m_seenVersion;
+
+public:
+    CLASS_PROTOTYPE(UIServerInfo);
+    UIServerInfo()
+        : m_seenVersion(-1)
+    {
+        AllowActivate(true);
+    }
+
+    void UpdateUIElement(void) override
+    {
+        float width = getClientFrame().size.width;
+
+        if (width <= 0) {
+            width = 269;
+        }
+        RemoveAllColumns();
+        AddColumn("Server", 0, width * 0.36f, false, false);
+        AddColumn("Info", 1, width * 0.64f, false, false);
+        setHeaderFont("Arial-12");
+        m_seenVersion = -1;
+        SyncItems();
+    }
+
+    void SyncItems(void)
+    {
+        const PABrowserServer *server = PA_Browser_Selected();
+
+        DeleteAllItems();
+        if (!server) {
+            AddItem(new PABrowserItem("Status", g_status.length() ? g_status.c_str() : "No server selected"));
+            AddItem(new PABrowserItem("Master", "Placeholder - no login needed"));
+        } else {
+            AddItem(new PABrowserItem("Name", server->name.c_str()));
+            AddItem(new PABrowserItem("Map", server->map.c_str()));
+            AddItem(new PABrowserItem("Game Type", server->gametype.c_str()));
+            AddItem(new PABrowserItem(
+                "Players",
+                server->clients >= 0 ? va("%d / %d", server->clients, server->maxClients)
+                                     : va("- / %d", server->maxClients > 0 ? server->maxClients : 0)
+            ));
+            AddItem(new PABrowserItem("Ping", server->ping >= 0 ? va("%d", server->ping) : "-"));
+            AddItem(new PABrowserItem("Address", server->address.c_str()));
+            AddItem(new PABrowserItem(
+                "Source", server->local ? "This server" : server->bookmark ? "Bookmark / LAN" : "LAN"
+            ));
+        }
+        m_seenVersion = g_version;
+    }
+
+    void Draw(void) override
+    {
+        if (m_seenVersion != g_version) {
+            SyncItems();
+        }
+        UIListCtrl::Draw();
+    }
+};
+
+CLASS_DECLARATION(UIListCtrl, UIServerInfo, NULL) {
+    {&EV_PA_PlayerInfoWidget,     &UIServerInfo::IgnoreProp       },
+    {&EV_PA_HeaderBorderSize,     &UIServerInfo::IgnoreProp       },
+    {&EV_PA_ColorHeaderBox,       &UIServerInfo::IgnoreProp       },
+    {&EV_PA_ColorHeaderBoxText,   &UIServerInfo::IgnoreProp       },
+    {&EV_PA_ColorRowOdd,          &UIServerInfo::IgnoreProp       },
+    {&EV_PA_ColorRowEven,         &UIServerInfo::SetRowColors     },
+    {&EV_PA_ColorRowText,         &UIServerInfo::SetRowColors     },
+    {&EV_PA_ColorRowSelected,     &UIServerInfo::IgnoreProp       },
+    {&EV_PA_ColorRowSelectedText, &UIServerInfo::IgnoreProp       },
+    {&EV_PA_SetHeaderFont,        &UIServerInfo::SetHeaderFontProp},
+    {NULL,                        NULL                            }
+};
+
+class UIPlayerInfo : public PABrowserListBase
+{
+    int m_seenVersion;
+    int m_queryTries;
+    int m_lastQuery;
+    str m_queriedAddress;
+
+public:
+    CLASS_PROTOTYPE(UIPlayerInfo);
+    UIPlayerInfo()
+        : m_seenVersion(-1)
+        , m_queryTries(0)
+        , m_lastQuery(0)
+    {
+        AllowActivate(true);
+    }
+
+    void UpdateUIElement(void) override
+    {
+        float width = getClientFrame().size.width;
+
+        if (width <= 0) {
+            width = 303;
+        }
+        RemoveAllColumns();
+        AddColumn("Player", 0, width * 0.72f, false, false);
+        AddColumn("Ping", 1, width * 0.28f, true, false);
+        setHeaderFont("Arial-12");
+        m_seenVersion = -1;
+        SyncItems();
+    }
+
+    void SyncItems(void)
+    {
+        const PABrowserServer *server = PA_Browser_Selected();
+
+        DeleteAllItems();
+        if (!server) {
+            AddItem(new PABrowserItem("No server selected", ""));
+        } else if (server->clients == 0) {
+            AddItem(new PABrowserItem("No players yet", ""));
+        } else {
+            AddItem(new PABrowserItem("Querying players...", ""));
+        }
+        m_seenVersion    = g_version;
+        m_queryTries     = 0;
+        m_lastQuery      = 0;
+        m_queriedAddress = server ? server->joinAddress : "";
+    }
+
+    void Draw(void) override
+    {
+        const PABrowserServer *server = PA_Browser_Selected();
+
+        if (m_seenVersion != g_version) {
+            SyncItems();
+        }
+        // getstatus for the player list, a few tries per selection.
+        if (server && server->clients != 0 && m_queryTries < 4
+            && cls.realtime - m_lastQuery > 2000) {
+            char status[4096];
+
+            m_lastQuery = cls.realtime;
+            m_queryTries++;
+            if (CL_ServerStatus(server->joinAddress.c_str(), status, sizeof(status))) {
+                // status = infostring, then ping "name" player lines
+                char *players = strchr(status, '\\');
+                int   count   = 0;
+
+                DeleteAllItems();
+                if (players) {
+                    char *save = NULL;
+                    char *tok;
+
+                    // Skip the infostring (first separated chunk is
+                    // key/value pairs; player lines contain a quote).
+                    for (tok = strtok_r(players, "\\", &save); tok;
+                         tok = strtok_r(NULL, "\\", &save)) {
+                        int   ping = 0;
+                        char *quote = strchr(tok, '"');
+
+                        if (!quote || sscanf(tok, "%d", &ping) != 1) {
+                            continue;
+                        }
+                        char *end = strchr(quote + 1, '"');
+
+                        if (end) {
+                            *end = 0;
+                        }
+                        AddItem(new PABrowserItem(quote + 1, va("%d", ping)));
+                        count++;
+                    }
+                }
+                if (!count) {
+                    AddItem(new PABrowserItem("No players yet", ""));
+                }
+                m_queryTries = 4;
+                Com_Printf("pa_browser: player list for %s: %d\n", server->address.c_str(), count);
+            }
+        }
+        UIListCtrl::Draw();
+    }
+};
+
+CLASS_DECLARATION(UIListCtrl, UIPlayerInfo, NULL) {
+    {&EV_PA_HeaderBorderSize,     &UIPlayerInfo::IgnoreProp       },
+    {&EV_PA_ColorHeaderBox,       &UIPlayerInfo::IgnoreProp       },
+    {&EV_PA_ColorHeaderBoxText,   &UIPlayerInfo::IgnoreProp       },
+    {&EV_PA_ColorRowOdd,          &UIPlayerInfo::IgnoreProp       },
+    {&EV_PA_ColorRowEven,         &UIPlayerInfo::SetRowColors     },
+    {&EV_PA_ColorRowText,         &UIPlayerInfo::SetRowColors     },
+    {&EV_PA_ColorRowSelected,     &UIPlayerInfo::IgnoreProp       },
+    {&EV_PA_ColorRowSelectedText, &UIPlayerInfo::IgnoreProp       },
+    {&EV_PA_SetHeaderFont,        &UIPlayerInfo::SetHeaderFontProp},
+    {NULL,                        NULL                            }
+};
+
+// ------------------------------------------------------------------
+// FilterSet DynamicPulldown + mp_filters FilterList
+// ------------------------------------------------------------------
+
+class UIDynamicPulldown : public UIPulldownMenuContainer
+{
+public:
+    CLASS_PROTOTYPE(UIDynamicPulldown);
+    UIDynamicPulldown() {}
+
+    void FrameInitialized(void) override
+    {
+        UIPulldownMenuContainer::FrameInitialized();
+        // Filter sets: LAN works now; Internet is the master
+        // placeholder (no login). Selecting either refreshes.
+        ClearPopups();
+        AddChoice("LAN Servers", "set ui_filter_set_name \"LAN Servers\"; set ui_hide_internet 1; pa_browser_refresh");
+        AddChoice(
+            "Internet (master placeholder)",
+            "set ui_filter_set_name \"Internet (placeholder)\"; set ui_hide_internet 0; pa_browser_refresh"
+        );
+        AddChoice("Bookmarks", "set ui_filter_set_name Bookmarks; pa_browser_refresh");
+    }
+
+private:
+    void AddChoice(const char *text, const char *command)
+    {
+        Event *ev = new Event("addpopup");
+
+        ev->AddString("MENU");
+        ev->AddString(text);
+        ev->AddString("command");
+        ev->AddString(command);
+        ProcessEvent(ev);
+    }
+};
+
+CLASS_DECLARATION(UIPulldownMenuContainer, UIDynamicPulldown, NULL) {
+    {NULL, NULL}
+};
+
+static Event EV_PA_SaveFilterSet("savefilterset", EV_DEFAULT, NULL, NULL, "Save filter set");
+static Event EV_PA_DeleteFilterSet("deletefilterset", EV_DEFAULT, NULL, NULL, "Delete filter set");
+
+class UIFilterList : public UIListBox
+{
+public:
+    CLASS_PROTOTYPE(UIFilterList);
+    UIFilterList() {}
+
+    void FrameInitialized(void) override
+    {
+        UIListBox::FrameInitialized();
+        if (!getNumItems()) {
+            AddItem("LAN Servers", "set ui_filter_set_name \"LAN Servers\"");
+            AddItem("Internet (master placeholder)", "set ui_filter_set_name \"Internet (placeholder)\"");
+            AddItem("Bookmarks", "set ui_filter_set_name Bookmarks");
+            setCurrentItem(1);
+        }
+    }
+
+    void SaveFilterSet(Event *)
+    {
+        // The ui_hide_* cvars are archived, so the current set is
+        // already persisted under ui_filter_set_name.
+        Com_Printf(
+            "pa_browser: filter set '%s' saved (archived cvars)\n",
+            Cvar_VariableString("ui_filter_set_name")
+        );
+    }
+
+    void DeleteFilterSet(Event *)
+    {
+        Cvar_Set("ui_filter_set_name", "LAN Servers");
+        Cvar_SetValue("ui_hide_empty", 0);
+        Cvar_SetValue("ui_hide_full", 0);
+        Cvar_SetValue("ui_hide_invader", 0);
+        Cvar_SetValue("ui_hide_tdm", 0);
+        Cvar_SetValue("ui_hide_ffa", 0);
+        Cvar_SetValue("ui_max_ping", 0);
+        Com_Printf("pa_browser: filter set reset to LAN Servers defaults\n");
+    }
+};
+
+CLASS_DECLARATION(UIListBox, UIFilterList, NULL) {
+    {&EV_PA_SaveFilterSet,   &UIFilterList::SaveFilterSet  },
+    {&EV_PA_DeleteFilterSet, &UIFilterList::DeleteFilterSet},
+    {NULL,                   NULL                          }
+};
+
+// ------------------------------------------------------------------
+// Console commands
+// ------------------------------------------------------------------
+
+static void PA_Browser_Refresh_f(void)
+{
+    CL_PA_Browser_Refresh();
+}
+
+static void PA_Browser_Join_f(void)
+{
+    if (Cmd_Argc() > 1) {
+        Com_Printf("pa_browser: joining %s\n", Cmd_Argv(1));
+        UI_SetReturnMenuToCurrent();
+        CL_Connect(Cmd_Argv(1), netadrtype_t::NA_UNSPEC);
+        return;
+    }
+    PA_Browser_JoinSelected();
+}
+
+static void PA_Browser_Add_f(void)
+{
+    str address;
+
+    if (Cmd_Argc() <= 1) {
+        Com_Printf("Usage: pa_browser_add <host[:port]>  (bookmark + list a server)\n");
+        return;
+    }
+    address = Cmd_Argv(1);
+    if (!strchr(address.c_str(), ':')) {
+        address += va(":%d", PORT_SERVER);
+    }
+    PA_Browser_SetBookmarked(address.c_str(), true);
+    PA_Browser_Rebuild();
+    Com_Printf("pa_browser: added %s (%d listed)\n", address.c_str(), (int)g_servers.size());
+}
+
+static void PA_Browser_Bookmark_f(void)
+{
+    // Basic screen Bookmark button (stuffcommand "bookmark").
+    PA_Browser_ToggleBookmark();
+}
+
+static void PA_Browser_Status_f(void)
+{
+    size_t i;
+
+    Com_Printf("pa_browser: %s\n", g_status.c_str());
+    for (i = 0; i < g_servers.size(); i++) {
+        Com_Printf(
+            "  %s%d. %s  %s  %s  %d/%d  ping %d  %s\n",
+            (int)i == g_selected ? "> " : "  ",
+            (int)i + 1,
+            g_servers[i].name.c_str(),
+            g_servers[i].map.c_str(),
+            g_servers[i].gametype.c_str(),
+            g_servers[i].clients,
+            g_servers[i].maxClients,
+            g_servers[i].ping,
+            g_servers[i].address.c_str()
+        );
+    }
+}
+
+static void PA_IP_Connect_f(void)
+{
+    const char *ip = Cvar_VariableString("ia_ip");
+
+    if (ip && *ip) {
+        Com_Printf("pa_browser: joining direct IP %s\n", ip);
+        UI_SetReturnMenuToCurrent();
+        CL_Connect(ip, netadrtype_t::NA_UNSPEC);
+    } else {
+        Com_Printf("pa_browser: Connect with no IP entered\n");
+    }
+}
+
+void CL_PA_Browser_InitCommands(void)
+{
+    PA_Browser_Defaults();
+    Cmd_AddCommand("pa_browser_refresh", PA_Browser_Refresh_f);
+    Cmd_AddCommand("pa_ip_connect", PA_IP_Connect_f);
+    Cmd_AddCommand("pa_browser_join", PA_Browser_Join_f);
+    Cmd_AddCommand("pa_browser_add", PA_Browser_Add_f);
+    Cmd_AddCommand("pa_browser_status", PA_Browser_Status_f);
+    Cmd_AddCommand("bookmark", PA_Browser_Bookmark_f);
+}

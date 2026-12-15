@@ -53,4 +53,5 @@ protected:
 
 public:
     void AddPopup(Event *ev);
+    void ClearPopups(void);
 };

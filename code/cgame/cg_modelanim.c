@@ -1024,6 +1024,52 @@ void CG_ProcessPlayerModel()
     cg_forceModel->modified        = qfalse;
 }
 
+
+/* PA player bodies: retail PA bodies are .hag/Granny (no .tik), so
+   the server spawns players model-less (hideModel) and CG_ModelAnim
+   used to drop them -- bots were invisible/unshootable-looking.
+   Publish a marker refEntity (RT_PORTALSURFACE draws nothing in
+   R_AddEntitySurfaces); the GL1 PA renderer recognises the 'PB'
+   shaderRGBA marker and draws the skinned .gr2 body/head/helmet
+   at this origin/axis, team from shaderRGBA[2], dead/firing bits
+   in [3] (bit0 dead, bit1 EF_PA_FIRING).  On AA
+   maps the renderer PA gate is off and the marker is inert. */
+static qboolean CG_PA_PlayerBodyMarker(centity_t *cent, qboolean bThirdPerson)
+{
+    entityState_t *s1 = &cent->currentState;
+    refEntity_t    ent;
+
+    if (s1->eType != ET_PLAYER) {
+        return qfalse;
+    }
+    if (s1->number == cg.snap->ps.clientNum && !bThirdPerson) {
+        return qfalse; /* own body: viewmodel only */
+    }
+    if (s1->number >= 0 && s1->number < MAX_CLIENTS
+        && cg.clientinfo[s1->number].team == TEAM_SPECTATOR) {
+        return qfalse;
+    }
+    if (cgs.gametype > GT_FFA && !(s1->eFlags & EF_ANY_TEAM)) {
+        return qfalse; /* spectator / not yet teamed */
+    }
+    memset(&ent, 0, sizeof(ent));
+    ent.reType       = RT_PORTALSURFACE;
+    ent.entityNumber = s1->number;
+    VectorCopy(cent->lerpOrigin, ent.origin);
+    VectorCopy(cent->lerpOrigin, ent.oldorigin);
+    AnglesToAxis(cent->lerpAngles, ent.axis);
+    ent.shaderRGBA[0] = 'P';
+    ent.shaderRGBA[1] = 'B';
+    ent.shaderRGBA[2] = (s1->eFlags & EF_AXIS) ? 1 : 0;
+    ent.shaderRGBA[3] = ((s1->eFlags & EF_DEAD) ? 1 : 0)
+                      | ((s1->eFlags & EF_PA_FIRING) ? 2 : 0);
+    /* PA weapon index+1 (server packs it in skinNum; 0 = unknown,
+       renderer falls back to the Garand bots spawn with) */
+    ent.skinNum = s1->skinNum;
+    cgi.R_AddRefEntityToScene(&ent, ENTITYNUM_NONE);
+    return qtrue;
+}
+
 /*
 ===============
 CG_ModelAnim
@@ -1091,8 +1137,9 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
         VectorCopy(cent->lerpOrigin, cg.sky_origin);
     }
 
-    // if set to invisible, skip
+    // if set to invisible, skip (PA players: marker body instead)
     if (!s1->modelindex) {
+        CG_PA_PlayerBodyMarker(cent, bThirdPerson);
         return;
     }
 
@@ -1213,7 +1260,8 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     }
 
     if (!model.tiki) {
-        // still no model
+        // still no model (PA .hag body: marker for the renderer)
+        CG_PA_PlayerBodyMarker(cent, bThirdPerson);
         return;
     }
 

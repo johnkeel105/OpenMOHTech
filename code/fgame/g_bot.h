@@ -54,3 +54,4 @@ void         G_BotPostInit();
 void         G_SpawnBots();
 const char  *G_GetRandomAlliedPlayerModel();
 const char  *G_GetRandomGermanPlayerModel();
+void         G_PA_AssignBotName(gentity_t *ent, int team);

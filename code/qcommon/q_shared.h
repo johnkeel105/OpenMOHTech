@@ -29,7 +29,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 extern "C" {
 #endif
 
-#define PRODUCT_NAME					"OpenMoHAA"
+#define PRODUCT_NAME					"OpenMOHTech"
 #define PRODUCT_DATE					__DATE__
 
 #define BASEGAME				"main"
@@ -82,8 +82,8 @@ extern "C" {
 
 #define CONFIG_PREFIX			"omconfig"
 
-#define CLIENT_WINDOW_TITLE		PRODUCT_NAME
-#define CLIENT_WINDOW_MIN_TITLE PRODUCT_NAME
+#define CLIENT_WINDOW_TITLE		"OpenMOHTech"
+#define CLIENT_WINDOW_MIN_TITLE "OpenMOHTech"
     
 #define MAX_MASTER_SERVERS      5	// number of supported master servers
 

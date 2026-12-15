@@ -81,7 +81,8 @@ UIPulldownMenu::UIPulldownMenu()
     m_highlightFGColor   = (UColor)UHudColor;
 
     // uninitialized in original game
-    m_submenuptr = NULL;
+    m_submenuptr  = NULL;
+    m_bPopupPinned = false;
 
     // Added in OPM
     //  This is so the window manager knows it can be activated
@@ -107,8 +108,17 @@ UIRect2D UIPulldownMenu::getAlignmentRect(UIWidget *parent)
 
     UIRect2D parentRect = parent->getClientFrame();
     if (m_bVirtual) {
-        m_vVirtualScale[0] = (float)uid.vidWidth / SCREEN_WIDTH;
-        m_vVirtualScale[1] = (float)uid.vidHeight / SCREEN_HEIGHT;
+        // Follow the owning widget's scale (authored virtualdim +
+        // ui_menu_scale), not a hard-coded 640x480: PA shell menus
+        // author at 1024x768, server menus at 640x480, and the
+        // arrow/popup must match the label beside them.
+        const vec2_t& parentScale = parent->getVirtualScale();
+        if (parentScale[0] > 0 && parentScale[1] > 0) {
+            m_vVirtualScale[0] = parentScale[0];
+            m_vVirtualScale[1] = parentScale[1];
+        } else {
+            SetVirtualScale(m_vVirtualScale);
+        }
     }
 
     int maxheight = m_font->getHeight(m_bVirtual ? m_vVirtualScale : NULL);
@@ -122,7 +132,17 @@ UIRect2D UIPulldownMenu::getAlignmentRect(UIWidget *parent)
         }
     }
 
-    return UIRect2D(parentRect.pos.x, parentRect.pos.y, parentRect.size.width, (maxheight + 4) * m_vVirtualScale[1]);
+    // PA server menus author the pulldown as a 16-wide arrow with
+    // the current value in a label beside it; clicking the value
+    // must open the list too, so the hit frame extends over the
+    // label (176 authored units: arrow + 160 label). Drawing
+    // still only paints the arrow/title at the left.
+    float hitWidth = parentRect.size.width;
+    if (m_bVirtual && hitWidth < 176.0f * m_vVirtualScale[0]) {
+        hitWidth = 176.0f * m_vVirtualScale[0];
+    }
+
+    return UIRect2D(parentRect.pos.x, parentRect.pos.y, hitWidth, (maxheight + 4) * m_vVirtualScale[1]);
 }
 
 float UIPulldownMenu::getDescWidth(uipull_describe *desc)
@@ -215,6 +235,16 @@ void UIPulldownMenu::MouseDragged(Event *ev)
             }
             atx += width;
         }
+        if (newSubMenu == -1 && m_desc.NumObjects()) {
+            // Click in the extended hit area (over the value
+            // label): open the last/only menu.
+            newSubMenu          = m_desc.NumObjects();
+            subdesc             = m_desc.ObjectAt(newSubMenu);
+            subRect.pos.x       = m_vVirtualScale[0] * 2;
+            subRect.pos.y       = 0.0f;
+            subRect.size.width  = getDescWidth(subdesc) * m_vVirtualScale[0];
+            subRect.size.height = m_frame.size.height;
+        }
     }
 
     if (newSubMenu == m_submenu || newSubMenu == -1) {
@@ -261,20 +291,44 @@ void UIPulldownMenu::MouseDragged(Event *ev)
 
 void UIPulldownMenu::MouseReleased(Event *ev)
 {
-    if (uWinMan.getFirstResponder() == this) {
-        uWinMan.setFirstResponder(NULL);
-        UIPoint2D    point(ev->GetFloat(1), ev->GetFloat(2));
-        UIPopupMenu *menu = MenuFromPoint(point);
-        if (menu) {
-            menu->MouseReleased(ev);
+    UIPoint2D    point(ev->GetFloat(1), ev->GetFloat(2));
+    UIPopupMenu *menu = MenuFromPoint(point);
+
+    if (menu) {
+        // Released over a popup item: select it (press-drag-release
+        // and click-then-click both end here).
+        if (uWinMan.getFirstResponder() == this) {
+            uWinMan.setFirstResponder(NULL);
         }
+        menu->MouseReleased(ev);
+        if (m_submenu != -1) {
+            m_submenuptr->Disconnect(this, W_Destroyed);
+            delete m_submenuptr;
+            m_submenu = -1;
+        }
+        m_bPopupPinned = false;
+        return;
     }
 
+    if (m_submenu != -1 && !m_bPopupPinned) {
+        // Plain click on the arrow/value: keep the list open for
+        // a second click on an item instead of requiring
+        // press-drag-release. Clicking the arrow again (or
+        // selecting) closes it.
+        m_bPopupPinned = true;
+        uWinMan.setFirstResponder(this);
+        return;
+    }
+
+    if (uWinMan.getFirstResponder() == this) {
+        uWinMan.setFirstResponder(NULL);
+    }
     if (m_submenu != -1) {
         m_submenuptr->Disconnect(this, W_Destroyed);
         delete m_submenuptr;
         m_submenu = -1;
     }
+    m_bPopupPinned = false;
 }
 
 void UIPulldownMenu::ChildKilled(Event *ev)
@@ -301,6 +355,20 @@ void UIPulldownMenu::AddUIPopupDescribe(const char *title, uipopup_describe *d)
     }
 
     pd->desc.AddObject(d);
+}
+
+// Remove popup items but keep the pulldown entries themselves
+// (they carry the arrow shaders). The describes are owned by
+// UIPulldownMenuContainer, which deletes them.
+void UIPulldownMenu::ClearPopups(void)
+{
+    for (int i = 1; i <= m_desc.NumObjects(); i++) {
+        uipull_describe *pd = m_desc.ObjectAt(i);
+        while (pd->desc.NumObjects()) {
+            pd->desc.RemoveObjectAt(1);
+        }
+    }
+    m_submenu = -1;
 }
 
 void UIPulldownMenu::setHighlightFGColor(UColor c)

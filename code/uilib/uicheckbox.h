@@ -29,6 +29,10 @@ class UICheckBox : public UIWidget
     UIReggedMaterial *m_checked_material;
     UIReggedMaterial *m_unchecked_material;
     bool              m_checked;
+    // Pacific Assault linkcvar2: radio-button checkbox, checked
+    // when the cvar equals m_linkcvar2_value; clicking sets it.
+    str               m_linkcvar2_name;
+    int               m_linkcvar2_value;
     bool              m_depressed;
     float             m_check_width;
     float             m_check_height;
@@ -48,12 +52,24 @@ private:
     void SetUncheckedCommand(Event *ev);
     void SetCheckedShader(Event *ev);
     void SetUncheckedShader(Event *ev);
+    void SetLinkCvar2(Event *ev);
+    void SetSelectedValue(Event *ev);
 
 public:
     UICheckBox(void);
 
     void UpdateData(void) override;
     bool isChecked(void);
+};
+
+// Pacific Assault RadioButton: linkcvar + SelectedValue, checked
+// when the cvar equals the value (advanced mods download mode).
+class UIRadioButton : public UICheckBox
+{
+public:
+    CLASS_PROTOTYPE(UIRadioButton);
+
+    UIRadioButton(void);
 };
 
 extern Event EV_UICheckBox_SetCheckedCommand;

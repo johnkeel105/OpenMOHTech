@@ -4101,6 +4101,20 @@ shader_t *R_PA_CreateLayerShader( const char *name, image_t *image,
 		/* terrain lightmap inset: multiply at equal depth */
 		unfoggedStages[0].stateBits = GLS_SRCBLEND_DST_COLOR |
 			GLS_DSTBLEND_ZERO | GLS_DEPTHFUNC_EQUAL;
+	} else if ( mode == 7 ) {
+		/* PA terrain hillshade: multiply blend, depth
+		   test, no depth write.  Vertex colour carries
+		   strength (white = neutral). */
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_DST_COLOR |
+			GLS_DSTBLEND_ZERO;
+	} else if ( mode == 8 ) {
+		/* PA projected shadow decal: black silhouette
+		   alpha, no depth write.  SS_BLEND1 so it draws
+		   after the water plane (SS_BLEND0): DUKW/dock
+		   shadows sit on the water. */
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
+			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+		shader.sort = SS_BLEND1;
 	} else if ( mode == 3 ) {
 		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
 			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;

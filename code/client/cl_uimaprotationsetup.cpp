@@ -22,6 +22,52 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "cl_ui.h"
 #include "cl_uimaprotationsetup.h"
+#include "../uilib/uimenu.h"
+
+// Pacific Assault MP maps are dm/*_INV (8 invasion maps, also used
+// for PA FFA/Team DM); Allied Assault MP maps are dm/mohdm* etc.
+// With both games' data mounted in one main/ (one engine, four
+// games), each game's Create screen must list only its own maps:
+// PA screens (wizardMaps/advancedMaps widgets, or the PA shell
+// root loaded) show *_INV only, AA screens exclude *_INV.
+static bool PA_IsInvasionMap(const char *mapName)
+{
+    size_t len = strlen(mapName);
+    return len > 4 && !Q_stricmp(mapName + len - 4, "_inv");
+}
+
+static bool PA_IsPAContext(const char *widgetName)
+{
+    if (widgetName
+        && (!Q_stricmp(widgetName, "wizardMaps") || !Q_stricmp(widgetName, "advancedMaps")
+            || !Q_stricmp(widgetName, "wizardRotation") || !Q_stricmp(widgetName, "advancedRotation")
+            || !Q_stricmp(widgetName, "advancedRotationGametype"))) {
+        return true;
+    }
+    return menuManager.FindMenu("shell_mainmenu") != NULL;
+}
+
+// Rotation cvar for the current g_maprotation_filter. PA adds the
+// "inv" (Invasion) filter the AA code did not know.
+static const char *PA_RotationCvarName(void)
+{
+    cvar_t *filter = Cvar_Get("g_maprotation_filter", "ffa", 0);
+
+    if (!Q_stricmp(filter->string, "inv")) {
+        return "ui_maplist_inv";
+    } else if (!Q_stricmp(filter->string, "obj")) {
+        return "ui_maplist_obj";
+    } else if (!Q_stricmp(filter->string, "tow")) {
+        return "ui_maplist_tow";
+    } else if (!Q_stricmp(filter->string, "lib")) {
+        return "ui_maplist_lib";
+    } else if (!Q_stricmp(filter->string, "team")) {
+        return "ui_maplist_team";
+    } else if (!Q_stricmp(filter->string, "round")) {
+        return "ui_maplist_round";
+    }
+    return "ui_maplist_ffa";
+}
 
 Event EV_MapListBox_RefreshMapList
 (
@@ -41,12 +87,39 @@ Event EV_MapRotationListBox_RefreshRotationList
     "Refreshed the map rotation list."
 );
 
+Event EV_MapRotationListBox_RefreshGametypeRotationList
+(
+    "RefreshGametypeRotationList",
+    EV_DEFAULT,
+    NULL,
+    NULL,
+    "Refreshes the per-map gametype rotation list (Pacific Assault advanced create)."
+);
+
+Event EV_MapRotationListBox_AttachRightList
+(
+    "attachrightlist",
+    EV_DEFAULT,
+    "s",
+    "listname",
+    "Attach the parallel gametype list (Pacific Assault advanced create)"
+);
+
 CLASS_DECLARATION(UIListBox, UIMapRotationListBox, NULL) {
-    {&EV_MapRotationListBox_RefreshRotationList, &UIMapRotationListBox::RefreshRotationList},
-    {NULL,                                       NULL                                      }
+    {&EV_MapRotationListBox_RefreshRotationList,         &UIMapRotationListBox::RefreshRotationList        },
+    {&EV_MapRotationListBox_RefreshGametypeRotationList, &UIMapRotationListBox::RefreshGametypeRotationList},
+    {&EV_MapRotationListBox_AttachRightList,             &UIMapRotationListBox::AttachRightList            },
+    {NULL,                                               NULL                                              }
 };
 
 UIMapRotationListBox::UIMapRotationListBox() {}
+
+void UIMapRotationListBox::AttachRightList(Event *ev)
+{
+    // The gametype list beside the rotation list refreshes from
+    // ui_rotation_gametypes on show; no live link needed.
+    Com_Printf("attachrightlist: %s\n", ev->GetString(1).c_str());
+}
 
 void UIMapRotationListBox::RefreshRotationList(Event *ev)
 {
@@ -56,40 +129,90 @@ void UIMapRotationListBox::RefreshRotationList(Event *ev)
 
 void UIMapRotationListBox::PopulateRotationList()
 {
-    cvar_t     *filter;
     cvar_t     *maplistVar;
     const char *token;
     char        mapBuffer[1024];
+    bool        bPA = PA_IsPAContext(getName());
 
-    filter = Cvar_Get("g_maprotation_filter", "ffa", 0);
-    if (!Q_stricmp(filter->string, "obj")) {
-        maplistVar = Cvar_Get("ui_maplist_obj", "", 0);
-    } else if (!Q_stricmp(filter->string, "tow")) {
-        maplistVar = Cvar_Get("ui_maplist_tow", "", 0);
-    } else if (!Q_stricmp(filter->string, "lib")) {
-        maplistVar = Cvar_Get("ui_maplist_lib", "", 0);
-    } else if (!Q_stricmp(filter->string, "team")) {
-        maplistVar = Cvar_Get("ui_maplist_team", "", 0);
-    } else if (!Q_stricmp(filter->string, "round")) {
-        maplistVar = Cvar_Get("ui_maplist_round", "", 0);
-    } else {
-        maplistVar = Cvar_Get("ui_maplist_ffa", "", 0);
+    maplistVar = Cvar_Get(PA_RotationCvarName(), "", 0);
+
+    // Pacific Assault default rotation is every invasion map
+    // (reference_mp_create.jpg: rotation list holds all 8
+    // dm/mp_*_inv). Seed it when nothing is stored yet; the
+    // add/remove/up/down commands then edit the cvar.
+    if (bPA && !*maplistVar->string) {
+        char **filenames;
+        int    numfiles;
+        int    i;
+        str    seeded;
+
+        filenames = FS_ListFiles("maps/dm/", ".bsp", qfalse, &numfiles);
+        for (i = 0; i < numfiles; i++) {
+            char mapName[256];
+
+            Q_strncpyz(mapName, filenames[i], sizeof(mapName));
+            mapName[strlen(mapName) - 4] = 0;
+            if (!PA_IsInvasionMap(mapName) || !COM_IsMapValid(mapName)) {
+                continue;
+            }
+            seeded += "dm/";
+            seeded += mapName;
+            seeded += " ";
+        }
+        FS_FreeFileList(filenames);
+        if (seeded.length()) {
+            Cvar_Set(PA_RotationCvarName(), seeded);
+            maplistVar = Cvar_Get(PA_RotationCvarName(), "", 0);
+        }
     }
 
     Q_strncpyz(mapBuffer, maplistVar->string, sizeof(mapBuffer));
 
-    for (token = strtok(mapBuffer, " /"); token; token = strtok(NULL, " /")) {
-        if (!Q_stricmp(token, "dm")) {
-            continue;
+    for (token = strtok(mapBuffer, " "); token; token = strtok(NULL, " ")) {
+        if (bPA) {
+            // Retail PA rotation list shows the dm/ prefix.
+            if (PA_IsInvasionMap(token)) {
+                AddItem(token, NULL);
+            }
+        } else {
+            const char *base = strrchr(token, '/');
+            base             = base ? base + 1 : token;
+            if (!PA_IsInvasionMap(base)) {
+                AddItem(base, NULL);
+            }
         }
-        if (!Q_stricmp(token, "obj")) {
-            continue;
-        }
-        if (!Q_stricmp(token, "lib")) {
-            continue;
-        }
+    }
+}
 
-        AddItem(token, NULL);
+void UIMapRotationListBox::RefreshGametypeRotationList(Event *ev)
+{
+    // Advanced create: one gametype label per rotation entry,
+    // stored parallel to the rotation in ui_rotation_gametypes
+    // (space-separated ui_gametype values). Entries without a
+    // stored value show the currently selected gametype.
+    cvar_t     *rotationVar = Cvar_Get(PA_RotationCvarName(), "", 0);
+    cvar_t     *typesVar    = Cvar_Get("ui_rotation_gametypes", "", 0);
+    char        rotationBuffer[1024];
+    char        typesBuffer[1024];
+    const char *token;
+    const char *typeToken;
+    char       *typeSave = NULL;
+
+    DeleteAllItems();
+    Q_strncpyz(rotationBuffer, rotationVar->string, sizeof(rotationBuffer));
+    Q_strncpyz(typesBuffer, typesVar->string, sizeof(typesBuffer));
+    typeToken = strtok_r(typesBuffer, " ", &typeSave);
+
+    for (token = strtok(rotationBuffer, " "); token; token = strtok(NULL, " ")) {
+        int gametype = typeToken ? atoi(typeToken) : Cvar_VariableIntegerValue("ui_gametype");
+
+        if (!PA_IsInvasionMap(token)) {
+            continue;
+        }
+        AddItem(gametype == 6 ? "Invader" : gametype == 2 ? "Team DM" : "Free For All", NULL);
+        if (typeToken) {
+            typeToken = strtok_r(NULL, " ", &typeSave);
+        }
     }
 }
 
@@ -116,9 +239,15 @@ void UIMapListBox::PopulateMapList()
     bool    bTugOfWar   = false;
     bool    bObjective  = false;
     bool    bLiberation = false;
+    bool    bPA         = PA_IsPAContext(getName());
 
     filter = Cvar_Get("g_maprotation_filter", "ffa", 0);
-    if (!Q_stricmp(filter->string, "lib")) {
+    if (bPA) {
+        // Pacific Assault: every mode (Invasion/Team DM/FFA)
+        // plays on the dm/*_INV maps; AA mohdm/obj/lib maps
+        // mounted alongside must not be listed here.
+        path = "maps/dm/";
+    } else if (!Q_stricmp(filter->string, "lib")) {
         path        = "maps/lib/";
         bLiberation = true;
     } else if (!Q_stricmp(filter->string, "obj") || !Q_stricmp(filter->string, "tow")) {
@@ -147,6 +276,11 @@ void UIMapListBox::PopulateMapList()
         mapName[strlen(mapName) - 4] = 0;
 
         if (!COM_IsMapValid(mapName)) {
+            continue;
+        }
+
+        // Game filter: PA lists only *_INV, AA never lists them.
+        if (bPA != PA_IsInvasionMap(mapName)) {
             continue;
         }
 
@@ -198,7 +332,7 @@ void UIMapListBox::PopulateMapList()
         }
     }
 
-    if (bObjective) {
+    if (bObjective && !bPA) {
         path = "maps/lib/";
 
         filenames = FS_ListFiles(path, ".bsp", qfalse, &numfiles);
@@ -221,7 +355,7 @@ void UIMapListBox::PopulateMapList()
         }
     }
 
-    if (!bTugOfWar && !bObjective && !bLiberation) {
+    if (!bPA && !bTugOfWar && !bObjective && !bLiberation) {
         int type;
 
         for (type = 0; type < 2; type++) {
@@ -337,7 +471,9 @@ void UIRotationApplyButton::Released(Event *ev)
     bool       bLiberation = false;
 
     filter = Cvar_Get("g_maprotation_filter", "ffa", 0);
-    if (!Q_stricmp(filter->string, "obj")) {
+    if (!Q_stricmp(filter->string, "inv")) {
+        cvarName = "ui_maplist_inv";
+    } else if (!Q_stricmp(filter->string, "obj")) {
         cvarName   = "ui_maplist_obj";
         bObjective = true;
     } else if (!Q_stricmp(filter->string, "tow")) {

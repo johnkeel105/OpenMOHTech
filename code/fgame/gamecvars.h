@@ -326,6 +326,9 @@ extern cvar_t *g_bot_initial_spawn_delay;
  * 
  */
 extern cvar_t *g_bot_manualmove;
+// Pacific Assault: direct-steer bots when the Recast navmesh has no path
+// (PA terrain lives in .ter/.wld, not in the BSP the navmesh is built from).
+extern cvar_t *g_pa_bot_steer;
 
 extern cvar_t *g_rankedserver;
 extern cvar_t *g_spectatefollow_firstperson;

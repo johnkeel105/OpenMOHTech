@@ -118,9 +118,55 @@ void BotController::GetEyeInfo(usereyes_t *eyeinfo)
     *eyeinfo = m_botEyes;
 }
 
+// Cached: FS_ReadFile per think would hitch the server frame.
+static bool PA_BotMap()
+{
+    static str  cachedMap;
+    static bool cachedPA = false;
+    if (cachedMap != level.mapname) {
+        cachedMap = level.mapname;
+        cachedPA  = gi.FS_ReadFile(va("maps/%s.wld", level.mapname.c_str()), NULL, qtrue) != -1;
+    }
+    return cachedPA;
+}
+
 void BotController::UpdateBotStates(void)
 {
     m_botCmd.serverTime = level.svsTime;
+
+    {
+        static int lastLog = 0;
+        if (level.inttime >= lastLog + 10000) {
+            lastLog = level.inttime;
+            gi.Printf(
+                "PA_Bot: think %s team %i dead %i spectator %i moving %i origin (%.0f %.0f %.0f) goal (%.0f %.0f %.0f) fwd %i atk %i cur %i enemy %i weap %i states %i\n",
+                controlledEnt->client ? controlledEnt->client->pers.netname : "?",
+                (int)controlledEnt->GetTeam(), (int)controlledEnt->IsDead(),
+                (int)controlledEnt->IsSpectator(), (int)movement.IsMoving(),
+                controlledEnt->origin.x, controlledEnt->origin.y, controlledEnt->origin.z,
+                movement.GetCurrentGoal().x, movement.GetCurrentGoal().y, movement.GetCurrentGoal().z,
+                (int)m_botCmd.forwardmove, m_iAttackTime, m_iCuriousTime,
+                (int)(m_pEnemy != NULL), (int)(controlledEnt->GetActiveWeapon(WEAPON_MAIN) != NULL),
+                (int)m_StateFlags
+            );
+        }
+    }
+
+    if (controlledEnt->IsDead() || controlledEnt->IsSpectator()) {
+        // The bot should respawn
+        m_botCmd.buttons ^= BUTTON_ATTACKLEFT;
+        /* PA FFA: the attack-button respawn path never fired for
+           bots (verified: dead bot stayed dead minutes), so post
+           the respawn event directly, once per death. */
+        if (PA_BotMap() && controlledEnt->IsDead()
+            && !controlledEnt->EventPending(EV_Player_Respawn)) {
+            controlledEnt->PostEvent(EV_Player_Respawn, 2.0f);
+            gi.Printf("PA_Bot: %s dead, respawn in 2s\n",
+                      controlledEnt->client
+                          ? controlledEnt->client->pers.netname : "?");
+        }
+        return;
+    }
 
     if (g_bot_manualmove->integer) {
         m_botCmd.buttons = 0;
@@ -157,10 +203,20 @@ void BotController::UpdateBotStates(void)
         return;
     }
 
-    if (controlledEnt->IsDead() || controlledEnt->IsSpectator()) {
-        // The bot should respawn
-        m_botCmd.buttons ^= BUTTON_ATTACKLEFT;
-        return;
+    if (PA_BotMap() && controlledEnt->origin.z < -2000) {
+        // Fell through a terrain-heightfield hole: put the bot back on
+        // a spawn point instead of falling forever.
+        for (int i = 1; i <= level.m_SimpleArchivedEntities.NumObjects(); i++) {
+            SimpleArchivedEntity *ent = level.m_SimpleArchivedEntities.ObjectAt(i);
+            if (!Q_stricmp(ent->getClassID(), "info_player_deathmatch")) {
+                gi.Printf("PA_Bot: %s fell out of world, respawn teleport\n",
+                    controlledEnt->client ? controlledEnt->client->pers.netname : "?");
+                controlledEnt->setOrigin(ent->origin + Vector(0, 0, 32));
+                controlledEnt->velocity = vec_zero;
+                movement.ClearMove();
+                break;
+            }
+        }
     }
 
     m_botCmd.buttons |= BUTTON_RUN;
@@ -611,6 +667,36 @@ void BotController::State_Idle(void)
             if (movement.MoveDone()) {
                 m_vLastDeathPos = vec_zero;
             }
+        } else if (g_pa_bot_steer && g_pa_bot_steer->integer && PA_BotMap()) {
+            // Pacific Assault: no usable navmesh over .ter terrain, so
+            // wander between the map's deathmatch spawn points (59-391
+            // per invasion map) using direct steering.  Enemy contact
+            // still goes through the normal Attack state.
+            // Spawn points are SimpleArchivedEntities, not g_entities,
+            // so G_FindClass cannot see them.
+            Vector best;
+            bool   haveBest = false;
+            int     count = 0;
+            for (int i = 1; i <= level.m_SimpleArchivedEntities.NumObjects(); i++) {
+                SimpleArchivedEntity *ent = level.m_SimpleArchivedEntities.ObjectAt(i);
+                const char *classname     = ent->getClassID();
+                if (Q_stricmp(classname, "info_player_deathmatch")
+                    && Q_stricmp(classname, "info_player_allied")
+                    && Q_stricmp(classname, "info_player_axis")) {
+                    continue;
+                }
+                if ((ent->origin - controlledEnt->origin).lengthXYSquared() < Square(512)) {
+                    continue;
+                }
+                count++;
+                if (!(rand() % count)) {
+                    best     = ent->origin;
+                    haveBest = true;
+                }
+            }
+            if (haveBest) {
+                movement.MoveTo(best);
+            }
         } else {
             Vector randomDir(G_CRandom(16), G_CRandom(16), G_CRandom(16));
             Vector preferredDir;
@@ -830,6 +916,93 @@ void BotController::State_Attack(void)
 
     if (bCanSee) {
         if (!pWeap) {
+            /* Pacific Assault: no Weapon entity exists (.hag guns
+               fire from Player think on BUTTON_ATTACKLEFT with
+               authored DM stats), so drive the trigger here:
+               reaction delay, burst discipline, distance-scaled
+               aim error.  Authored delay/clip/reload/damage are
+               enforced by the PA fire path itself. */
+            if (!PA_BotMap()) {
+                return;
+            }
+            float fDist = sqrt(fDistanceSquared);
+            if (!m_iLastSeenTime || level.inttime > m_iLastSeenTime + 2000) {
+                if (!m_iLastUnseenTime) {
+                    m_iLastUnseenTime = level.inttime;
+                }
+            }
+            /* aim at chest with error growing with distance */
+            if (level.inttime >= m_iLastAimTime + 100) {
+                float err = Q_min(fDist * 0.02f, 24.0f)
+                            * (g_bot_attack_spreadmult
+                                   ? g_bot_attack_spreadmult->value : 1.0f);
+                m_vAimOffset[0] = G_CRandom(err);
+                m_vAimOffset[1] = G_CRandom(err);
+                m_vAimOffset[2] = G_CRandom(err * 0.5f);
+                m_iLastAimTime  = level.inttime;
+            }
+            rotation.AimAt(m_pEnemy->origin + Vector(0, 0, 48) + m_vAimOffset);
+            m_iAttackTime        = level.inttime + 1000;
+            m_iAttackStopAimTime = level.inttime + 3000;
+            m_vLastEnemyPos      = m_pEnemy->origin;
+            /* close in when far, hold position to shoot when near */
+            if (fDist > 600 && !movement.IsMoving()) {
+                movement.MoveTo(m_vLastEnemyPos);
+            } else if (fDist <= 600) {
+                movement.ClearMove();
+            }
+            /* reaction time: 250-650ms, longer at range */
+            int react = 250 + (controlledEnt->entnum * 137) % 400
+                        + (int)Q_min(fDist * 0.1f, 300.0f);
+            if (m_iLastUnseenTime
+                && level.inttime <= m_iLastUnseenTime + react) {
+                m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
+                m_iLastSeenTime = level.inttime;
+                return;
+            }
+            m_iLastUnseenTime = 0;
+            m_iLastSeenTime   = level.inttime;
+            /* CanSee traces BSP only; PA terrain is heightfield, so
+               verify line of sight or bots shoot hills forever */
+            {
+                trace_t los = G_Trace(
+                    controlledEnt->origin + Vector(0, 0, controlledEnt->viewheight),
+                    vec_zero, vec_zero, m_pEnemy->origin + Vector(0, 0, 48),
+                    controlledEnt, MASK_PLAYERSOLID, false, "PA bot LOS"
+                );
+                if (los.fraction < 0.95f
+                    && (!los.ent || los.ent->entity != m_pEnemy)) {
+                    m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
+                    if (!movement.IsMoving()) {
+                        movement.MoveTo(m_vLastEnemyPos);
+                    }
+                    return;
+                }
+            }
+            if (fDist > 4000) {
+                m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
+                return;
+            }
+            /* bursts: ~0.8s firing, ~0.7s pause (authored semi-auto
+               delay still gates individual shots) */
+            if (m_iLastBurstTime) {
+                if (level.inttime > m_iLastBurstTime + 700) {
+                    m_iLastBurstTime      = 0;
+                    m_iContinuousFireTime = 0;
+                } else {
+                    m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
+                    return;
+                }
+            }
+            m_iContinuousFireTime += level.intframetime;
+            if (m_iContinuousFireTime > 800) {
+                m_iLastBurstTime = level.inttime;
+                m_botCmd.buttons &= ~BUTTON_ATTACKLEFT;
+                return;
+            }
+            /* toggle: semi-auto fire path needs button edges */
+            m_botCmd.buttons ^= BUTTON_ATTACKLEFT;
+            m_iLastFireTime = level.inttime;
             return;
         }
 

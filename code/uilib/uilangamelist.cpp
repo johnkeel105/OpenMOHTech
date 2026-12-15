@@ -469,8 +469,9 @@ void UILanGameList::Realign(void)
     if (m_bVirtual) {
         vec2_t vNewVirtualScale;
 
-        vNewVirtualScale[0] = uid.vidWidth / 640.0;
-        vNewVirtualScale[1] = uid.vidHeight / 480.0;
+        // Aspect-keep uniform scale (see UIWidget::SetVirtualScale)
+        vNewVirtualScale[0] = vNewVirtualScale[1] =
+            uid.vidWidth / 640.0 < uid.vidHeight / 480.0 ? uid.vidWidth / 640.0 : uid.vidHeight / 480.0;
         bVirtualChanged     = VectorCompare2D(m_vVirtualScale, vNewVirtualScale) == 0;
     }
 

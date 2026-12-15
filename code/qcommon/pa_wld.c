@@ -494,10 +494,320 @@ static void PA_Walk( const paNode_t *node, paStats_t *stats ) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Pacific .ter heightfield collision (basic)                          */
+/*                                                                     */
+/* Leaf patches are located by the same counts triple the renderer    */
+/* uses (1536 indices, 289 verts, 3072 index bytes; TER_FORMAT.md)    */
+/* and rasterized into a 513x513 height grid over the terrain         */
+/* extents.  Where LOD patches overlap, the finest patch wins.        */
+/* This is ground collision only: props/buildings still collide via   */
+/* BSP brushes, and there is no Havok (physics-off strategy).          */
+/* ------------------------------------------------------------------ */
+
+#define PA_HF_N 513
+static float *pa_hfHeights;		/* PA_HF_N * PA_HF_N, world z */
+static float pa_hfMins[2];
+static float pa_hfCell;			/* world units per grid step */
+static qboolean pa_hfValid;
+
+static unsigned int PA_HfRd32( const byte *d, int off ) {
+	return (unsigned int)d[off] | ( (unsigned int)d[off+1] << 8 ) |
+		( (unsigned int)d[off+2] << 16 ) |
+		( (unsigned int)d[off+3] << 24 );
+}
+static float PA_HfRdF( const byte *d, int off ) {
+	unsigned int u = PA_HfRd32( d, off ); float f;
+	memcpy( &f, &u, 4 ); return f;
+}
+
+static void PA_Terrain_ClearHeightfield( void ) {
+	if ( pa_hfHeights ) Z_Free( pa_hfHeights );
+	pa_hfHeights = NULL;
+	pa_hfValid = qfalse;
+}
+
+static void PA_Terrain_LoadHeightfield( void ) {
+	char path[MAX_QPATH];
+	byte *d = NULL;
+	long len;
+	int off, patches = 0, filled = 0, i;
+	float mins[3], scale[3], extent;
+	short *span;	/* finest patch span per cell, local units */
+
+	PA_Terrain_ClearHeightfield();
+#ifdef PA_RENDERER_SHIM
+	return;	/* renderer copy never traces */
+#endif
+	if ( !pa_terrainFile[0] ) return;
+	Com_sprintf( path, sizeof( path ), "terrain/%s", pa_terrainFile );
+	len = FS_ReadFile( path, (void **)&d );
+	if ( len < 36 || !d || (int)PA_HfRd32( d, 0 ) != 127 ) {
+		if ( d ) FS_FreeFile( d );
+		return;
+	}
+	for ( i = 0; i < 3; i++ ) {
+		mins[i] = PA_HfRdF( d, 4 + i * 4 );
+		scale[i] = PA_HfRdF( d, 16 + i * 4 );
+	}
+	extent = 2048.0f * scale[0];
+	if ( extent <= 0 || scale[1] <= 0 ) { FS_FreeFile( d ); return; }
+	pa_hfMins[0] = mins[0];
+	pa_hfMins[1] = mins[1];
+	pa_hfCell = extent / ( PA_HF_N - 1 );
+	pa_hfHeights = (float *)Z_Malloc(
+		sizeof( float ) * PA_HF_N * PA_HF_N );
+	span = (short *)Z_Malloc( sizeof( short ) * PA_HF_N * PA_HF_N );
+	for ( i = 0; i < PA_HF_N * PA_HF_N; i++ ) {
+		pa_hfHeights[i] = -1e30f;
+		span[i] = 32767;
+	}
+	for ( off = 0; off + 12 + 3072 + 4 + 289 * 36 <= len; off++ ) {
+		const byte *idxp, *vertp;
+		float v[289][3];
+		float pmin[2], pmax[2];
+		int patchSpan, t, gx0, gx1, gy0, gy1, gx, gy;
+		if ( PA_HfRd32( d, off ) != 1536 ||
+			 PA_HfRd32( d, off + 4 ) != 289 ||
+			 PA_HfRd32( d, off + 8 ) != 3072 ) {
+			continue;
+		}
+		idxp = d + off + 12;
+		vertp = idxp + 3072 + 4;
+		if ( PA_HfRd32( d, off + 12 + 3072 ) != 289 * 36 ) continue;
+		patches++;
+		pmin[0] = pmin[1] = 1e30f;
+		pmax[0] = pmax[1] = -1e30f;
+		for ( i = 0; i < 289; i++ ) {
+			const byte *vp = vertp + i * 36;
+			v[i][0] = mins[0] + PA_HfRdF( vp, 0 ) * scale[0];
+			v[i][1] = mins[1] + PA_HfRdF( vp, 4 ) * scale[1];
+			v[i][2] = mins[2] + PA_HfRdF( vp, 8 ) * scale[2];
+			if ( v[i][0] < pmin[0] ) pmin[0] = v[i][0];
+			if ( v[i][1] < pmin[1] ) pmin[1] = v[i][1];
+			if ( v[i][0] > pmax[0] ) pmax[0] = v[i][0];
+			if ( v[i][1] > pmax[1] ) pmax[1] = v[i][1];
+		}
+		patchSpan = (int)( ( pmax[0] - pmin[0] ) / scale[0] );
+		if ( patchSpan < 1 ) patchSpan = 1;
+		if ( patchSpan > 32766 ) patchSpan = 32766;
+		gx0 = (int)( ( pmin[0] - pa_hfMins[0] ) / pa_hfCell );
+		gx1 = (int)( ( pmax[0] - pa_hfMins[0] ) / pa_hfCell ) + 1;
+		gy0 = (int)( ( pmin[1] - pa_hfMins[1] ) / pa_hfCell );
+		gy1 = (int)( ( pmax[1] - pa_hfMins[1] ) / pa_hfCell ) + 1;
+		if ( gx0 < 0 ) gx0 = 0;
+		if ( gy0 < 0 ) gy0 = 0;
+		if ( gx1 >= PA_HF_N ) gx1 = PA_HF_N - 1;
+		if ( gy1 >= PA_HF_N ) gy1 = PA_HF_N - 1;
+		for ( t = 0; t < 1536; t += 3 ) {
+			int ia = idxp[t*2] | ( idxp[t*2+1] << 8 );
+			int ib = idxp[t*2+2] | ( idxp[t*2+3] << 8 );
+			int ic = idxp[t*2+4] | ( idxp[t*2+5] << 8 );
+			float denom;
+			if ( ia >= 289 || ib >= 289 || ic >= 289 ) continue;
+			denom = ( v[ib][1] - v[ic][1] ) * ( v[ia][0] - v[ic][0] ) +
+				( v[ic][0] - v[ib][0] ) * ( v[ia][1] - v[ic][1] );
+			if ( denom == 0 ) continue;
+			/* per-triangle grid bbox (coarse patches are huge) */
+			{
+				float tminx = v[ia][0], tmaxx = v[ia][0];
+				float tminy = v[ia][1], tmaxy = v[ia][1];
+				if ( v[ib][0] < tminx ) tminx = v[ib][0];
+				if ( v[ic][0] < tminx ) tminx = v[ic][0];
+				if ( v[ib][0] > tmaxx ) tmaxx = v[ib][0];
+				if ( v[ic][0] > tmaxx ) tmaxx = v[ic][0];
+				if ( v[ib][1] < tminy ) tminy = v[ib][1];
+				if ( v[ic][1] < tminy ) tminy = v[ic][1];
+				if ( v[ib][1] > tmaxy ) tmaxy = v[ib][1];
+				if ( v[ic][1] > tmaxy ) tmaxy = v[ic][1];
+				gx0 = (int)( ( tminx - pa_hfMins[0] ) / pa_hfCell );
+				gx1 = (int)( ( tmaxx - pa_hfMins[0] ) / pa_hfCell ) + 1;
+				gy0 = (int)( ( tminy - pa_hfMins[1] ) / pa_hfCell );
+				gy1 = (int)( ( tmaxy - pa_hfMins[1] ) / pa_hfCell ) + 1;
+				if ( gx0 < 0 ) gx0 = 0;
+				if ( gy0 < 0 ) gy0 = 0;
+				if ( gx1 >= PA_HF_N ) gx1 = PA_HF_N - 1;
+				if ( gy1 >= PA_HF_N ) gy1 = PA_HF_N - 1;
+			}
+			for ( gy = gy0; gy <= gy1; gy++ ) {
+				float y = pa_hfMins[1] + gy * pa_hfCell;
+				for ( gx = gx0; gx <= gx1; gx++ ) {
+					float x = pa_hfMins[0] + gx * pa_hfCell;
+					float wa = ( ( v[ib][1] - v[ic][1] ) * ( x - v[ic][0] ) +
+						( v[ic][0] - v[ib][0] ) * ( y - v[ic][1] ) ) / denom;
+					float wb = ( ( v[ic][1] - v[ia][1] ) * ( x - v[ic][0] ) +
+						( v[ia][0] - v[ic][0] ) * ( y - v[ic][1] ) ) / denom;
+					float wc = 1.0f - wa - wb;
+					int cell;
+					if ( wa < -0.001f || wb < -0.001f || wc < -0.001f ) {
+						continue;
+					}
+					cell = gy * PA_HF_N + gx;
+					if ( patchSpan <= span[cell] ) {
+						if ( span[cell] == 32767 ) filled++;
+						span[cell] = (short)patchSpan;
+						pa_hfHeights[cell] = wa * v[ia][2] +
+							wb * v[ib][2] + wc * v[ic][2];
+					}
+				}
+			}
+		}
+	}
+	Z_Free( span );
+	FS_FreeFile( d );
+	if ( patches > 0 && filled > 0 ) {
+		pa_hfValid = qtrue;
+		Com_Printf( "PA_Terrain: heightfield %s patches=%i cells=%i/%i "
+			"cell=%.0f\n", path, patches, filled,
+			PA_HF_N * PA_HF_N, pa_hfCell );
+	} else {
+		PA_Terrain_ClearHeightfield();
+	}
+}
+
+qboolean PA_Terrain_HasHeightfield( void ) { return pa_hfValid; }
+
+qboolean PA_Terrain_HeightAt( float x, float y, float *height ) {
+	float fx, fy;
+	int gx, gy;
+	float h00, h10, h01, h11;
+	if ( !pa_hfValid ) return qfalse;
+	fx = ( x - pa_hfMins[0] ) / pa_hfCell;
+	fy = ( y - pa_hfMins[1] ) / pa_hfCell;
+	if ( fx < 0 || fy < 0 || fx > PA_HF_N - 1 || fy > PA_HF_N - 1 ) {
+		return qfalse;
+	}
+	gx = (int)fx; gy = (int)fy;
+	if ( gx >= PA_HF_N - 1 ) gx = PA_HF_N - 2;
+	if ( gy >= PA_HF_N - 1 ) gy = PA_HF_N - 2;
+	fx -= gx; fy -= gy;
+	h00 = pa_hfHeights[gy * PA_HF_N + gx];
+	h10 = pa_hfHeights[gy * PA_HF_N + gx + 1];
+	h01 = pa_hfHeights[(gy + 1) * PA_HF_N + gx];
+	h11 = pa_hfHeights[(gy + 1) * PA_HF_N + gx + 1];
+	if ( h00 < -1e29f || h10 < -1e29f || h01 < -1e29f || h11 < -1e29f ) {
+		return qfalse;
+	}
+	*height = ( h00 * ( 1 - fx ) + h10 * fx ) * ( 1 - fy ) +
+		( h01 * ( 1 - fx ) + h11 * fx ) * fy;
+	return qtrue;
+}
+
+/* Ground height under a box footprint: centre + corners. */
+static qboolean PA_Terrain_GroundUnder( float x, float y,
+		const float mins[3], const float maxs[3], float *height ) {
+	static const float corner[5][2] = {
+		{ 0, 0 }, { 0, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }
+	};
+	float best = -1e30f;
+	qboolean any = qfalse;
+	int i;
+	for ( i = 0; i < 5; i++ ) {
+		float h;
+		float sx = i == 0 ? x :
+			x + ( corner[i][0] ? maxs[0] : mins[0] ) * 0.8f;
+		float sy = i == 0 ? y :
+			y + ( corner[i][1] ? maxs[1] : mins[1] ) * 0.8f;
+		if ( PA_Terrain_HeightAt( sx, sy, &h ) ) {
+			any = qtrue;
+			if ( h > best ) best = h;
+		}
+	}
+	if ( any ) *height = best;
+	return any;
+}
+
+qboolean PA_Terrain_Trace( const float start[3], const float end[3],
+		const float mins[3], const float maxs[3], float *fraction,
+		float normal[3], qboolean *startsolid, qboolean *allsolid ) {
+	float ground0, f0, prevT, prevF, dx, dy, dist;
+	int steps, s;
+	if ( !pa_hfValid ) return qfalse;
+	if ( !PA_Terrain_GroundUnder( start[0], start[1], mins, maxs,
+			&ground0 ) ) {
+		return qfalse;
+	}
+	f0 = ( start[2] + mins[2] ) - ground0;
+	if ( f0 < 0 ) {
+		*startsolid = qtrue;
+		/* allsolid only if the whole box is under the surface */
+		if ( start[2] + maxs[2] < ground0 ) {
+			*allsolid = qtrue;
+			*fraction = 0;
+			normal[0] = normal[1] = 0; normal[2] = 1;
+			return qtrue;
+		}
+		return qfalse;
+	}
+	dx = end[0] - start[0];
+	dy = end[1] - start[1];
+	dist = (float)sqrt( dx * dx + dy * dy +
+		( end[2] - start[2] ) * ( end[2] - start[2] ) );
+	steps = (int)( dist / 8.0f ) + 1;
+	if ( steps > 512 ) steps = 512;
+	prevT = 0;
+	prevF = f0;
+	for ( s = 1; s <= steps; s++ ) {
+		float t = *fraction * s / steps;
+		float x = start[0] + dx * t;
+		float y = start[1] + dy * t;
+		float ground, f;
+		if ( !PA_Terrain_GroundUnder( x, y, mins, maxs, &ground ) ) {
+			prevT = t;
+			continue;
+		}
+		f = ( start[2] + mins[2] +
+			( end[2] - start[2] ) * t ) - ground;
+		if ( f < 0 ) {
+			/* bisect the crossing between prevT and t */
+			float lo = prevT, hi = t;
+			int it;
+			for ( it = 0; it < 16; it++ ) {
+				float mid = ( lo + hi ) * 0.5f;
+				float mg, mf;
+				if ( !PA_Terrain_GroundUnder(
+						start[0] + dx * mid,
+						start[1] + dy * mid,
+						mins, maxs, &mg ) ) {
+					lo = mid;
+					continue;
+				}
+				mf = ( start[2] + mins[2] +
+					( end[2] - start[2] ) * mid ) - mg;
+				if ( mf < 0 ) hi = mid; else lo = mid;
+			}
+			*fraction = lo;
+			/* normal from height gradient at the hit */
+			{
+				float hx0, hx1, hy0, hy1, e = pa_hfCell;
+				float px = start[0] + dx * lo;
+				float py = start[1] + dy * lo;
+				float inv;
+				if ( !PA_Terrain_HeightAt( px - e, py, &hx0 ) ) hx0 = ground;
+				if ( !PA_Terrain_HeightAt( px + e, py, &hx1 ) ) hx1 = ground;
+				if ( !PA_Terrain_HeightAt( px, py - e, &hy0 ) ) hy0 = ground;
+				if ( !PA_Terrain_HeightAt( px, py + e, &hy1 ) ) hy1 = ground;
+				normal[0] = -( hx1 - hx0 ) / ( 2 * e );
+				normal[1] = -( hy1 - hy0 ) / ( 2 * e );
+				normal[2] = 1.0f;
+				inv = 1.0f / (float)sqrt( normal[0] * normal[0] +
+					normal[1] * normal[1] + 1.0f );
+				normal[0] *= inv; normal[1] *= inv; normal[2] *= inv;
+			}
+			return qtrue;
+		}
+		prevT = t;
+		prevF = f;
+	}
+	(void)prevF;
+	return qfalse;
+}
+
+/* ------------------------------------------------------------------ */
 /* Public interface                                                    */
 /* ------------------------------------------------------------------ */
 
 void PA_Wld_Clear( void ) {
+	PA_Terrain_ClearHeightfield();
 	if ( pa_instances ) Z_Free( pa_instances );
 	if ( pa_overrides ) Z_Free( pa_overrides );
 	pa_instances = NULL;
@@ -635,6 +945,8 @@ int PA_Wld_LoadForMap( const char *mapName ) {
 		Com_Printf( "PA_Wld: %s: %i objects, %i lightmap overrides\n",
 			path, stats.objects, pa_numOverrides );
 	}
+
+	PA_Terrain_LoadHeightfield();
 
 	return pa_numInstances;
 }

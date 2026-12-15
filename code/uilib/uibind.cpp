@@ -56,7 +56,8 @@ UIBindButton::UIBindButton(str entersound, str activesound)
     m_activesound = activesound;
 
     m_mat      = uWinMan.RegisterShader("textures/bind/emptykey");
-    m_material = m_mat;
+    // PA has no key-cap art; a missing shader draws white gradient.
+    m_material = (m_mat && m_mat->GetMaterial()) ? m_mat : NULL;
 }
 
 void UIBindButton::SetAlternate(qboolean a)
@@ -174,7 +175,7 @@ void UIBindButton::DrawUnpressed(void)
 
     str s = uWinMan.GetKeyStringForCommand(m_bindcommand, m_bindindex, m_alternate, NULL, NULL);
 
-    m_font->setColor(m_background_color);
+    m_font->setColor(m_foreground_color);
 
     if (str::cmp(s, m_last_keyname)) {
         m_mat = uWinMan.RegisterShader("textures/bind/" + s);
@@ -182,10 +183,12 @@ void UIBindButton::DrawUnpressed(void)
             if (m_mat->GetMaterial()) {
                 m_material = m_mat;
             } else {
-                m_material = uWinMan.RegisterShader("textures/bind/emptykey");
+                UIReggedMaterial *empty = uWinMan.RegisterShader("textures/bind/emptykey");
+                m_material              = (empty && empty->GetMaterial()) ? empty : NULL;
             }
         } else {
-            m_material = uWinMan.RegisterShader("textures/bind/emptykey");
+            UIReggedMaterial *empty = uWinMan.RegisterShader("textures/bind/emptykey");
+            m_material              = (empty && empty->GetMaterial()) ? empty : NULL;
         }
 
         m_last_keyname = s;

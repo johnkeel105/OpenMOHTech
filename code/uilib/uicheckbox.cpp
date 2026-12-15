@@ -58,6 +58,24 @@ Event EV_UICheckBox_SetUncheckedShader
     "Set the shader of the small button when it is unchecked"
 );
 
+Event EV_UICheckBox_LinkCvar2
+(
+    "linkcvar2",
+    EV_DEFAULT,
+    "si",
+    "cvarname value",
+    "Radio-button link: checked when cvar equals value (Pacific Assault)"
+);
+
+Event EV_UICheckBox_SelectedValue
+(
+    "SelectedValue",
+    EV_DEFAULT,
+    "i",
+    "value",
+    "RadioButton value for the linkcvar (Pacific Assault)"
+);
+
 CLASS_DECLARATION(UIWidget, UICheckBox, NULL) {
     {&W_LeftMouseDown,                   &UICheckBox::Pressed            },
     {&W_LeftMouseUp,                     &UICheckBox::Released           },
@@ -67,8 +85,16 @@ CLASS_DECLARATION(UIWidget, UICheckBox, NULL) {
     {&EV_UICheckBox_SetUncheckedCommand, &UICheckBox::SetUncheckedCommand},
     {&EV_UICheckBox_SetCheckedShader,    &UICheckBox::SetCheckedShader   },
     {&EV_UICheckBox_SetUncheckedShader,  &UICheckBox::SetUncheckedShader },
+    {&EV_UICheckBox_LinkCvar2,           &UICheckBox::SetLinkCvar2       },
+    {&EV_UICheckBox_SelectedValue,       &UICheckBox::SetSelectedValue   },
     {NULL,                               NULL                            }
 };
+
+CLASS_DECLARATION(UICheckBox, UIRadioButton, NULL) {
+    {NULL, NULL}
+};
+
+UIRadioButton::UIRadioButton(void) {}
 
 UICheckBox::UICheckBox()
 {
@@ -79,20 +105,40 @@ UICheckBox::UICheckBox()
     m_depressed          = qfalse;
     m_checked_material   = NULL;
     m_unchecked_material = NULL;
+    m_linkcvar2_value    = 0;
 }
 
 void UICheckBox::Draw()
 {
     UpdateData();
 
-    if (!m_depressed) {
-        Draw3DBox(0.0f, 0.0f, m_frame.size.width, m_frame.size.height, 0, m_border_color, m_local_alpha);
-    }
-
     SetColor(m_foreground_color, m_local_alpha);
 
     UColor            color    = m_checked ? UBlue : UBlack;
     UIReggedMaterial *material = m_checked ? m_checked_material : m_unchecked_material;
+
+    // Pacific Assault authors checkboxes/radio buttons as box-only
+    // 16x16 widgets with a separate Label beside them, where the
+    // AA layout assumed indent + box + title inside one wide rect.
+    // With the indent, the box was pushed past the frame's right
+    // edge and clipped to a sliver (Disable In-Game Tips,
+    // Allies/Axis). Box-only widgets draw the material filling
+    // the whole authored frame, no indent, no 3D border.
+    float virtualWidth = m_vVirtualScale[0] > 0 ? m_frame.size.width / m_vVirtualScale[0] : m_frame.size.width;
+    if (virtualWidth <= m_indent + m_check_width) {
+        if (material) {
+            uii.Rend_DrawPicStretched(
+                0.0f, 0.0f, m_frame.size.width, m_frame.size.height, 0.0f, 0.0f, 1.0f, 1.0f, material->GetMaterial()
+            );
+        } else {
+            DrawBox(0.0f, 0.0f, m_frame.size.width, m_frame.size.height, color, m_local_alpha);
+        }
+        return;
+    }
+
+    if (!m_depressed) {
+        Draw3DBox(0.0f, 0.0f, m_frame.size.width, m_frame.size.height, 0, m_border_color, m_local_alpha);
+    }
 
     float width  = m_check_width * m_vVirtualScale[0];
     float height = m_check_height * m_vVirtualScale[1];
@@ -125,7 +171,14 @@ void UICheckBox::Pressed(Event *ev)
 
 void UICheckBox::Released(Event *ev)
 {
-    m_checked = !m_checked;
+    if (m_linkcvar2_name.length()) {
+        // Radio button: selecting sets the cvar to this value;
+        // it never toggles off (another radio in the group wins).
+        m_checked = true;
+        UI_SetCvarInt(m_linkcvar2_name, m_linkcvar2_value);
+    } else {
+        m_checked = !m_checked;
+    }
 
     // Handle additional commands:
     // this is for checkboxes that either change multiple cvars,
@@ -141,15 +194,16 @@ void UICheckBox::Released(Event *ev)
 
 void UICheckBox::UpdateCvar()
 {
-    if (m_cvarname.length()) {
+    if (m_cvarname.length() && !m_linkcvar2_name.length()) {
         UI_SetCvarInt(m_cvarname, m_checked);
     }
 
-    if (m_command.length()) // always seems to be NULL, could be remnant code
-    {
-        const char *text_to_append = m_checked ? " 1\n" : " 0\n";
-        m_command.append(text_to_append);
-        Cbuf_AddText(m_command.c_str());
+    if (m_command.length()) {
+        // PA stuffcommand (e.g. ui_setgamemode invader <list>):
+        // run it as authored. Appending the checked state here
+        // mutated m_command on every click, so the command grew
+        // a trailing " 1 0 1..." each time.
+        Cbuf_AddText(va("%s\n", m_command.c_str()));
     }
 
     if (m_commandhandler) // always seems to be NULL, could be remnant code
@@ -195,9 +249,24 @@ void UICheckBox::SetUncheckedShader(Event *ev)
     m_unchecked_material = uWinMan.RegisterShader(shader);
 }
 
+void UICheckBox::SetLinkCvar2(Event *ev)
+{
+    m_linkcvar2_name  = ev->GetString(1);
+    m_linkcvar2_value = ev->GetInteger(2);
+}
+
+void UICheckBox::SetSelectedValue(Event *ev)
+{
+    // RadioButton authors linkcvar before SelectedValue.
+    m_linkcvar2_name  = m_cvarname;
+    m_linkcvar2_value = ev->GetInteger(1);
+}
+
 void UICheckBox::UpdateData(void)
 {
-    if (m_cvarname.length()) {
+    if (m_linkcvar2_name.length()) {
+        m_checked = UI_GetCvarInt(m_linkcvar2_name.c_str(), 0) == m_linkcvar2_value;
+    } else if (m_cvarname.length()) {
         m_checked = UI_GetCvarInt(m_cvarname.c_str(), 0);
     }
 }

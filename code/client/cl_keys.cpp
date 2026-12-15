@@ -1118,7 +1118,11 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
             return;
         }
 
-        if (Cvar_VariableIntegerValue("ui_console")) {
+        // ui_console defaults on now, but an archived 0 from an
+        // older config used to make this key do nothing outside
+        // multiplayer. Single-player/shell has no DM chat console
+        // to fall back to, so the real console always toggles there.
+        if (Cvar_VariableIntegerValue("ui_console") || !cg_gametype->integer) {
             UI_ToggleConsole();
         } else if (clc.state == CA_ACTIVE) {
             if (cg_gametype->integer) {

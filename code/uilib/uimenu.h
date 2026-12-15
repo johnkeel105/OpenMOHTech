@@ -89,6 +89,7 @@ public:
     bool  ShowMenu(str name);
     void  PushMenu(Event *ev);
     void  PopMenu(qboolean restore_cvars);
+    int   PopMenusTo(str name);
     Menu *CurrentMenu(void);
     bool  ClearMenus(bool force);
     void  ListMenus(void);

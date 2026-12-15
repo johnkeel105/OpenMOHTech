@@ -44,6 +44,15 @@ next to any count or claim it produced. Planned tools are listed as planned.
 ## Build / analysis
 - CMake/Ninja, SDL2, OpenAL Soft (Release build verified headless
   2026-12-13/14); PS Vita port (see `VITA.md`, `docs/PORTING-VITA.md`).
+- Build speed (2026-12-14): `CMakePresets.json` — `dev-linux` /
+  `dev-win64` (-O1, LTO off, tests/QVMs off, `-j3`, link pool 1) for
+  iteration, `release-linux` / `release-win64` (-O3 + LTO) for shipped
+  zips. ccache wired as compiler launcher when found (`USE_CCACHE`,
+  5 GiB cap on the build VM; wraps native gcc and MinGW-w64 alike).
+  MinGW toolchain in `cmake/mingw64-toolchain.cmake`. Two persistent
+  dev trees (`.cmake-linux`, `.cmake-win64-dev`) + release trees
+  (`.cmake`, `.cmake-win64` packaging) replace per-thread trees.
+  Timings in workspace `BUILD_SPEED.md`.
 - Headless verification: Xvfb + software GL (llvmpipe), ffmpeg x11grab
   screenshots, OpenAL Soft wave-file capture for shell audio.
 - Planned: Ghidra census of `mohpa.exe`/`mohpa_hag.dll` for targeted

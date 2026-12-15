@@ -868,6 +868,7 @@ typedef struct {
 	paLoc_t loc;
 	int numVerts;
 	float *positions, *normals, *uvs, *uv1s, *tangents, *binormals;
+	unsigned char *boneIndices, *boneWeights;	// numVerts * 4
 	qboolean skinned;
 } paVertexData_t;
 
@@ -887,6 +888,8 @@ static void PA_FreeVertexDatas( paVertexData_t *vds, int n ) {
 		if ( vds[i].uv1s ) Z_Free( vds[i].uv1s );
 		if ( vds[i].tangents ) Z_Free( vds[i].tangents );
 		if ( vds[i].binormals ) Z_Free( vds[i].binormals );
+		if ( vds[i].boneIndices ) Z_Free( vds[i].boneIndices );
+		if ( vds[i].boneWeights ) Z_Free( vds[i].boneWeights );
 	}
 	Z_Free( vds );
 }
@@ -939,6 +942,7 @@ static qboolean PA_ExtractVertexData( paGr2File_t *gf, paLoc_t vdType,
 	const byte *p;
 	int count, elemSize, i;
 	int offPos, offNorm, offUV, offUV1, offTan, offBin;
+	int offBoneIdx, offBoneW;
 	memset( out, 0, sizeof( *out ) );
 	out->loc = vdLoc;
 	if ( !PA_FindMember( gf, vdType, "Vertices", &mem ) ) return qfalse;
@@ -964,10 +968,11 @@ static qboolean PA_ExtractVertexData( paGr2File_t *gf, paLoc_t vdType,
 			"TextureCoordinates1", &elemSize );
 	offTan = PA_ComponentOffset( gf, layoutType, "Tangent", &elemSize );
 	offBin = PA_ComponentOffset( gf, layoutType, "Binormal", &elemSize );
-	out->skinned = ( PA_ComponentOffset( gf, layoutType,
-		"BoneWeights", &elemSize ) >= 0 ||
-		PA_ComponentOffset( gf, layoutType,
-		"BoneIndices", &elemSize ) >= 0 );
+	offBoneW = PA_ComponentOffset( gf, layoutType,
+		"BoneWeights", &elemSize );
+	offBoneIdx = PA_ComponentOffset( gf, layoutType,
+		"BoneIndices", &elemSize );
+	out->skinned = ( offBoneW >= 0 || offBoneIdx >= 0 );
 	if ( offPos < 0 || elemSize <= 0 ) return qfalse;
 	if ( !PA_Gr2_At( gf, dataLoc, count * elemSize ) ) return qfalse;
 	out->positions = (float *)Z_Malloc( count * 3 * sizeof( float ) );
@@ -981,6 +986,10 @@ static qboolean PA_ExtractVertexData( paGr2File_t *gf, paLoc_t vdType,
 		(float *)Z_Malloc( count * 3 * sizeof( float ) );
 	if ( offBin >= 0 ) out->binormals =
 		(float *)Z_Malloc( count * 3 * sizeof( float ) );
+	if ( offBoneIdx >= 0 && offBoneW >= 0 ) {
+		out->boneIndices = (unsigned char *)Z_Malloc( count * 4 );
+		out->boneWeights = (unsigned char *)Z_Malloc( count * 4 );
+	}
 	for ( i = 0; i < count; i++ ) {
 		const byte *v = gf->secs[dataLoc.section].data +
 			dataLoc.offset + i * elemSize;
@@ -1009,6 +1018,10 @@ static qboolean PA_ExtractVertexData( paGr2File_t *gf, paLoc_t vdType,
 			out->binormals[i*3+0] = PA_RdFloat( v + offBin );
 			out->binormals[i*3+1] = PA_RdFloat( v + offBin + 4 );
 			out->binormals[i*3+2] = PA_RdFloat( v + offBin + 8 );
+		}
+		if ( out->boneIndices ) {
+			memcpy( &out->boneIndices[i*4], v + offBoneIdx, 4 );
+			memcpy( &out->boneWeights[i*4], v + offBoneW, 4 );
 		}
 		PA_BasisConvert( gf, &out->positions[i*3] );
 		out->positions[i*3+0] *= gf->unitScale;
@@ -1332,7 +1345,8 @@ static void PA_ExtractBones( paGr2File_t *gf, paGr2Model_t *model,
 	float *world = NULL;
 	for ( s = 0; s < nSkel; s++ ) {
 		paLoc_t skelLoc, bp;
-		paMember_t bonesMem, nameMem, parentMem, xformMem;
+		paMember_t bonesMem, nameMem, parentMem, xformMem, invMem;
+		qboolean hasInvMem;
 		int nb, b, boneSize, boneAlign, base;
 		if ( !PA_RefArrayElem( gf, skelArr, s, &skelLoc ) ) continue;
 		if ( !PA_FindMember( gf, skelType, "Bones", &bonesMem ) ||
@@ -1341,6 +1355,8 @@ static void PA_ExtractBones( paGr2File_t *gf, paGr2Model_t *model,
 		     nb <= 0 || nb > 8192 ) continue;
 		if ( !PA_TypeSizeAlign( gf, bonesMem.refType, &boneSize,
 				&boneAlign, 0 ) || boneSize <= 0 ) continue;
+		hasInvMem = PA_FindMember( gf, bonesMem.refType,
+			"InverseWorldTransform", &invMem );
 		if ( !PA_FindMember( gf, bonesMem.refType, "Name", &nameMem ) ||
 		     !PA_FindMember( gf, bonesMem.refType, "ParentIndex",
 				&parentMem ) ||
@@ -1379,6 +1395,23 @@ static void PA_ExtractBones( paGr2File_t *gf, paGr2Model_t *model,
 			float *w = &world[( base + b ) * 12];
 			int parent = -1, r, c, k;
 			memset( bone, 0, sizeof( *bone ) );
+			bone->skeleton = s;
+			bone->localQuat[3] = 1.0f;
+			bone->localScaleShear[0] = bone->localScaleShear[4] =
+				bone->localScaleShear[8] = 1.0f;
+			bone->invWorld[0] = bone->invWorld[5] =
+				bone->invWorld[10] = bone->invWorld[15] = 1.0f;
+			if ( hasInvMem ) {
+				const byte *ip = PA_Gr2_At( gf,
+					(paLoc_t){ boneLoc.section,
+					boneLoc.offset + invMem.offset }, 64 );
+				if ( ip ) {
+					int ii;
+					for ( ii = 0; ii < 16; ii++ )
+						bone->invWorld[ii] =
+							PA_RdFloat( ip + ii * 4 );
+				}
+			}
 			PA_GetString( gf, boneLoc, &nameMem, bone->name,
 				sizeof( bone->name ) );
 			p = PA_Gr2_At( gf, (paLoc_t){ boneLoc.section,
@@ -1393,6 +1426,24 @@ static void PA_ExtractBones( paGr2File_t *gf, paGr2Model_t *model,
 				boneLoc.offset + xformMem.offset }, 68 );
 			if ( p && xformMem.type == 9 ) {
 				unsigned int flags = PA_Rd32( p );
+				bone->localFlags = (int)flags;
+				if ( flags & 1 ) {
+					bone->localPos[0] = PA_RdFloat( p + 4 );
+					bone->localPos[1] = PA_RdFloat( p + 8 );
+					bone->localPos[2] = PA_RdFloat( p + 12 );
+				}
+				if ( flags & 2 ) {
+					bone->localQuat[0] = PA_RdFloat( p + 16 );
+					bone->localQuat[1] = PA_RdFloat( p + 20 );
+					bone->localQuat[2] = PA_RdFloat( p + 24 );
+					bone->localQuat[3] = PA_RdFloat( p + 28 );
+				}
+				if ( flags & 4 ) {
+					int ii;
+					for ( ii = 0; ii < 9; ii++ )
+						bone->localScaleShear[ii] =
+							PA_RdFloat( p + 32 + ii * 4 );
+				}
 				float rot[9] = { 1,0,0, 0,1,0, 0,0,1 };
 				float ss[9] = { 1,0,0, 0,1,0, 0,0,1 };
 				if ( flags & 2 ) {
@@ -1446,6 +1497,14 @@ static void PA_ExtractBones( paGr2File_t *gf, paGr2Model_t *model,
 			bone->worldPos[0] = w[3];
 			bone->worldPos[1] = w[7];
 			bone->worldPos[2] = w[11];
+			/* bone local axes are the world matrix columns;
+			   convert each to game axes (viewmodel JO_gun) */
+			for ( c = 0; c < 3; c++ ) {
+				bone->worldAxis[c][0] = w[0*4+c];
+				bone->worldAxis[c][1] = w[1*4+c];
+				bone->worldAxis[c][2] = w[2*4+c];
+				PA_BasisConvert( gf, bone->worldAxis[c] );
+			}
 			PA_BasisConvert( gf, bone->worldPos );
 			bone->worldPos[0] *= gf->unitScale;
 			bone->worldPos[1] *= gf->unitScale;
@@ -1495,6 +1554,11 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 	// bones/tags: name + parent + bind-pose world position
 	// (animation tracks still skipped)
 	PA_ExtractBones( gf, model, nSkel, skelArr, skelType );
+	memcpy( model->basis, gf->basis, sizeof( model->basis ) );
+	model->unitScale = gf->unitScale;
+	/* resolve mesh BoneBindings names to global bone indices
+	   (meshes are extracted after this point in PA_Gr2_Extract,
+	   so resolution happens at the end -- see below) */
 	model->totalBones = model->numBones;
 
 	if ( nVD > 0 ) vds = (paVertexData_t *)Z_Malloc(
@@ -1565,6 +1629,8 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 		mesh->uv1s = vd->uv1s; vd->uv1s = NULL;
 		mesh->tangents = vd->tangents; vd->tangents = NULL;
 		mesh->binormals = vd->binormals; vd->binormals = NULL;
+		mesh->boneIndices = vd->boneIndices; vd->boneIndices = NULL;
+		mesh->boneWeights = vd->boneWeights; vd->boneWeights = NULL;
 		mesh->numIndices = topo->numIndices;
 		mesh->indices = topo->indices; topo->indices = NULL;
 		// material binding: first binding's material name
@@ -1591,8 +1657,35 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 		if ( PA_FindMember( gf, meshType, "BoneBindings", &mem ) ) {
 			int nb;
 			paLoc_t bp;
-			if ( PA_GetCountPtr( gf, meshLoc, &mem, &nb, &bp ) ) {
+			if ( PA_GetCountPtr( gf, meshLoc, &mem, &nb, &bp ) &&
+					nb > 0 && nb <= 4096 ) {
 				mesh->numBoneBindings = nb;
+				if ( mem.hasRefType ) {
+					paMember_t nameMem;
+					int bindSize, bindAlign, bi2;
+					if ( PA_FindMember( gf, mem.refType,
+							"BoneName", &nameMem ) &&
+							PA_TypeSizeAlign( gf,
+							mem.refType, &bindSize,
+							&bindAlign, 0 ) &&
+							bindSize > 0 ) {
+						mesh->boneBindingNames =
+							(char (*)[PA_GR2_MAX_NAME])
+							Z_Malloc( nb *
+							PA_GR2_MAX_NAME );
+						for ( bi2 = 0; bi2 < nb; bi2++ ) {
+							paLoc_t bindLoc = {
+								bp.section,
+								bp.offset +
+								bi2 * bindSize };
+							PA_GetString( gf,
+								bindLoc,
+								&nameMem,
+								mesh->boneBindingNames[bi2],
+								PA_GR2_MAX_NAME );
+						}
+					}
+				}
 			}
 		}
 		// ExtendedData variant: Mesh_ID if present
@@ -1845,6 +1938,28 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 		Z_Free( xmats );
 		Z_Free( binds );
 	}
+	/* resolve mesh BoneBindings names to global bone indices */
+	{
+		int mi;
+		for ( mi = 0; mi < model->numMeshes; mi++ ) {
+			paGr2Mesh_t *m = &model->meshes[mi];
+			int bi;
+			if ( !m->numBoneBindings ) continue;
+			m->boneBindingBones = (int *)Z_Malloc(
+				m->numBoneBindings * sizeof( int ) );
+			for ( bi = 0; bi < m->numBoneBindings; bi++ ) {
+				int k, found = -1;
+				for ( k = 0; k < model->numBones; k++ ) {
+					if ( !strcmp( model->bones[k].name,
+							m->boneBindingNames ? m->boneBindingNames[bi] : "" ) ) {
+						found = k;
+						break;
+					}
+				}
+				m->boneBindingBones[bi] = found;
+			}
+		}
+	}
 	PA_FreeVertexDatas( vds, nVD );
 	PA_FreeTopologies( tops, nTopo );
 	return qtrue;
@@ -1868,6 +1983,10 @@ static void PA_Gr2_FreeModel( paGr2Model_t *model ) {
 		if ( m->uv1s ) Z_Free( m->uv1s );
 		if ( m->tangents ) Z_Free( m->tangents );
 		if ( m->binormals ) Z_Free( m->binormals );
+		if ( m->boneIndices ) Z_Free( m->boneIndices );
+		if ( m->boneWeights ) Z_Free( m->boneWeights );
+		if ( m->boneBindingBones ) Z_Free( m->boneBindingBones );
+		if ( m->boneBindingNames ) Z_Free( m->boneBindingNames );
 		if ( m->indices ) Z_Free( m->indices );
 	}
 	if ( model->meshes ) Z_Free( model->meshes );
@@ -1875,10 +1994,13 @@ static void PA_Gr2_FreeModel( paGr2Model_t *model ) {
 	Z_Free( model );
 }
 
+static void PA_Gr2_ClearAnimCache( void );
+
 void PA_Gr2_ClearCache( void ) {
 	int i;
 	for ( i = 0; i < pa_cacheCount; i++ ) PA_Gr2_FreeModel( pa_cache[i] );
 	pa_cacheCount = 0;
+	PA_Gr2_ClearAnimCache();
 }
 
 const paGr2Model_t *PA_Gr2_LoadModel( const char *path ) {
@@ -1925,6 +2047,12 @@ const paGr2Model_t *PA_Gr2_LoadModel( const char *path ) {
 		if ( m->uv1s ) Z_Free( m->uv1s );
 				if ( m->tangents ) Z_Free( m->tangents );
 				if ( m->binormals ) Z_Free( m->binormals );
+				if ( m->boneIndices ) Z_Free( m->boneIndices );
+				if ( m->boneWeights ) Z_Free( m->boneWeights );
+				if ( m->boneBindingBones )
+					Z_Free( m->boneBindingBones );
+				if ( m->boneBindingNames )
+					Z_Free( m->boneBindingNames );
 				if ( m->indices ) Z_Free( m->indices );
 			}
 			if ( model->meshes ) Z_Free( model->meshes );
@@ -1971,4 +2099,458 @@ void PA_Gr2_LoadForWldInstances( void ) {
 	}
 	Com_Printf( "PA_Gr2: %i unique models: %i loaded, %i failed/missing\n",
 		unique, loaded, failed );
+}
+
+/* ------------------------------------------------------------------ */
+/* Animation tracks + skinning                                        */
+/* ------------------------------------------------------------------ */
+
+#define PA_GR2_MAX_ANIMS 64
+static paGr2Anim_t *pa_animCache[PA_GR2_MAX_ANIMS];
+static int pa_animCacheCount;
+
+static void PA_Gr2_FreeAnim( paGr2Anim_t *anim ) {
+	int i;
+	if ( !anim ) return;
+	for ( i = 0; i < anim->numTracks; i++ ) {
+		paGr2Track_t *t = &anim->tracks[i];
+		if ( t->position.knots ) Z_Free( t->position.knots );
+		if ( t->position.controls ) Z_Free( t->position.controls );
+		if ( t->orientation.knots ) Z_Free( t->orientation.knots );
+		if ( t->orientation.controls ) Z_Free( t->orientation.controls );
+		if ( t->scaleShear.knots ) Z_Free( t->scaleShear.knots );
+		if ( t->scaleShear.controls ) Z_Free( t->scaleShear.controls );
+	}
+	if ( anim->tracks ) Z_Free( anim->tracks );
+	Z_Free( anim );
+}
+
+static qboolean PA_ExtractCurve( paGr2File_t *gf, paLoc_t trackLoc,
+		const paMember_t *curveMem, int dim, paGr2Curve_t *out ) {
+	paLoc_t curveLoc;
+	paMember_t mem;
+	const byte *p;
+	memset( out, 0, sizeof( *out ) );
+	out->dim = dim;
+	if ( !curveMem->hasRefType ) return qfalse;
+	curveLoc.section = trackLoc.section;
+	curveLoc.offset = trackLoc.offset + curveMem->offset;
+	if ( PA_FindMember( gf, curveMem->refType, "Degree", &mem ) &&
+			( p = PA_Gr2_At( gf, (paLoc_t){ curveLoc.section,
+			curveLoc.offset + mem.offset }, 4 ) ) ) {
+		out->degree = (int)PA_Rd32( p );
+	}
+	if ( PA_FindMember( gf, curveMem->refType, "Knots", &mem ) ) {
+		int count;
+		paLoc_t ptr;
+		if ( PA_GetCountPtr( gf, curveLoc, &mem, &count, &ptr ) &&
+				count > 0 && count < 100000 ) {
+			p = PA_Gr2_At( gf, ptr, count * 4 );
+			if ( p ) {
+				int i;
+				out->numKnots = count;
+				out->knots = (float *)Z_Malloc( count * 4 );
+				for ( i = 0; i < count; i++ )
+					out->knots[i] = PA_RdFloat( p + i * 4 );
+			}
+		}
+	}
+	if ( PA_FindMember( gf, curveMem->refType, "Controls", &mem ) ) {
+		int count;
+		paLoc_t ptr;
+		if ( PA_GetCountPtr( gf, curveLoc, &mem, &count, &ptr ) &&
+				count > 0 && count < 1000000 ) {
+			p = PA_Gr2_At( gf, ptr, count * 4 );
+			if ( p ) {
+				int i;
+				out->controls = (float *)Z_Malloc( count * 4 );
+				for ( i = 0; i < count; i++ )
+					out->controls[i] = PA_RdFloat( p + i * 4 );
+				/* controls are one value per knot in PA data;
+				   if the count disagrees, trust the smaller */
+				if ( out->numKnots > count / dim )
+					out->numKnots = count / dim;
+			}
+		}
+	}
+	if ( !out->controls ) out->numKnots = 0;
+	return qtrue;
+}
+
+static qboolean PA_Gr2_ExtractAnim( paGr2File_t *gf, paGr2Anim_t *anim ) {
+	int nAnim = 0, nGroups = 0, g;
+	paLoc_t animArr, animType, animLoc, groupArr;
+	paMember_t mem;
+
+	PA_ParseArtToolBasis( gf );
+	if ( !PA_Collection( gf, "Animations", &nAnim, &animArr,
+			&animType ) || nAnim <= 0 ) {
+		return qfalse;
+	}
+	if ( !PA_RefArrayElem( gf, animArr, 0, &animLoc ) ) return qfalse;
+	if ( PA_FindMember( gf, animType, "Duration", &mem ) ) {
+		const byte *p = PA_Gr2_At( gf, (paLoc_t){ animLoc.section,
+			animLoc.offset + mem.offset }, 4 );
+		if ( p ) anim->duration = PA_RdFloat( p );
+	}
+	if ( !PA_FindMember( gf, animType, "TrackGroups", &mem ) ||
+			!mem.hasRefType ||
+			!PA_GetCountPtr( gf, animLoc, &mem, &nGroups,
+				&groupArr ) || nGroups <= 0 ) {
+		return qfalse;
+	}
+	for ( g = 0; g < nGroups; g++ ) {
+		paLoc_t groupLoc, trackArr;
+		paMember_t tracksMem, nameMem, posMem, oriMem, ssMem;
+		int nTracks = 0, trackSize, trackAlign, t, base;
+		if ( !PA_RefArrayElem( gf, groupArr, g, &groupLoc ) ) continue;
+		if ( !PA_FindMember( gf, mem.refType, "TransformTracks",
+				&tracksMem ) || !tracksMem.hasRefType ) continue;
+		if ( !PA_GetCountPtr( gf, groupLoc, &tracksMem, &nTracks,
+				&trackArr ) || nTracks <= 0 || nTracks > 8192 ) {
+			continue;
+		}
+		if ( !PA_TypeSizeAlign( gf, tracksMem.refType, &trackSize,
+				&trackAlign, 0 ) || trackSize <= 0 ) continue;
+		if ( !PA_FindMember( gf, tracksMem.refType, "Name", &nameMem ) ||
+				!PA_FindMember( gf, tracksMem.refType,
+					"PositionCurve", &posMem ) ||
+				!PA_FindMember( gf, tracksMem.refType,
+					"OrientationCurve", &oriMem ) ||
+				!PA_FindMember( gf, tracksMem.refType,
+					"ScaleShearCurve", &ssMem ) ) {
+			continue;
+		}
+		{
+			paGr2Track_t *grown = (paGr2Track_t *)Z_Malloc(
+				sizeof( paGr2Track_t ) *
+				( anim->numTracks + nTracks ) );
+			if ( anim->tracks ) {
+				memcpy( grown, anim->tracks,
+					sizeof( paGr2Track_t ) * anim->numTracks );
+				Z_Free( anim->tracks );
+			}
+			anim->tracks = grown;
+		}
+		base = anim->numTracks;
+		for ( t = 0; t < nTracks; t++ ) {
+			paLoc_t trackLoc = { trackArr.section,
+				trackArr.offset + t * trackSize };
+			paGr2Track_t *track = &anim->tracks[base + t];
+			memset( track, 0, sizeof( *track ) );
+			PA_GetString( gf, trackLoc, &nameMem, track->name,
+				sizeof( track->name ) );
+			PA_ExtractCurve( gf, trackLoc, &posMem, 3,
+				&track->position );
+			PA_ExtractCurve( gf, trackLoc, &oriMem, 4,
+				&track->orientation );
+			PA_ExtractCurve( gf, trackLoc, &ssMem, 9,
+				&track->scaleShear );
+		}
+		anim->numTracks += nTracks;
+	}
+	return anim->numTracks > 0;
+}
+
+const paGr2Anim_t *PA_Gr2_LoadAnim( const char *path ) {
+	int i;
+	paGr2Anim_t *anim;
+	void *buf = NULL;
+	long len;
+	paGr2File_t gf;
+
+	for ( i = 0; i < pa_animCacheCount; i++ ) {
+		if ( !Q_stricmp( pa_animCache[i]->path, path ) )
+			return pa_animCache[i];
+	}
+	anim = (paGr2Anim_t *)Z_Malloc( sizeof( paGr2Anim_t ) );
+	Q_strncpyz( anim->path, path, sizeof( anim->path ) );
+	anim->failed = qtrue;
+	if ( pa_animCacheCount < PA_GR2_MAX_ANIMS ) {
+		pa_animCache[pa_animCacheCount++] = anim;
+	}
+	len = FS_ReadFile( path, &buf );
+	if ( len <= 0 || !buf ) {
+		Com_Printf( S_COLOR_YELLOW "PA_Gr2: anim %s: not found\n",
+			path );
+		return anim;
+	}
+	if ( PA_Gr2_ParseHeader( &gf, (const byte *)buf, (int)len, path ) ) {
+		if ( PA_Gr2_ExtractAnim( &gf, anim ) ) {
+			anim->failed = qfalse;
+			Com_Printf( "PA_Gr2: anim %s: %.3fs, %i tracks\n",
+				path, anim->duration, anim->numTracks );
+		} else {
+			Com_Printf( S_COLOR_YELLOW
+				"PA_Gr2: anim %s: no tracks\n", path );
+		}
+		PA_Gr2_FreeFile( &gf );
+	}
+	FS_FreeFile( buf );
+	return anim;
+}
+
+/* Evaluate one curve at time t into out[dim]; qfalse = empty curve
+   (caller keeps bind component). */
+static qboolean PA_EvalCurve( const paGr2Curve_t *curve, float t,
+		float *out ) {
+	int i, dim = curve->dim;
+	if ( curve->numKnots <= 0 || !curve->knots || !curve->controls ) {
+		return qfalse;
+	}
+	if ( curve->numKnots == 1 || t <= curve->knots[0] ) {
+		memcpy( out, curve->controls, dim * sizeof( float ) );
+		return qtrue;
+	}
+	if ( t >= curve->knots[curve->numKnots - 1] ) {
+		memcpy( out, &curve->controls[( curve->numKnots - 1 ) * dim],
+			dim * sizeof( float ) );
+		return qtrue;
+	}
+	i = 0;
+	while ( i < curve->numKnots - 2 && curve->knots[i + 1] < t ) i++;
+	{
+		float span = curve->knots[i + 1] - curve->knots[i];
+		float f = span > 0.0f ? ( t - curve->knots[i] ) / span : 0.0f;
+		const float *a = &curve->controls[i * dim];
+		const float *b = &curve->controls[( i + 1 ) * dim];
+		if ( dim == 4 ) {
+			float dot = a[0]*b[0] + a[1]*b[1] + a[2]*b[2] +
+				a[3]*b[3];
+			float s = dot < 0.0f ? -1.0f : 1.0f;
+			float len;
+			int k;
+			for ( k = 0; k < 4; k++ )
+				out[k] = a[k] * ( 1.0f - f ) + s * b[k] * f;
+			len = (float)sqrt( out[0]*out[0] + out[1]*out[1] +
+				out[2]*out[2] + out[3]*out[3] );
+			if ( len > 0.0f ) {
+				for ( k = 0; k < 4; k++ ) out[k] /= len;
+			} else {
+				out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f;
+			}
+		} else {
+			int k;
+			for ( k = 0; k < dim; k++ )
+				out[k] = a[k] * ( 1.0f - f ) + b[k] * f;
+		}
+	}
+	return qtrue;
+}
+
+/* local 3x4 (row-major, column-vector) = T * R(quat) * scaleShear */
+static void PA_LocalMatrix( int flags, const float *pos,
+		const float *quat, const float *ss, float *m ) {
+	float rot[9] = { 1,0,0, 0,1,0, 0,0,1 };
+	int r, c, k;
+	if ( flags & 2 ) {
+		float x = quat[0], y = quat[1], z = quat[2], w = quat[3];
+		float len = (float)sqrt( x*x + y*y + z*z + w*w );
+		if ( len > 0.0f ) { x /= len; y /= len; z /= len; w /= len; }
+		rot[0] = 1 - 2 * ( y*y + z*z );
+		rot[1] = 2 * ( x*y - z*w );
+		rot[2] = 2 * ( x*z + y*w );
+		rot[3] = 2 * ( x*y + z*w );
+		rot[4] = 1 - 2 * ( x*x + z*z );
+		rot[5] = 2 * ( y*z - x*w );
+		rot[6] = 2 * ( x*z - y*w );
+		rot[7] = 2 * ( y*z + x*w );
+		rot[8] = 1 - 2 * ( x*x + y*y );
+	}
+	for ( r = 0; r < 3; r++ ) {
+		for ( c = 0; c < 3; c++ ) {
+			if ( flags & 4 ) {
+				float sum = 0.0f;
+				for ( k = 0; k < 3; k++ )
+					sum += rot[r*3+k] * ss[k*3+c];
+				m[r*4+c] = sum;
+			} else {
+				m[r*4+c] = rot[r*3+c];
+			}
+		}
+		m[r*4+3] = ( flags & 1 ) ? pos[r] : 0.0f;
+	}
+}
+
+/* Shared pose -> game-space skin matrices.  Exactly one of anim /
+   poseModel may be non-NULL; both NULL = bind pose. */
+static void PA_ComputeSkinMatrices( const paGr2Model_t *model,
+		const paGr2Anim_t *anim, float time, qboolean loop,
+		const paGr2Model_t *poseModel, float *mats ) {
+	float *world;
+	int i, r, c, k;
+	if ( !model || !mats ) return;
+	if ( model->numBones <= 0 ) return;
+	world = (float *)Z_Malloc( sizeof( float ) * 12 * model->numBones );
+	if ( anim && anim->duration > 0.0f ) {
+		if ( loop ) {
+			time = (float)fmod( time, anim->duration );
+			if ( time < 0.0f ) time += anim->duration;
+		} else {
+			if ( time < 0.0f ) time = 0.0f;
+			if ( time > anim->duration ) time = anim->duration;
+		}
+	}
+	for ( i = 0; i < model->numBones; i++ ) {
+		const paGr2Bone_t *bone = &model->bones[i];
+		int flags = bone->localFlags;
+		float pos[3], quat[4], ss[9], local[12];
+		float *w = &world[i * 12];
+		memcpy( pos, bone->localPos, sizeof( pos ) );
+		memcpy( quat, bone->localQuat, sizeof( quat ) );
+		memcpy( ss, bone->localScaleShear, sizeof( ss ) );
+		if ( anim && !anim->failed ) {
+			int t;
+			for ( t = 0; t < anim->numTracks; t++ ) {
+				const paGr2Track_t *track = &anim->tracks[t];
+				if ( strcmp( track->name, bone->name ) ) continue;
+				if ( PA_EvalCurve( &track->position, time,
+						pos ) ) flags |= 1;
+				if ( PA_EvalCurve( &track->orientation,
+						time, quat ) ) flags |= 2;
+				if ( PA_EvalCurve( &track->scaleShear,
+						time, ss ) ) flags |= 4;
+				break;
+			}
+		} else if ( poseModel ) {
+			int t;
+			for ( t = 0; t < poseModel->numBones; t++ ) {
+				const paGr2Bone_t *pb = &poseModel->bones[t];
+				if ( strcmp( pb->name, bone->name ) ) continue;
+				flags = pb->localFlags;
+				memcpy( pos, pb->localPos, sizeof( pos ) );
+				memcpy( quat, pb->localQuat, sizeof( quat ) );
+				memcpy( ss, pb->localScaleShear, sizeof( ss ) );
+				break;
+			}
+		}
+		PA_LocalMatrix( flags, pos, quat, ss, local );
+		if ( bone->parent >= 0 && bone->parent < i ) {
+			const float *pw = &world[bone->parent * 12];
+			for ( r = 0; r < 3; r++ ) {
+				for ( c = 0; c < 3; c++ ) {
+					float sum = 0.0f;
+					for ( k = 0; k < 3; k++ )
+						sum += pw[r*4+k] * local[k*4+c];
+					w[r*4+c] = sum;
+				}
+				w[r*4+3] = pw[r*4+0] * local[3] +
+					pw[r*4+1] * local[7] +
+					pw[r*4+2] * local[11] + pw[r*4+3];
+			}
+		} else {
+			memcpy( w, local, sizeof( local ) );
+		}
+		/* skin native K = World * invWorld^T, then game:
+		   rot' = B * Krot * B^T, t' = unitScale * B * Kt */
+		{
+			float krot[9], kt[3], tmp[9];
+			float *out = &mats[i * 12];
+			for ( r = 0; r < 3; r++ ) {
+				for ( c = 0; c < 3; c++ ) {
+					float sum = 0.0f;
+					for ( k = 0; k < 3; k++ )
+						sum += w[r*4+k] *
+							bone->invWorld[c*4+k];
+					krot[r*3+c] = sum;
+				}
+				kt[r] = w[r*4+0] * bone->invWorld[12] +
+					w[r*4+1] * bone->invWorld[13] +
+					w[r*4+2] * bone->invWorld[14] +
+					w[r*4+3];
+			}
+			for ( r = 0; r < 3; r++ )
+				for ( c = 0; c < 3; c++ ) {
+					float sum = 0.0f;
+					for ( k = 0; k < 3; k++ )
+						sum += model->basis[r][k] *
+							krot[k*3+c];
+					tmp[r*3+c] = sum;
+				}
+			for ( r = 0; r < 3; r++ ) {
+				for ( c = 0; c < 3; c++ ) {
+					float sum = 0.0f;
+					for ( k = 0; k < 3; k++ )
+						sum += tmp[r*3+k] *
+							model->basis[c][k];
+					out[r*4+c] = sum;
+				}
+				out[r*4+3] = model->unitScale *
+					( model->basis[r][0] * kt[0] +
+					  model->basis[r][1] * kt[1] +
+					  model->basis[r][2] * kt[2] );
+			}
+		}
+	}
+	Z_Free( world );
+}
+
+void PA_Gr2_ComputeBoneMatrices( const paGr2Model_t *model,
+		const paGr2Anim_t *anim, float time, qboolean loop,
+		float *mats ) {
+	PA_ComputeSkinMatrices( model, anim, time, loop, NULL, mats );
+}
+
+void PA_Gr2_BoneMatricesFromPose( const paGr2Model_t *model,
+		const paGr2Model_t *poseModel, float *mats ) {
+	PA_ComputeSkinMatrices( model, NULL, 0.0f, qfalse, poseModel,
+		mats );
+}
+
+void PA_Gr2_SkinVertex( const paGr2Mesh_t *mesh, int vertIndex,
+		const float *mats, const float *inPos, const float *inNrm,
+		float *outPos, float *outNrm ) {
+	float p[3] = { 0, 0, 0 }, n[3] = { 0, 0, 0 }, total = 0.0f;
+	int k, r;
+	if ( !mesh || !mesh->boneIndices || !mesh->boneWeights ||
+			!mesh->boneBindingBones || !mats ||
+			vertIndex < 0 || vertIndex >= mesh->numVerts ) {
+		memcpy( outPos, inPos, 3 * sizeof( float ) );
+		if ( outNrm && inNrm )
+			memcpy( outNrm, inNrm, 3 * sizeof( float ) );
+		return;
+	}
+	for ( k = 0; k < 4; k++ ) {
+		int bind = mesh->boneIndices[vertIndex * 4 + k];
+		float weight = mesh->boneWeights[vertIndex * 4 + k];
+		int bone;
+		const float *m;
+		if ( weight <= 0.0f || bind >= mesh->numBoneBindings ) continue;
+		bone = mesh->boneBindingBones[bind];
+		if ( bone < 0 ) continue;
+		m = &mats[bone * 12];
+		for ( r = 0; r < 3; r++ ) {
+			p[r] += weight * ( m[r*4+0] * inPos[0] +
+				m[r*4+1] * inPos[1] + m[r*4+2] * inPos[2] +
+				m[r*4+3] );
+			if ( inNrm ) {
+				n[r] += weight * ( m[r*4+0] * inNrm[0] +
+					m[r*4+1] * inNrm[1] +
+					m[r*4+2] * inNrm[2] );
+			}
+		}
+		total += weight;
+	}
+	if ( total <= 0.0f ) {
+		memcpy( outPos, inPos, 3 * sizeof( float ) );
+		if ( outNrm && inNrm )
+			memcpy( outNrm, inNrm, 3 * sizeof( float ) );
+		return;
+	}
+	for ( r = 0; r < 3; r++ ) outPos[r] = p[r] / total;
+	if ( outNrm && inNrm ) {
+		float len = (float)sqrt( n[0]*n[0] + n[1]*n[1] + n[2]*n[2] );
+		if ( len > 0.0f ) {
+			for ( r = 0; r < 3; r++ ) outNrm[r] = n[r] / len;
+		} else {
+			memcpy( outNrm, inNrm, 3 * sizeof( float ) );
+		}
+	}
+}
+
+static void PA_Gr2_ClearAnimCache( void ) {
+	int i;
+	for ( i = 0; i < pa_animCacheCount; i++ )
+		PA_Gr2_FreeAnim( pa_animCache[i] );
+	pa_animCacheCount = 0;
 }

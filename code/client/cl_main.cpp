@@ -3817,13 +3817,19 @@ void CL_Init( void ) {
 	// The renderer bake still registers it CVAR_CHEAT in
 	// tr_pa_world.c; CL_Frame clears that flag (see there).
 	Cvar_Get( "r_pa_bodies", "0", CVAR_ARCHIVE );
+	// Show FPS toggle (Options > Video row in uilayout.cpp),
+	// default On. View3D::DrawFPS gate in cl_uiview3d.cpp;
+	// legacy `fps 1/2/3` still forces counter/prof modes on.
+	Cvar_Get( "cg_drawFPS", "1", CVAR_ARCHIVE );
 
 	// ~ and `, as keys and characters
 	cl_consoleKeys = Cvar_Get( "cl_consoleKeys", "~ ` 0x7e 0x60", CVAR_ARCHIVE );
 
 	// userinfo
 	name = Cvar_Get ("name", va("UnnamedSoldier#%d", rand() % 100000), CVAR_USERINFO | CVAR_ARCHIVE);
-	cl_rate = Cvar_Get ("rate", "25000", CVAR_USERINFO | CVAR_ARCHIVE );
+	// Default LAN (30000): PA MP settings connection pulldown;
+	// retail-era xDSL default made no sense for LAN-first play.
+	cl_rate = Cvar_Get ("rate", "30000", CVAR_USERINFO | CVAR_ARCHIVE );
 	Cvar_Get ("snaps", "20", CVAR_USERINFO | CVAR_ARCHIVE );
 	Cvar_Get ("password", "", CVAR_USERINFO);
 	Cvar_Get ("dm_playermodel", "american_army", CVAR_USERINFO | CVAR_ARCHIVE );

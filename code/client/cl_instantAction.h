@@ -100,4 +100,15 @@ private:
     //
     IAServer_t *servers;
     int         currentServer;
+
+    //
+    // Pacific Assault basic Find Game (widget "basicFindIA"):
+    // LAN scan + direct IP instead of the GameSpy master.
+    //
+    bool m_paLan;
+    int  m_paScanStart;
+    int  m_paIndex; // index into cls.localServers, -1 none
+    void PA_LanInit();
+    void PA_LanPoll();
+    void PA_LanPick(int startIndex);
 };

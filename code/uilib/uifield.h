@@ -24,14 +24,16 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 class UIField : public UIWidget
 {
+protected:
     EditField m_edit;
     // Index of the first currently visible character in the textfield
     int m_iPreStep;
+    int m_maxChars;
 
 public:
     CLASS_PROTOTYPE(UIField);
 
-private:
+protected:
     void     Draw(void) override;
     qboolean KeyEvent(int key, unsigned int time) override;
     void     CharEvent(int ch) override;
@@ -44,4 +46,18 @@ public:
 
     void UpdateData(void) override;
     void Pressed(Event *ev);
+    void SetMaxChars(Event *ev);
+};
+
+// Pacific Assault PasswordField: a Field that masks its text.
+class UIPasswordField : public UIField
+{
+public:
+    CLASS_PROTOTYPE(UIPasswordField);
+
+private:
+    void Draw(void) override;
+
+public:
+    UIPasswordField();
 };

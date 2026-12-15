@@ -32,6 +32,8 @@ public:
     UIMapRotationListBox();
 
     void RefreshRotationList(Event *ev);
+    void RefreshGametypeRotationList(Event *ev);
+    void AttachRightList(Event *ev);
     void PopulateRotationList();
 };
 

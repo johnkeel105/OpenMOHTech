@@ -65,3 +65,12 @@ target_link_libraries(gcd_qr2 PRIVATE gcd_natneg)
 
 list(APPEND CLIENT_LIBRARIES gcd)
 list(APPEND SERVER_LIBRARIES gcd)
+
+if(WIN32)
+	# GameSpy sources call Winsock (inet_ntoa/ntohl/...). Link ws2_32
+	# after the static libs so MinGW's single-pass linker resolves it;
+	# COMMON_LIBRARIES puts it before them.
+	foreach(LIB gcd_common ${DEPENDENT_LIBS})
+		target_link_libraries(${LIB} PUBLIC ws2_32)
+	endforeach()
+endif()

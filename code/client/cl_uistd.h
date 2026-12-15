@@ -34,7 +34,11 @@ typedef enum {
     L_STATBAR_ROTATOR,
     L_STATBAR_COMPASS,
     L_STATBAR_SPINNER,
-    L_STATBAR_HEADING_SPINNER
+    L_STATBAR_HEADING_SPINNER,
+    L_STATBAR_PAIN_VFX, // PA hud_compass damageindicator
+    L_STATBAR_MEDIC,    // PA hud_compass medicsymbol
+    L_STATBAR_DIRECTIONAL_INDICATOR, // PA mortar pitch caret
+    L_STATBAR_UNKNOWN   // unrecognised: draw nothing, never the raw stat
 } statbar_orientation_t;
 
 extern Event EV_ClearInvItemReference;

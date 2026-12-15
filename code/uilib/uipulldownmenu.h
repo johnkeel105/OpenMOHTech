@@ -61,6 +61,7 @@ protected:
     UIPopupMenu                 *m_submenuptr;
     UColor                       m_highlightBGColor;
     UColor                       m_highlightFGColor;
+    bool                         m_bPopupPinned;
 
 public:
     CLASS_PROTOTYPE(UIPulldownMenu);
@@ -84,6 +85,7 @@ public:
     void MouseReleased(Event *ev);
     void ChildKilled(Event *ev);
     void AddUIPopupDescribe(const char *title, uipopup_describe *d);
+    void ClearPopups(void);
     void setHighlightFGColor(UColor c);
     void setHighlightBGColor(UColor c);
     void setPopupHighlightFGColor(str menu, UColor c);

@@ -50,6 +50,10 @@ typedef struct paGr2Mesh_s {
 	float			maxs[3];
 	int				numBoneBindings;
 	qboolean		skinned;		// vertex BoneWeights/BoneIndices present
+	unsigned char	*boneIndices;	// numVerts * 4, into boneBindingBones
+	unsigned char	*boneWeights;	// numVerts * 4, 0..255
+	int				*boneBindingBones; // numBoneBindings global bone idx, -1 ?
+	char			(*boneBindingNames)[PA_GR2_MAX_NAME];
 } paGr2Mesh_t;
 
 /* Skeleton bone/tag, bind pose.  worldPos is model-space in game
@@ -60,6 +64,17 @@ typedef struct paGr2Bone_s {
 	char			name[PA_GR2_MAX_NAME];
 	int				parent;			// index into bones, -1 = root
 	float			worldPos[3];
+	float			worldAxis[3][3];	// bone local X/Y/Z axes in
+									// game axes (fwd/left/up)
+	/* bind-pose local transform, native art-tool space (cm) */
+	int				localFlags;		// 1 pos, 2 quat, 4 scaleShear
+	float			localPos[3];
+	float			localQuat[4];	// xyzw
+	float			localScaleShear[9];
+	/* InverseWorldTransform as stored (row-vector convention:
+	   translation in last row); transpose for column-vector use */
+	float			invWorld[16];
+	int				skeleton;		// which skeleton in the file
 } paGr2Bone_t;
 
 typedef struct paGr2Model_s {
@@ -79,11 +94,65 @@ typedef struct paGr2Model_s {
 	int				numMaterials;
 	float			mins[3];
 	float			maxs[3];
+	float			basis[3][3];	// art-tool -> game axes rows
+	float			unitScale;		// art units -> game units
 } paGr2Model_t;
+
+/* Animation: one .gr2 file's first Animation, transform tracks by
+   bone name.  Curves are keyframed in PA data: Degree 0 = constant
+   (1 knot), Degree 2 = one control value per knot (verified
+   idle/run/shoot/death: controls == knots * dim); evaluation is
+   linear (position/scaleShear) / nlerp (orientation) between
+   knots -- exact at knots, dense keys make this visually exact.
+   Empty curve = keep bind-pose local component. */
+typedef struct paGr2Curve_s {
+	int				degree;
+	int				numKnots;
+	float			*knots;
+	int				dim;			// 3 pos, 4 quat, 9 scaleShear
+	float			*controls;		// numKnots * dim
+} paGr2Curve_t;
+
+typedef struct paGr2Track_s {
+	char			name[PA_GR2_MAX_NAME];
+	paGr2Curve_t	position;
+	paGr2Curve_t	orientation;
+	paGr2Curve_t	scaleShear;
+} paGr2Track_t;
+
+typedef struct paGr2Anim_s {
+	char			path[PA_GR2_MAX_PATH];
+	qboolean		failed;
+	float			duration;
+	int				numTracks;
+	paGr2Track_t	*tracks;
+} paGr2Anim_t;
 
 // Cached load through the rez-aware filesystem.  Never returns NULL.
 const paGr2Model_t *PA_Gr2_LoadModel( const char *path );
 void PA_Gr2_ClearCache( void );
+
+// Cached animation load (transform tracks only).  Never NULL.
+const paGr2Anim_t *PA_Gr2_LoadAnim( const char *path );
+
+/* Skinning.  mats is model->numBones * 12 floats: per-bone 3x4
+   (row-major, column-vector) skin matrices in GAME axes/units,
+   mapping bind-pose game-space vertices to posed game-space.
+   anim may be NULL (bind pose).  time in seconds; loop wraps,
+   otherwise clamps (death holds last frame). */
+void PA_Gr2_ComputeBoneMatrices( const paGr2Model_t *model,
+		const paGr2Anim_t *anim, float time, qboolean loop,
+		float *mats );
+/* Same, but pose locals come from another model's skeleton by
+   bone name (FPS arms: player_arms.gr2 skinned by the arms idle
+   file's skeleton, whose locals are the authored pose). */
+void PA_Gr2_BoneMatricesFromPose( const paGr2Model_t *model,
+		const paGr2Model_t *poseModel, float *mats );
+/* Skin one vertex (bind game-space pos/normal in, posed out).
+   Unskinned mesh / bad indices: copies input. */
+void PA_Gr2_SkinVertex( const paGr2Mesh_t *mesh, int vertIndex,
+		const float *mats, const float *inPos, const float *inNrm,
+		float *outPos, float *outNrm );
 
 // After PA_Wld_LoadForMap: attempt every unique instance model once,
 // log loaded/failed counts.  No instances = no-op (AA unaffected).

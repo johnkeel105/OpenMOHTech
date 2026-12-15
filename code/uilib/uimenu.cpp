@@ -629,6 +629,49 @@ void MenuManager::PopMenu(qboolean restore_cvars)
     }
 }
 
+/*
+====================
+MenuManager::PopMenusTo
+
+Pop every menu above <name> in one go and show <name>. Unlike
+repeated PopMenu calls this does not lock between pops (PopMenu
+no-ops while locked, so a pop loop only ever popped one menu)
+and does not post a delayed "showmenu" for each intermediate
+head (those queued shows re-showed popped screens over the
+final menu). Popped menus have any pending show cancelled and
+are force-hidden. Returns the number popped; if <name> is not
+on either stack, everything is popped.
+====================
+*/
+int MenuManager::PopMenusTo(str name)
+{
+    int   popped = 0;
+    Menu *head;
+
+    while ((head = m_showmenustack.Head()) && str::icmp(head->m_name, name)) {
+        m_showmenustack.Pop();
+        { Event ev("showmenu"); head->CancelEventsOfType(ev); }
+        head->ForceHide();
+        popped++;
+    }
+    while ((head = m_menustack.Head()) && str::icmp(head->m_name, name)) {
+        m_menustack.Pop();
+        { Event ev("showmenu"); head->CancelEventsOfType(ev); }
+        head->ForceHide();
+        popped++;
+    }
+
+    head = CurrentMenu();
+    if (head) {
+        head->ProcessEvent(Event("showmenu"));
+    }
+
+    Lock(NULL);
+    PostEvent(EV_UnlockMenus, 0.0f);
+
+    return popped;
+}
+
 Menu *MenuManager::CurrentMenu(void)
 {
     Menu *head;

@@ -298,3 +298,15 @@ void UIPulldownMenuContainer::AddPopup(Event *ev)
     m_popups.AddObject(uipd);
     m_menu->AddUIPopupDescribe(menu, uipd);
 }
+
+// PA bots row: replace a pulldown's authored items in place
+// (retail .urc untouched) without losing its arrow shaders.
+void UIPulldownMenuContainer::ClearPopups(void)
+{
+    m_menu->ClearPopups();
+    for (int i = m_popups.NumObjects(); i > 0; i--) {
+        uipopup_describe *uipd = m_popups.ObjectAt(i);
+        m_popups.RemoveObjectAt(i);
+        delete uipd;
+    }
+}

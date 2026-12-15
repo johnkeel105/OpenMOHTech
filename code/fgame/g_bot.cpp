@@ -422,6 +422,83 @@ const char *G_GetRandomGermanPlayerModel()
 
 /*
 ===========
+G_PA_AssignBotName
+
+Pacific Assault bot names from the historical rosters in
+docs/ww2_usmc_pacific_aces_and_heroes.pdf (Allied/Marines) and
+docs/ww2_japanese_aces_and_commanders_bios-v2.pdf (Axis/Japanese).
+Called when a bot auto-joins a team on a PA (.wld) map; custom
+names (g_botN_name / addbotnamed) are left alone.
+============
+*/
+void G_PA_AssignBotName(gentity_t *ent, int team)
+{
+    static const char *marineNames[16] = {
+        "Gregory Boyington", "Joseph Foss", "Robert Hanson", "Kenneth Walsh",
+        "Donald Aldrich", "Marion Carl", "Wilbur Thomas", "James Swett",
+        "Harold Spears", "Harold Bauer", "John Basilone", "Chesty Puller",
+        "Merritt Edson", "Alexander Bonnyman", "Hershel Williams", "Eugene Sledge"
+    };
+    static const char *japaneseNames[16] = {
+        "Hiroyoshi Nishizawa", "Tetsuzo Iwamoto", "Saburo Sakai", "Shoichi Sugita",
+        "Junichi Sasai", "Satoru Anabuki", "Tateo Kato", "Yasuhiko Kuroe",
+        "Naoshi Kanno", "Kaneyoshi Muto", "Sadasue Senda", "Takeichi Nishi",
+        "Masuo Ikeda", "Kunio Nakagawa", "Kenjiro Murai", "Toshinosuke Ichimaru"
+    };
+
+    if (!ent || !ent->client || !(ent->r.svFlags & SVF_BOT)) {
+        return;
+    }
+    // PA maps ship a .wld companion
+    if (gi.FS_ReadFile(va("maps/%s.wld", level.mapname.c_str()), NULL, qtrue) == -1) {
+        return;
+    }
+    // only replace the default botN name
+    const char *cur = ent->client->pers.netname;
+    if (Q_stricmpn(cur, "bot", 3) || !cur[3]) {
+        return;
+    }
+    for (const char *c = cur + 3; *c; c++) {
+        if (*c < '0' || *c > '9') {
+            return;
+        }
+    }
+
+    const char **roster = (team == TEAM_AXIS) ? japaneseNames : marineNames;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < 16; i++) {
+            char candidate[MAX_NETNAME];
+            if (pass == 0) {
+                Q_strncpyz(candidate, roster[i], sizeof(candidate));
+            } else {
+                Com_sprintf(candidate, sizeof(candidate), "%s %d", roster[i], pass + 1);
+            }
+            bool taken = false;
+            for (int j = 0; j < MAX_GENTITIES; j++) {
+                gentity_t *other = &g_entities[j];
+                if (other != ent && other->client
+                    && !Q_stricmp(other->client->pers.netname, candidate)) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) {
+                Q_strncpyz(ent->client->pers.netname, candidate, sizeof(ent->client->pers.netname));
+                // keep userinfo in sync or the next userinfo change reverts the name
+                Info_SetValueForKey(ent->client->pers.userinfo, "name", candidate);
+                if (ent - g_entities < maxclients->integer) {
+                    gi.SetUserinfo(ent - g_entities, ent->client->pers.userinfo);
+                }
+                gi.Printf("PA_BotName: %s joined %s\n", candidate,
+                          team == TEAM_AXIS ? "Axis (Japanese)" : "Allies (Marines)");
+                return;
+            }
+        }
+    }
+}
+
+/*
+===========
 G_GetBotId
 ============
 */
@@ -971,6 +1048,17 @@ void G_SpawnBots()
 
     numBotsToSpawn = G_GetNumBotsToSpawn();
     numSpawnedBots = botManager.getControllerManager().getControllers().NumObjects();
+
+    {
+        static int lastLog = 0;
+        if (level.inttime >= lastLog + 10000) {
+            lastLog = level.inttime;
+            gi.Printf(
+                "PA_Bot: spawn check sv_maxbots %i sv_numbots %i want %u have %u\n",
+                sv_maxbots->integer, sv_numbots->integer, numBotsToSpawn, numSpawnedBots
+            );
+        }
+    }
 
     //
     // Spawn bots

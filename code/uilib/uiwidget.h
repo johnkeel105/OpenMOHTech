@@ -153,6 +153,7 @@ protected:
     float                 m_starttime;
     float                 m_fadetime;
     float                 m_alpha;
+    float                 m_base_alpha; // PA setalpha, multiplies fade alpha
     float                 m_local_alpha;
     float                 m_motiontime;
     float                 m_fadeSequenceDelay;
@@ -248,6 +249,7 @@ public:
     void LayoutVirtualDim(Event *ev);
     void SetDisabledCvar(Event *ev);
     void LayoutFadeIn(Event *ev);
+    void LayoutSetAlpha(Event *ev);
     void LayoutStopSound(Event *ev);
     void LayoutClickSound(Event *ev);
     void LayoutStretch(Event *ev);
@@ -382,6 +384,12 @@ public:
     // Added in OPM
     UIFont       *getFont() const;
     bool          isVirtual() const;
+    // Effective virtualdim children inherit (0,0 = none)
+    void          getChildVirtualDim(float dim[2]) const
+    {
+        dim[0] = m_childVirtualDim[0];
+        dim[1] = m_childVirtualDim[1];
+    }
     // Scale this widget (frame + font) relative to its authored
     // virtual resolution; caller realigns the menu afterwards.
     // Used by the PA name-only MP login panel (0.5, centered by
@@ -390,6 +398,15 @@ public:
     float         getPanelScale() const { return m_panelScale; }
     const vec2_t& getVirtualScale() const;
     const vec2_t& getHighResScale() const;
+    // Uniform menu scale (ui_menu_scale, default 0.92): menus are
+    // drawn slightly smaller than authored so they sit comfortably
+    // on modern screens; 1.0 = authored size. Applied in
+    // SetVirtualScale and in the pillarboxed canvas area, so
+    // alignment, hit testing and fonts all follow.
+    static float MenuScale(void);
+    // Pillarboxed/letterboxed authored-canvas area for this
+    // widget's menu (full screen when not virtual).
+    void MenuCanvasArea(float& areaX, float& areaY, float& areaW, float& areaH) const;
 };
 
 class UIWidgetContainer : public UIWidget

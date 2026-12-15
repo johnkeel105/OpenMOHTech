@@ -143,6 +143,17 @@ void UILabel::SetLabel(str lab)
     label = lab;
 }
 
+// Drop authored value->text mappings (PA bots row repurposes the
+// dead Punkbuster value label; its linkstrings must not linger).
+void UILabel::ClearLinkStrings(void)
+{
+    for (int i = m_linkstrings.NumObjects(); i > 0; i--) {
+        linkstring *ls = m_linkstrings.ObjectAt(i);
+        m_linkstrings.RemoveObjectAt(i);
+        delete ls;
+    }
+}
+
 int UILabel::FindLinkString(str val)
 {
     int i;
@@ -267,7 +278,13 @@ void UILabel::Draw(void)
 
                 ret = FindLinkString(val);
                 if (ret) {
+                    // Linkstring display strings are authored text /
+                    // localization keys (PA wizard gametype and map
+                    // names), not cvar data: localize like titles.
                     string = m_linkstrings.ObjectAt(ret)->string;
+                    if (*string && !(m_flags & WF_DONTLOCALIZE)) {
+                        string = Sys_LV_CL_ConvertString(string);
+                    }
                 }
             }
         }

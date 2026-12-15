@@ -69,4 +69,16 @@ typedef struct paWldGlobalLight_s {
 } paWldGlobalLight_t;
 const paWldGlobalLight_t *PA_Wld_GlobalLight( void );
 
+/* Pacific .ter heightfield collision (basic): rasterized from the
+   same leaf patches the renderer bakes.  Loaded with the .wld
+   companion; absent on AA maps.  PA_Terrain_Trace sweeps a box
+   (mins/maxs relative to start/end) against the heightfield and
+   returns qtrue if it hits closer than *fraction (updated in
+   place, with plane normal / startsolid / allsolid filled). */
+qboolean PA_Terrain_HasHeightfield( void );
+qboolean PA_Terrain_HeightAt( float x, float y, float *height );
+qboolean PA_Terrain_Trace( const float start[3], const float end[3],
+	const float mins[3], const float maxs[3], float *fraction,
+	float normal[3], qboolean *startsolid, qboolean *allsolid );
+
 #endif // PA_WLD_H
