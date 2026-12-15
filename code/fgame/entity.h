@@ -595,6 +595,10 @@ public:
 
     void         EventConnectPaths(Event *ev);
     void         EventDisconnectPaths(Event *ev);
+    // Pacific Assault Morpheus/Havok script stubs (physics-off:
+    // accept + log, no body is created; see HAVOK_INTERSECTION.md)
+    void         EventHavokStub(Event *ev);
+    void         EventGoRagdoll(Event *ev);
     virtual void Delete(void);
     void         Remove(Event *ev);
     void         EventSoundDone(Event *ev);

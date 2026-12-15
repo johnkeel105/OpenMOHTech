@@ -1085,8 +1085,10 @@ int SV_WriteDownloadToClient(client_t *cl, msg_t *msg)
 		{
 			*pakptr = '\0';
 
-			// Check for pk3 filename extension
-			if(!Q_stricmp(pakptr + 1, "pk3"))
+			// Check for pk3 (Allied Assault) or rez (Pacific Assault)
+			// filename extension. Referenced names carry the
+			// extension; older clients may ask without it.
+			if(!Q_stricmp(pakptr + 1, "pk3") || !Q_stricmp(pakptr + 1, "rez"))
 			{
 				const char *referencedPaks = FS_ReferencedPakNames();
 
@@ -1097,7 +1099,8 @@ int SV_WriteDownloadToClient(client_t *cl, msg_t *msg)
 
 				for(curindex = 0; curindex < numRefPaks; curindex++)
 				{
-					if(!FS_FilenameCompare(Cmd_Argv(curindex), pakbuf))
+					if(!FS_FilenameCompare(Cmd_Argv(curindex), cl->downloadName)
+						|| !FS_FilenameCompare(Cmd_Argv(curindex), pakbuf))
 					{
 						unreferenced = 0;
 
@@ -1107,7 +1110,10 @@ int SV_WriteDownloadToClient(client_t *cl, msg_t *msg)
 						//missionPack = FS_idPak(pakbuf, BASETA, NUM_TA_PAKS);
 						//idPack = missionPack;
 #endif
-						//idPack = idPack || FS_idPak(pakbuf, BASEGAME, NUM_ID_PAKS);
+						// Retail packs (AA .pk3, PA pak0-pak10 .rez)
+						// are never served for autodownload.
+						idPack = FS_idPak(cl->downloadName, com_basegame->string)
+							|| FS_idPak(cl->downloadName, "missionpack");
 
 						break;
 					}

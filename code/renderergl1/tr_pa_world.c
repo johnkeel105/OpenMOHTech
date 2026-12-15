@@ -51,6 +51,41 @@ static paDukwSurf_t pa_dukwSurfs[PA_MAX_DUKW_SURFS];
 static int pa_numDukwSurfs;
 static qboolean pa_dukwPosed;
 
+/* Shell NPC ambient (2026-12-15): retail threads runWilly
+   (laydownreadingcycle), runJimmy (writinglettercycle), runFrank
+   (situpcycle), RunMP1/RunMP2 (lookingAtCards idles/reactions),
+   with InitNPCs attachmodel props (Willy magazine JO_gun, Jimmy
+   paperpad JO_gun + pen JO_prop, MPs playing cards JO_prop).
+   Full skinned playback of those cycles is character-system work;
+   this partial registers the baked body surfaces (only present
+   when r_pa_bodies 1) and applies a subtle per-NPC breathing
+   sway so the tent is not frozen bind-pose, logging the thread/
+   anim/attach table once as the stub contract.  Dialogue/lip:
+   driver say shell_dia_01..04 + facial_idle_* in the jeep script
+   and radio threads remain stubs (fgame say/saydone/facial exist;
+   no shell dialogue runs until Morpheus shell scripts do). */
+#define PA_MAX_NPC_SURFS 128
+typedef struct {
+	srfTriangles_t *surf;
+	float *orig;		/* numVerts * 3 xyz snapshot */
+	float phase;
+	const char *who;
+} paNpcSurf_t;
+static paNpcSurf_t pa_npcSurfs[PA_MAX_NPC_SURFS];
+static int pa_numNpcSurfs;
+static qboolean pa_npcLogged;
+static const char *PA_NpcWho( const char *model ) {
+	if ( Q_stristr( model, "willy" ) ) return "willy";
+	if ( Q_stristr( model, "jimmy" ) ) return "jimmy";
+	if ( Q_stristr( model, "frank" ) ) return "frank";
+	if ( Q_stristr( model, "marinenormal_cinematic" ) ) return "mp";
+	/* shell .wld prefabs use generic body models at the NPC
+	   entity positions (allied_body_mediumhbt.gr2 x5 =
+	   willy/jimmy/frank/mp1/mp2), names only in BSP entities */
+	if ( Q_stristr( model, "models/bodies/" ) ) return "npc";
+	return NULL;
+}
+
 typedef struct paBakedSurf_s {
 	srfTriangles_t *surf;
 	shader_t *shader;
@@ -2305,11 +2340,41 @@ static void PA_BakeWater( const paWldInstance_t *instances, int num ) {
 	}
 }
 
-/* Per-frame ocean animation: Gerstner-lite vertex waves
-   travelling shoreward (+x, authored angle 180), amplitude
-   damped in the shallows so the waterline laps instead of
-   flooding; specular glint from wave slope vs sun; foam
-   ribbon wash + authored surf strip alpha pulse. */
+/* Per-frame ocean animation.  Retail ocean is an FFT heightfield
+   (metamaterial ocean, FFT type 2, wave angle 180, amplitude
+   0.01, TileRate (10 20 100 150)/(20 40)); GL1 has no FFT pass,
+   so approximate the same spectrum analytically: 12 directional
+   components clustered shoreward (+x) with Phillips-style
+   amplitude falloff (~1/k^2, normalized), deep-water dispersion
+   omega = sqrt(g*k) (g = 386 u/s^2 at ~39 u/m), Gerstner
+   choppiness (horizontal displacement along each wavevector,
+   sharpening crests), slope-vector specular glint against the
+   authored sun azimuth, and crest-factor foam folded into the
+   glint layer alpha.  Amplitude envelope unchanged from the
+   previous 3-sine version (damped in shallows) so the waterline
+   behaviour/screenshots stay comparable; what improves is
+   directional spread, dispersion (short waves travel faster
+   relative to swell), crest shape and glint breakup.
+   r_pa_wateranim 2 = legacy 3-sine for A/B screenshots. */
+typedef struct { float kx, ky, amp, omega, phase; } paWave_t;
+static const paWave_t pa_waves[] = {
+	/* kx, ky, amp (sum ~1.30, scaled by envelope), omega, phase */
+	{ 0.0045f,  0.0012f, 0.34f, 0.00f, 0.0f },
+	{ 0.0060f, -0.0025f, 0.26f, 0.00f, 1.7f },
+	{ 0.0080f,  0.0035f, 0.20f, 0.00f, 4.1f },
+	{ 0.0110f,  0.0010f, 0.16f, 0.00f, 2.3f },
+	{ 0.0130f, -0.0050f, 0.12f, 0.00f, 5.5f },
+	{ 0.0170f,  0.0060f, 0.09f, 0.00f, 0.9f },
+	{ 0.0210f, -0.0020f, 0.07f, 0.00f, 3.4f },
+	{ 0.0260f,  0.0090f, 0.05f, 0.00f, 2.0f },
+	{ 0.0320f, -0.0110f, 0.035f, 0.00f, 4.8f },
+	{ 0.0090f,  0.0080f, 0.06f, 0.00f, 1.2f },
+	{ 0.0150f, -0.0100f, 0.05f, 0.00f, 5.9f },
+	{ 0.0400f,  0.0040f, 0.025f, 0.00f, 0.4f },
+};
+#define PA_NUM_WAVES ( (int)( sizeof( pa_waves ) / sizeof( pa_waves[0] ) ) )
+static float pa_waveOmega[PA_NUM_WAVES];
+static float pa_waveDir[PA_NUM_WAVES][2];
 static void PA_WaterFrame( void ) {
 	float t;
 	int v;
@@ -2327,25 +2392,68 @@ static void PA_WaterFrame( void ) {
 			float wy = pa_waterBase[bv * 3 + 1];
 			float shore = pa_waterBase[bv * 3 + 2];
 			float amp = 1.5f + 4.5f * shore;
-			float ph1 = wx * 0.011f + wy * 0.003f - t * 1.6f;
-			float ph2 = wx * 0.023f - wy * 0.007f - t * 2.3f;
-			float ph3 = wx * 0.005f + wy * 0.009f - t * 0.9f;
-			float h = amp * ( 0.55f * sinf( ph1 ) +
-				0.30f * sinf( ph2 ) + 0.45f * sinf( ph3 ) );
-			float slope = amp * ( 0.55f * 0.011f * cosf( ph1 ) +
-				0.30f * 0.023f * cosf( ph2 ) +
-				0.45f * 0.005f * cosf( ph3 ) );
-			float glint = slope * 9.0f;
+			float h = 0.0f, chopX = 0.0f, chopY = 0.0f;
+			float slopeX = 0.0f, slopeY = 0.0f, glint, crest;
 			drawVert_t *dv =
 				&pa_waterTiles[tile].nearSurf->verts[v];
 			drawVert_t *gv =
 				&pa_waterTiles[tile].glintSurf->verts[v];
+			if ( r_pa_wateranim->integer == 2 ) {
+				/* legacy 3-sine A/B */
+				float ph1 = wx * 0.011f + wy * 0.003f - t * 1.6f;
+				float ph2 = wx * 0.023f - wy * 0.007f - t * 2.3f;
+				float ph3 = wx * 0.005f + wy * 0.009f - t * 0.9f;
+				h = amp * ( 0.55f * sinf( ph1 ) +
+					0.30f * sinf( ph2 ) +
+					0.45f * sinf( ph3 ) );
+				slopeX = amp * ( 0.55f * 0.011f * cosf( ph1 ) +
+					0.30f * 0.023f * cosf( ph2 ) +
+					0.45f * 0.005f * cosf( ph3 ) );
+				chopX = h * 0.35f;
+			} else {
+				int w;
+				if ( !pa_waveOmega[0] ) {
+					for ( w = 0; w < PA_NUM_WAVES; w++ ) {
+						float k = sqrtf(
+							pa_waves[w].kx * pa_waves[w].kx +
+							pa_waves[w].ky * pa_waves[w].ky );
+						pa_waveOmega[w] =
+							sqrtf( 386.0f * k ) * 0.55f;
+						pa_waveDir[w][0] = pa_waves[w].kx / k;
+						pa_waveDir[w][1] = pa_waves[w].ky / k;
+					}
+				}
+				for ( w = 0; w < PA_NUM_WAVES; w++ ) {
+					const paWave_t *wv = &pa_waves[w];
+					float ph = wv->kx * wx + wv->ky * wy
+						- t * pa_waveOmega[w]
+						+ wv->phase;
+					float s = sinf( ph ), c = cosf( ph );
+					float a = amp * wv->amp;
+					h += a * s;
+					/* Gerstner choppiness Q=0.55 */
+					chopX += 0.55f * a * c * pa_waveDir[w][0];
+					chopY += 0.55f * a * c * pa_waveDir[w][1];
+					slopeX += a * wv->kx * c;
+					slopeY += a * wv->ky * c;
+				}
+			}
+			/* glint: slope facing the sun azimuth (pa_toSun
+			   xy), plus crest foam where height peaks */
+			glint = ( slopeX * pa_toSun[0] +
+				slopeY * pa_toSun[1] ) * -14.0f;
+			crest = h / ( amp * 1.30f + 0.001f );
+			if ( crest > 0.55f ) {
+				glint += ( crest - 0.55f ) * 0.9f * shore;
+			}
 			if ( glint < 0.0f ) glint = 0.0f;
 			if ( glint > 1.0f ) glint = 1.0f;
 			dv->xyz[2] = pa_waterZ + 1 + h;
-			dv->xyz[0] = wx + h * 0.35f;
+			dv->xyz[0] = wx + chopX;
+			dv->xyz[1] = wy + chopY;
 			gv->xyz[2] = pa_waterZ + 2.5f + h;
-			gv->xyz[0] = wx + h * 0.35f;
+			gv->xyz[0] = wx + chopX;
+			gv->xyz[1] = wy + chopY;
 			gv->color[3] = (byte)( ( 14 + 95 * glint ) *
 				( 0.35f + 0.65f * shore ) );
 		}
@@ -2671,6 +2779,14 @@ void R_InitPAWorld( const char *mapName ) {
 			}
 		}
 		pa_numDukwSurfs = 0;
+		for ( ds = 0; ds < pa_numNpcSurfs; ds++ ) {
+			if ( pa_npcSurfs[ds].orig ) {
+				ri.Free( pa_npcSurfs[ds].orig );
+				pa_npcSurfs[ds].orig = NULL;
+			}
+		}
+		pa_numNpcSurfs = 0;
+		pa_npcLogged = qfalse;
 		pa_dukwPosed = qfalse;
 	}
 	pa_numSurfs = 0;
@@ -2800,6 +2916,8 @@ void R_InitPAWorld( const char *mapName ) {
 		vec3_t instMin, instMax;
 		int meshIdx, chunks = 0;
 		int dukwSurfStart = -1;
+		int npcSurfStart = -1;
+		const char *npcWho = NULL;
 
 		if ( !inst->model[0] ||
 		     !strcmp( inst->className, "WaterObjectDesc" ) ) {
@@ -2831,6 +2949,10 @@ void R_InitPAWorld( const char *mapName ) {
 		PA_InstanceMatrix( inst, m );
 		if ( Q_stristr( inst->model, "dukw_shell_water" ) ) {
 			dukwSurfStart = pa_numSurfs;
+		}
+		if ( r_pa_bodies->integer ) {
+			npcWho = PA_NpcWho( inst->model );
+			if ( npcWho ) npcSurfStart = pa_numSurfs;
 		}
 		PA_ModelTint( inst->model, color );
 		if ( Q_stristr( inst->model, "_surf" ) ) {
@@ -2911,6 +3033,32 @@ void R_InitPAWorld( const char *mapName ) {
 		if ( dukwSurfStart >= 0 && pa_numSurfs > dukwSurfStart ) {
 			PA_DukwRegister( model, m, dukwSurfStart,
 				pa_numSurfs );
+		}
+		if ( npcSurfStart >= 0 ) {
+			int s2;
+			for ( s2 = npcSurfStart; s2 < pa_numSurfs &&
+			      pa_numNpcSurfs < PA_MAX_NPC_SURFS; s2++ ) {
+				paNpcSurf_t *ns =
+					&pa_npcSurfs[pa_numNpcSurfs++];
+				int v;
+				ns->surf = pa_surfs[s2].surf;
+				ns->who = npcWho;
+				ns->phase = (float)( pa_numNpcSurfs % 7 );
+				ns->orig = (float *)ri.Malloc(
+					sizeof( float ) * 3 *
+					ns->surf->numVerts );
+				for ( v = 0; v < ns->surf->numVerts; v++ ) {
+					memcpy( &ns->orig[v * 3],
+						ns->surf->verts[v].xyz,
+						3 * sizeof( float ) );
+				}
+			}
+			ri.Printf( PRINT_ALL,
+				"PA_Npc: %s body registered %i surf(s) "
+				"model %s (ambient sway; cycle anim + "
+				"attach props stubbed, see WORLD_SCRIPT.md)\n",
+				npcWho, pa_numSurfs - npcSurfStart,
+				inst->model );
 		}
 	}
 
@@ -3068,6 +3216,7 @@ static int pa_camHoverCooldown;
 static cvar_t *r_pa_shellcam;
 static cvar_t *r_pa_shellcam_idle;
 static cvar_t *r_pa_shellcam_speed;
+static cvar_t *r_pa_jeepride;
 static cvar_t *pa_uiHovertarget;
 static cvar_t *pa_shellmenuSub;
 static cvar_t *pa_shellmenuConfig;
@@ -3283,6 +3432,19 @@ static qboolean PA_ShellCamera( void ) {
 		r_pa_shellcam = ri.Cvar_Get( "r_pa_shellcam", "1", 0 );
 		r_pa_shellcam_idle = ri.Cvar_Get( "r_pa_shellcam_idle", "500", 0 );
 		r_pa_shellcam_speed = ri.Cvar_Get( "r_pa_shellcam_speed", "1", CVAR_ARCHIVE );
+		/* Cut jeep ride restoration (easter egg, default OFF):
+		   retail cut it 09.19.04 (local.firstTime forced 0,
+		   Jeep_Drive_Sequence commented out, $player_jeep/
+		   $driver/$start_jeep_path entities deleted from the
+		   BSP).  Script constants that survive: drive speed
+		   200 accel 35, off_jeep_walkto (2402.9 -1137.6
+		   536.9), exit smoothfly via (2297 -726 478),
+		   driver gag anims + shell_dia_01..04 say/facial.
+		   Approximation: camera rides +y into camp at drive
+		   speed to off_jeep_walkto, then normal idle fly.
+		   No jeep/driver model or dialogue yet. */
+		r_pa_jeepride = ri.Cvar_Get( "r_pa_jeepride", "0",
+			CVAR_CHEAT );
 		pa_uiHovertarget = ri.Cvar_Get( "ui_hovertarget", "", 0 );
 		pa_shellmenuSub = ri.Cvar_Get( "shellmenu_sub", "", 0 );
 		pa_shellmenuConfig = ri.Cvar_Get( "shellmenu_config", "", 0 );
@@ -3307,7 +3469,35 @@ static qboolean PA_ShellCamera( void ) {
 		pa_camFlying = qfalse;
 		pa_camHoverCooldown = 0;
 		pa_shellCamInit = qtrue;
-		PA_ShellFlyTo( "camera_idle_pos", now );
+		if ( r_pa_jeepride && r_pa_jeepride->integer ) {
+			/* ride in from south of camp to the script's
+			   off_jeep_walkto, looking forward (+y) */
+			VectorSet( pa_camPos, 2402.9f, -2400.0f, 536.9f );
+			VectorSet( pa_camLook, 2402.9f, -1137.6f, 536.9f );
+			VectorCopy( pa_camPos, pa_camFromPos );
+			VectorCopy( pa_camLook, pa_camFromLook );
+			VectorSet( pa_camToPos, 2402.9f, -1137.6f, 536.9f );
+			VectorSet( pa_camToLook, 2297.0f, -726.0f, 478.0f );
+			VectorSubtract( pa_camFromLook, pa_camFromPos,
+				pa_camFromDir );
+			VectorNormalize( pa_camFromDir );
+			VectorSubtract( pa_camToLook, pa_camToPos,
+				pa_camToDir );
+			VectorNormalize( pa_camToDir );
+			pa_camFlyAngle = 0.3f;
+			/* 1262u at drive speed 200 = 6.3s */
+			pa_camFlyDur = 6300;
+			pa_camFlyStart = now;
+			pa_camFlying = qtrue;
+			Q_strncpyz( pa_camTargetName, "jeepride",
+				sizeof( pa_camTargetName ) );
+			ri.Printf( PRINT_ALL,
+				"PA_JeepRide: cut ride restored (gated) "
+				"drive 200u/s to off_jeep_walkto, driver "
+				"dialogue shell_dia_01..04 stubbed\n" );
+		} else {
+			PA_ShellFlyTo( "camera_idle_pos", now );
+		}
 	}
 
 	if ( pa_camHoverCooldown > 0 ) {
@@ -4153,6 +4343,91 @@ static void PA_AmbSteamFrame( float dt ) {
 	R_AddDrawSurf( (surfaceType_t *)pa_steamSurf, pa_steamShader, 0 );
 }
 
+/* Shell fade-in: retail shell_run does fadeout .001 then
+   fadein 3.5 0 0 0 1 after spawn.  GL1 partial: black quad in
+   front of the shell camera, alpha 1 -> 0 over 3.5 s from first
+   ambient frame.  r_pa_shellfade 0 disables (screenshot harness).
+   postfx grade itself is already folded into vertex colours
+   (pa_grade from postfx_cc_mul; cc_add/cc_sat not yet applied --
+   census in WORLD_SCRIPT.md), g_mission is set by profile/UI
+   code, not here. */
+static cvar_t *r_pa_shellfade;
+static int pa_fadeStartMs;
+static srfTriangles_t *pa_fadeSurf;
+static shader_t *pa_fadeShader;
+static void PA_ShellFadeFrame( int now ) {
+	float t, alpha;
+	vec3_t fwd, right, up, center;
+	int k;
+	static const float corner[4][2] = {
+		{ -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 }
+	};
+	if ( !r_pa_shellfade ) {
+		r_pa_shellfade = ri.Cvar_Get( "r_pa_shellfade", "1", 0 );
+		pa_fadeStartMs = now;
+	}
+	if ( !r_pa_shellfade->integer ) return;
+	t = ( now - pa_fadeStartMs ) * 0.001f;
+	if ( t >= 3.5f ) return;
+	alpha = 1.0f - t / 3.5f;
+	if ( !pa_fadeSurf ) {
+		pa_fadeShader = R_PA_CreateLayerShader(
+			"<pa_shellfade>", NULL, 3 );
+		pa_fadeSurf = PA_AmbNewSurf( 4, 6 );
+		pa_fadeSurf->indexes[0] = 0; pa_fadeSurf->indexes[1] = 1;
+		pa_fadeSurf->indexes[2] = 2; pa_fadeSurf->indexes[3] = 0;
+		pa_fadeSurf->indexes[4] = 2; pa_fadeSurf->indexes[5] = 3;
+		ri.Printf( PRINT_ALL,
+			"PA_ShellFade: fadein 3.5s from black "
+			"(r_pa_shellfade 0 disables)\n" );
+	}
+	VectorCopy( tr.refdef.viewaxis[0], fwd );
+	VectorCopy( tr.refdef.viewaxis[2], up );
+	CrossProduct( fwd, up, right );
+	VectorNormalize( right );
+	CrossProduct( right, fwd, up );
+	VectorNormalize( up );
+	VectorMA( tr.refdef.vieworg, 10.0f, fwd, center );
+	for ( k = 0; k < 4; k++ ) {
+		drawVert_t *dv = &pa_fadeSurf->verts[k];
+		dv->xyz[0] = center[0] + right[0] * corner[k][0] * 20.0f
+			+ up[0] * corner[k][1] * 20.0f;
+		dv->xyz[1] = center[1] + right[1] * corner[k][0] * 20.0f
+			+ up[1] * corner[k][1] * 20.0f;
+		dv->xyz[2] = center[2] + right[2] * corner[k][0] * 20.0f
+			+ up[2] * corner[k][1] * 20.0f;
+		dv->color[0] = dv->color[1] = dv->color[2] = 0;
+		dv->color[3] = (byte)( alpha * 255.0f );
+	}
+	VectorCopy( center, pa_fadeSurf->localOrigin );
+	R_AddDrawSurf( (surfaceType_t *)pa_fadeSurf, pa_fadeShader, 0 );
+}
+
+static void PA_NpcAmbientFrame( int now ) {
+	float t = now * 0.001f;
+	int i, v;
+	if ( !pa_numNpcSurfs ) return;
+	if ( !pa_npcLogged ) {
+		pa_npcLogged = qtrue;
+		ri.Printf( PRINT_ALL,
+			"PA_Npc: threads willy=laydownreadingcycle "
+			"jimmy=writinglettercycle frank=situpcycle "
+			"mp=lookingAtCards; attach magazine/paperpad/"
+			"pen/cards stubbed; dialogue/lip stubbed\n" );
+	}
+	for ( i = 0; i < pa_numNpcSurfs; i++ ) {
+		paNpcSurf_t *ns = &pa_npcSurfs[i];
+		float ph = ns->phase;
+		float ox = sinf( t * 0.9f + ph ) * 0.8f;
+		float oz = sinf( t * 1.7f + ph * 1.3f ) * 0.5f;
+		for ( v = 0; v < ns->surf->numVerts; v++ ) {
+			ns->surf->verts[v].xyz[0] = ns->orig[v * 3 + 0] + ox;
+			ns->surf->verts[v].xyz[1] = ns->orig[v * 3 + 1];
+			ns->surf->verts[v].xyz[2] = ns->orig[v * 3 + 2] + oz;
+		}
+	}
+}
+
 static void PA_ShellAmbient( void ) {
 	int now;
 	float dt;
@@ -4182,6 +4457,8 @@ static void PA_ShellAmbient( void ) {
 	if ( dt > 0.25f ) dt = 0.25f;	/* hitches: don't teleport */
 	PA_AmbPlaneFrame( dt, now );
 	PA_AmbSteamFrame( dt );
+	PA_NpcAmbientFrame( now );
+	PA_ShellFadeFrame( now );
 }
 
 /*===========================================================================
@@ -4236,20 +4513,26 @@ static cvar_t *r_pa_vm_fovscale, *r_pa_vm_depthscale;
 static cvar_t *r_pa_arms;
 static float pa_vmKickSeqSeen, pa_vmKickT;
 
-/* viewmodel mesh path from the retail .hag (setup path+skelmodel) */
-static qboolean PA_VmModelPath( int idx, char *out, int outSize ) {
-	char hagPath[MAX_QPATH], dir[MAX_QPATH] = "", skel[MAX_QPATH] = "";
+/* viewmodel mesh path from the retail .hag (setup path+skelmodel);
+   grenade/satchel .hag files are $include stubs, so follow the
+   include chain (depth-capped) until setup is found */
+static qboolean PA_VmModelPathFile( const char *hagPath, char *dir,
+	char *skel, int depth ) {
 	char *buf = NULL, *p;
-	Com_sprintf( hagPath, sizeof( hagPath ), "models/weapons/%s",
-		pa_weapons[idx].hag );
-	if ( ri.FS_ReadFile( hagPath, (void **)&buf ) == -1 || !buf ) {
+	if ( depth > 3 || ri.FS_ReadFile( hagPath, (void **)&buf ) == -1 || !buf ) {
 		return qfalse;
 	}
 	for ( p = buf; *p; p++ ) {
 		if ( ( p == buf || p[-1] == '\n' ) ) {
 			char *q = p;
 			while ( *q == ' ' || *q == '\t' ) q++;
-			if ( !Q_strncmp( q, "path ", 5 ) && !dir[0] ) {
+			if ( !Q_strncmp( q, "$include ", 9 ) ) {
+				char inc[MAX_QPATH] = "";
+				sscanf( q + 9, "%s", inc );
+				if ( inc[0] ) {
+					PA_VmModelPathFile( inc, dir, skel, depth + 1 );
+				}
+			} else if ( !Q_strncmp( q, "path ", 5 ) && !dir[0] ) {
 				sscanf( q + 5, "%s", dir );
 			} else if ( !Q_strncmp( q, "skelmodel ", 10 ) && !skel[0] ) {
 				sscanf( q + 10, "%s", skel );
@@ -4257,7 +4540,13 @@ static qboolean PA_VmModelPath( int idx, char *out, int outSize ) {
 		}
 	}
 	ri.FS_FreeFile( buf );
-	if ( !dir[0] || !skel[0] ) {
+	return dir[0] && skel[0];
+}
+static qboolean PA_VmModelPath( int idx, char *out, int outSize ) {
+	char hagPath[MAX_QPATH], dir[MAX_QPATH] = "", skel[MAX_QPATH] = "";
+	Com_sprintf( hagPath, sizeof( hagPath ), "models/weapons/%s",
+		pa_weapons[idx].hag );
+	if ( !PA_VmModelPathFile( hagPath, dir, skel, 0 ) ) {
 		return qfalse;
 	}
 	Com_sprintf( out, outSize, "%s/%s", dir, skel );

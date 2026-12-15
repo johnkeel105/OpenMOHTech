@@ -229,6 +229,8 @@ public:
     void        SendObjectives();
     void        ClearObjectives();
     void        EventAddObjective(Event *ev);
+    void        EventSetObjectiveStatus(Event *ev); // PA retail
+    void        EventHavokStub(Event *ev);          // PA Morpheus/Havok stub
     void        EventSetScoreboardToggle(Event *ev); // Added in 2.30
     void        EventSetCurrentObjective(Event *ev);
     void        EventClearObjectives(Event *ev);

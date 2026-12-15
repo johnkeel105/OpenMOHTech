@@ -31,6 +31,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "game.h"
 #include "camera.h"
 #include "dm_manager.h"
+#include "pa_invasion.h"
 #include "hud.h"
 #include "huddraw.h"
 #include "object.h"
@@ -1145,6 +1146,32 @@ Event EV_ScriptThread_SetCurrentObjective
     "objective_number",
     "Sets the specified objective as the current objective"
 );
+// Pacific Assault retail (global/mp_objective_status.scr):
+// set_objective_status index showHealth health showText text
+// showTimer updateTimer timer blinking
+Event EV_ScriptThread_SetObjectiveStatus
+(
+    "set_objective_status",
+    EV_DEFAULT,
+    "iiisisiffi",
+    "index showHealth health showText text showTimer updateTimer timer blinking",
+    "PA: set one invasion objective status line"
+);
+// PA Morpheus/Havok stubs also answer at level/thread scope
+// (events defined in entity.cpp, handler logs a no-op).
+extern Event EV_PA_HavokGameDriven;
+extern Event EV_PA_HavokPhysicsDriven;
+extern Event EV_PA_HavokForceAwake;
+extern Event EV_PA_HavokEnableWakeup;
+extern Event EV_PA_HavokDisableWakeup;
+extern Event EV_PA_HavokLockSleeping;
+extern Event EV_PA_HavokSetRagdollHardBlendTime;
+extern Event EV_PA_HavokSetRagdollSoftBlendTime;
+extern Event EV_PA_HavokRagdollMaxHardBlendTime;
+extern Event EV_PA_HavokApplyForceToBone;
+extern Event EV_PA_HavokRemoveObjectsInAABB;
+extern Event EV_PA_HavokSetPhysicsToGameOriginBoneName;
+extern Event EV_PA_DisconnectPathsHavok;
 Event EV_ScriptThread_SetObjectiveLocation
 (
     "set_objective_pos",
@@ -2249,6 +2276,20 @@ CLASS_DECLARATION(Listener, ScriptThread, NULL) {
     {&EV_ScriptThread_SetScoreboardToggle,     &ScriptThread::EventSetScoreboardToggle},
     {&EV_ScriptThread_AddObjective,            &ScriptThread::EventAddObjective       },
     {&EV_ScriptThread_SetCurrentObjective,     &ScriptThread::EventSetCurrentObjective},
+    {&EV_ScriptThread_SetObjectiveStatus,      &ScriptThread::EventSetObjectiveStatus },
+    {&EV_PA_HavokGameDriven,                   &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokPhysicsDriven,                &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokForceAwake,                   &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokEnableWakeup,                 &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokDisableWakeup,                &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokLockSleeping,                 &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokSetRagdollHardBlendTime,      &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokSetRagdollSoftBlendTime,      &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokRagdollMaxHardBlendTime,      &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokApplyForceToBone,             &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokRemoveObjectsInAABB,          &ScriptThread::EventHavokStub          },
+    {&EV_PA_HavokSetPhysicsToGameOriginBoneName, &ScriptThread::EventHavokStub       },
+    {&EV_PA_DisconnectPathsHavok,              &ScriptThread::EventHavokStub          },
     {&EV_ScriptThread_SetObjectiveLocation,    &ScriptThread::SetObjectiveLocation    },
     {&EV_ScriptThread_ClearObjectiveLocation,  &ScriptThread::ClearObjectiveLocation  },
     {&EV_ScriptThread_DrawHud,                 &ScriptThread::EventDrawHud            },
@@ -4707,6 +4748,30 @@ void ScriptThread::EventSetScoreboardToggle(Event *ev)
         ScriptError("1st argument can only be \"axis\" or \"allies\"");
         break;
     }
+}
+
+void ScriptThread::EventSetObjectiveStatus(Event *ev)
+{
+    PA_Invasion_SetObjectiveStatus(
+        ev->GetInteger(1),
+        ev->GetInteger(2),
+        ev->GetInteger(3),
+        ev->GetInteger(4),
+        ev->GetString(5).c_str(),
+        ev->GetInteger(6),
+        ev->GetInteger(7),
+        ev->GetFloat(8),
+        ev->GetInteger(9)
+    );
+}
+
+void ScriptThread::EventHavokStub(Event *ev)
+{
+    gi.Printf(
+        "PA_HavokStub: %s at level/thread scope args %d -- no-op, game driven\n",
+        ev->getName(),
+        ev->NumArgs()
+    );
 }
 
 void ScriptThread::EventSetCurrentObjective(Event *ev)

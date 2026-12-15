@@ -25,6 +25,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "dm_manager.h"
 #include "playerstart.h"
 #include "scriptexception.h"
+#include "pa_invasion.h"
 
 cvar_t *g_tempaxisscore;
 cvar_t *g_tempaxiswinsinrow;
@@ -1164,10 +1165,20 @@ void DM_Manager::InitGame(void)
             gi.cvar_set("g_tempmaptime", "0");
         }
     }
+
+    // Pacific Assault Invasion objectives (g_gametype 6 on a PA
+    // _inv map; no-op for AA Liberation and every other mode).
+    PA_Invasion_Init();
 }
 
 bool DM_Manager::CheckEndMatch()
 {
+    // Invasion capture zones / round clock run every frame; the
+    // win condition fires TeamWin itself.
+    if (PA_Invasion_Tick()) {
+        return true;
+    }
+
     if (fraglimit) {
         if (fraglimit->integer < 0) {
             gi.cvar_set("fraglimit", "0");

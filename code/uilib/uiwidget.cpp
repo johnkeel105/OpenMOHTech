@@ -2724,13 +2724,14 @@ void UIWidget::SetVirtualScale(vec2_t out)
 
         out[0] = uid.vidWidth / minWidth * m_scaleCvar->value;
         out[1] = uid.vidHeight / minHeight * m_scaleCvar->value;
-    } else if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
-        out[0] = uid.vidWidth / m_virtualDim[0];
-        out[1] = uid.vidHeight / m_virtualDim[1];
-    } else if (m_parent && m_parent->m_childVirtualDim[0] > 0 && m_parent->m_childVirtualDim[1] > 0) {
-        out[0] = uid.vidWidth / m_parent->m_childVirtualDim[0];
-        out[1] = uid.vidHeight / m_parent->m_childVirtualDim[1];
     } else {
+        // Widgets declaring virtualdim (shell 1024x768) and siblings
+        // inheriting it take the same uniform scale as the 640x480
+        // default below. The old per-axis branch here stretched
+        // every virtualdim widget 33% wide at 16:9 (scaleX 1.875 vs
+        // scaleY 1.406 at 1920x1080) and skipped ui_menu_scale, so
+        // the shell left menu rendered super wide and offset right
+        // of its pillarboxed canvas (user report, Windows v.02).
         if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
             dim[0] = m_virtualDim[0];
             dim[1] = m_virtualDim[1];
@@ -2822,7 +2823,17 @@ void UIWidgetContainer::AlignPosition(void)
     MenuCanvasArea(areaX, areaY, areaW, areaH);
 
     if (m_align & WA_LEFT) {
-        m_frame.pos.x = areaX;
+        // Small left-edge panels (shell root/option/intell, authored
+        // 192 wide) hug the screen's left edge instead of the
+        // pillarboxed canvas edge, which left them floating ~300px
+        // in at 1920x1080 (user direction 2026-12-15). Full-canvas
+        // 640-wide left-aligned menus (quit, hero) author absolute
+        // rects across the canvas, so they stay canvas-aligned.
+        // Right panels are not hugged: their background art extends
+        // past the container's right edge by design.
+        const float authoredWidth = m_vVirtualScale[0] > 0 ? m_frame.size.width / m_vVirtualScale[0] : 640.0f;
+
+        m_frame.pos.x = authoredWidth < 640.0f ? 0.0f : areaX;
     } else if (m_align & WA_RIGHT) {
         m_frame.pos.x = areaX + areaW - m_frame.size.width;
     } else {

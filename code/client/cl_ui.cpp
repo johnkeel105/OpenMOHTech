@@ -2733,6 +2733,17 @@ void UI_PushMenu(const char *name)
     Menu    *menu  = menuManager.CurrentMenu();
     qboolean bDiff = qfalse;
 
+    // Pacific Assault retail select menus: cgame/engine ask
+    // for the AA names (SelectTeam/SelectPrimaryWeapon);
+    // translate to Dm_/Inv_SelectTeam and SelectCombatClass
+    // [_axis] when PA data is mounted (cl_pa_mp.cpp).
+    {
+        extern const char *CL_PA_MP_TranslateSelectMenu(const char *name);
+        if (const char *paMenu = CL_PA_MP_TranslateSelectMenu(name)) {
+            name = paMenu;
+        }
+    }
+
 #if defined(__vita__)
     // Multiplayer: the sockets are off while the campaigns run (net_ip.c); opening the
     // multiplayer menus brings the Vita's network up and turns them on, or says Wi-Fi is
@@ -2767,6 +2778,12 @@ void UI_PushMenu(const char *name)
         // Enlist -> Save); entered via pushmenu, not swapmenu.
         extern void CL_PA_MP_ApplySettings(void);
         CL_PA_MP_ApplySettings();
+    }
+    {
+        // PA team/class/weapon select menus: seed the cvars
+        // the retail .urc widgets bind (cl_pa_mp.cpp).
+        extern void CL_PA_MP_ApplySelectMenu(const char *name);
+        CL_PA_MP_ApplySelectMenu(name);
     }
     if (!str::cmp(name, "main")) {
         UI_MainMenuWidgetsUpdate();
@@ -5259,10 +5276,26 @@ static const char *UI_PA_ScoreboardMenu(void)
     if (!Cvar_FindVar("ui_bakerscore")) {
         Cvar_Set("ui_bakerscore", "0");
     }
-    Cvar_Set("ui_scoreboard_objective", "");
-    // Invasion objective text/icon have no objective source yet;
-    // keep the authored row populated rather than blank/broken.
-    Cvar_Set("ui_scoreboard_team_icon", "textures/hud/scoreboard_allies");
+    // Invasion objective text/icon come from the server
+    // (pa_invasion.cpp publishes ui_scoreboard_objective /
+    // ui_scoreboard_team_icon as serverinfo). Compose a local
+    // fallback from the objective cvars only when the server
+    // has not supplied text; never blank a live objective.
+    if (gametype == 6 && !*Cvar_VariableString("ui_scoreboard_objective")) {
+        const int num = Cvar_VariableIntegerValue("g_num_objectives");
+        const int cur = Cvar_VariableIntegerValue("g_invobjno");
+
+        if (num > 0 && cur >= 1 && cur <= num) {
+            // Raw retail localization key; the label localizes it.
+            Cvar_Set(
+                "ui_scoreboard_objective",
+                Cvar_VariableString(va("g_obj%d_attackers", cur))
+            );
+        }
+    }
+    if (!*Cvar_VariableString("ui_scoreboard_team_icon")) {
+        Cvar_Set("ui_scoreboard_team_icon", "textures/hud/scoreboard_allies");
+    }
     return menu;
 }
 

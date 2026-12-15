@@ -811,7 +811,8 @@ static void FS_CheckFilenameIsMutable( const char *filename,
 	// Check if the filename ends with the library, QVM, or pk3 extension
 	if( Sys_DllExtension( filename )
 		|| COM_CompareExtension( filename, ".qvm" )
-		|| COM_CompareExtension( filename, ".pk3" ) )
+		|| COM_CompareExtension( filename, ".pk3" )
+		|| COM_CompareExtension( filename, ".rez" ) )
 	{
 		Com_Error( ERR_FATAL, "%s: Not allowed to manipulate '%s' due "
 			"to %s extension", function, filename, COM_GetExtension( filename ) );
@@ -4134,19 +4135,72 @@ static void FS_AddGameDirectories(const char *dir)
 
 /*
 ================
+FS_PakExtension
+
+Pure-server / autodownload names carry their archive extension:
+".pk3" for Allied Assault packs, ".rez" for Pacific Assault packs.
+Names from older servers have no extension and mean ".pk3".
+Returns "" when the name has neither extension.
+================
+*/
+static const char *FS_PakExtension( const char *pak ) {
+	size_t len = pak ? strlen( pak ) : 0;
+
+	if ( len > 4 && !Q_stricmp( pak + len - 4, ".rez" ) ) {
+		return ".rez";
+	}
+	if ( len > 4 && !Q_stricmp( pak + len - 4, ".pk3" ) ) {
+		return ".pk3";
+	}
+	return "";
+}
+
+// Copy pak into out with any .pk3/.rez extension removed.
+static void FS_StripPakExtension( const char *pak, char *out, int outSize ) {
+	const char *ext = FS_PakExtension( pak );
+
+	Q_strncpyz( out, pak, outSize );
+	if ( *ext && (int)strlen( out ) > 4 ) {
+		out[strlen( out ) - 4] = '\0';
+	}
+}
+
+/*
+================
 FS_idPak
+
+Retail packs are never autodownloaded: AA pak0..pak4 (.pk3) and
+Pacific Assault pak0..pak10 (.rez; pak7 never existed, but the
+name is still retail-shaped and stays protected).
 ================
 */
 qboolean FS_idPak(const char *pak, const char *base ) {
+	char stripped[MAX_QPATH];
+	const char *ext;
+	const char *leaf;
 	int i;
 
+	if ( !pak || !*pak ) {
+		return qfalse;
+	}
+	ext = FS_PakExtension( pak );
+	FS_StripPakExtension( pak, stripped, sizeof( stripped ) );
+
 	for (i = 0; i < NUM_ID_PAKS; i++) {
-		if ( !FS_FilenameCompare(pak, va("%s/pak%d", base, i)) ) {
-			break;
+		if ( !FS_FilenameCompare(stripped, va("%s/pak%d", base, i)) ) {
+			return qtrue;
 		}
 	}
-	if (i < NUM_ID_PAKS) {
-		return qtrue;
+	if ( !Q_stricmp( ext, ".rez" ) ) {
+		leaf = strrchr( stripped, '/' );
+		leaf = leaf ? leaf + 1 : stripped;
+		if ( !Q_stricmpn( leaf, "pak", 3 ) && leaf[3] ) {
+			char *end = NULL;
+			long num = strtol( leaf + 3, &end, 10 );
+			if ( end && !*end && num >= 0 && num <= 10 ) {
+				return qtrue;
+			}
+		}
 	}
 	return qfalse;
 }
@@ -4248,7 +4302,15 @@ qboolean FS_ComparePaks( char *neededpaks, int len, qboolean dlstring ) {
 		}
 
 		if ( !havepak && fs_serverReferencedPakNames[i] && *fs_serverReferencedPakNames[i] ) {
-			// Don't got it
+			// Don't got it. The referenced name carries its archive
+			// extension (.rez for Pacific Assault, .pk3 for AA);
+			// extensionless names from older servers mean .pk3.
+			const char *ext = FS_PakExtension( fs_serverReferencedPakNames[i] );
+			char base[MAX_QPATH];
+			if ( !*ext ) {
+				ext = ".pk3";
+			}
+			FS_StripPakExtension( fs_serverReferencedPakNames[i], base, sizeof( base ) );
 
 			if (dlstring)
 			{
@@ -4260,24 +4322,24 @@ qboolean FS_ComparePaks( char *neededpaks, int len, qboolean dlstring ) {
 
 				// Remote name
 				Q_strcat( neededpaks, len, "@");
-				Q_strcat( neededpaks, len, fs_serverReferencedPakNames[i] );
-				Q_strcat( neededpaks, len, ".pk3" );
+				Q_strcat( neededpaks, len, base );
+				Q_strcat( neededpaks, len, ext );
 
 				// Local name
 				Q_strcat( neededpaks, len, "@");
 				// Do we have one with the same name?
-				if ( FS_BaseDir_FileExists_HomeData( va( "%s.pk3", fs_serverReferencedPakNames[i] ) ) )
+				if ( FS_BaseDir_FileExists_HomeData( va( "%s%s", base, ext ) ) )
 				{
 					char st[MAX_ZPATH];
 					// We already have one called this, we need to download it to another name
 					// Make something up with the checksum in it
-					Com_sprintf( st, sizeof( st ), "%s.%08x.pk3", fs_serverReferencedPakNames[i], fs_serverReferencedPaks[i] );
+					Com_sprintf( st, sizeof( st ), "%s.%08x%s", base, fs_serverReferencedPaks[i], ext );
 					Q_strcat( neededpaks, len, st );
 				}
 				else
 				{
-					Q_strcat( neededpaks, len, fs_serverReferencedPakNames[i] );
-					Q_strcat( neededpaks, len, ".pk3" );
+					Q_strcat( neededpaks, len, base );
+					Q_strcat( neededpaks, len, ext );
 				}
 
 				// Find out whether it might have overflowed the buffer and don't add this file to the
@@ -4290,10 +4352,10 @@ qboolean FS_ComparePaks( char *neededpaks, int len, qboolean dlstring ) {
 			}
 			else
 			{
-				Q_strcat( neededpaks, len, fs_serverReferencedPakNames[i] );
-				Q_strcat( neededpaks, len, ".pk3" );
+				Q_strcat( neededpaks, len, base );
+				Q_strcat( neededpaks, len, ext );
 				// Do we have one with the same name?
-				if ( FS_BaseDir_FileExists_HomeData( va( "%s.pk3", fs_serverReferencedPakNames[i] ) ) )
+				if ( FS_BaseDir_FileExists_HomeData( va( "%s%s", base, ext ) ) )
 				{
 					Q_strcat( neededpaks, len, " (local file exists with wrong checksum)");
 				}
@@ -4689,7 +4751,10 @@ const char *FS_LoadedPakNames( void ) {
 		if (*info) {
 			Q_strcat(info, sizeof( info ), " " );
 		}
+		// Carry the archive extension so pure/autodownload knows
+		// .rez (Pacific Assault) from .pk3 (Allied Assault).
 		Q_strcat( info, sizeof( info ), search->pack->pakBasename );
+		Q_strcat( info, sizeof( info ), search->pack->isRez ? ".rez" : ".pk3" );
 	}
 
 	return info;
@@ -4816,15 +4881,15 @@ const char *FS_ReferencedPakNames( void ) {
 	// and referenced one's from baseq3
 	for ( search = fs_searchpaths ; search ; search = search->next ) {
 		// is the element a pak file?
-		if ( search->pack ) {
+		if ( search->pack
+			&& (search->pack->referenced || Q_stricmpn(search->pack->pakGamename, com_basegame->string, strlen(com_basegame->string))) ) {
 			if (*info) {
 				Q_strcat(info, sizeof( info ), " " );
 			}
-			if (search->pack->referenced || Q_stricmpn(search->pack->pakGamename, com_basegame->string, strlen(com_basegame->string))) {
-				Q_strcat( info, sizeof( info ), search->pack->pakGamename );
-				Q_strcat( info, sizeof( info ), "/" );
-				Q_strcat( info, sizeof( info ), search->pack->pakBasename );
-			}
+			Q_strcat( info, sizeof( info ), search->pack->pakGamename );
+			Q_strcat( info, sizeof( info ), "/" );
+			Q_strcat( info, sizeof( info ), search->pack->pakBasename );
+			Q_strcat( info, sizeof( info ), search->pack->isRez ? ".rez" : ".pk3" );
 		}
 	}
 

@@ -49,18 +49,19 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 //     getstatus for the PlayerInfo box.
 //   * Filters: ui_hide_empty/full/invader/tdm/ffa + ui_max_ping.
 //
-// Internet master is a placeholder, deliberately: retail used
-// GameSpy (gamename "mohpa", port 13203) behind the EA login.
-// 333networks serves mohaa/mohaas/mohaab today but not mohpa yet,
-// and xNULL Reborn is going down, so there is no master to query
-// honestly yet. pa_master_host / pa_master_port /
-// pa_master_gamename record where it will point; Refresh reports
-// the placeholder in the status line instead of faking results.
-// When a mohpa master exists it needs no login either -- server
-// lists never did; only the EA account gate did, and that is gone.
+// Internet master: retail used GameSpy (gamename "mohpa") behind
+// the EA login. cl_pa_master.cpp implements the GameSpy master
+// protocol (TCP list + UDP status query) against the pa_master_*
+// cvars, no login. 333networks serves mohaa/mohaas/mohaab today
+// but not mohpa yet, so the default master will honestly report
+// no mohpa servers (or reject the query) until a community
+// master serves it; LAN, bookmarks and direct IP keep working
+// either way, and no results are faked.
 
 #include "cl_ui.h"
 #include "cl_pa_browser.h"
+#include "cl_pa_master.h"
+#include "cl_pa_social.h"
 #include "../uilib/uilistctrl.h"
 #include "../uilib/uipulldownmenucontainer.h"
 
@@ -81,6 +82,7 @@ struct PABrowserServer {
     int  gameType;
     bool bookmark;
     bool local; // own listen server
+    str  source; // LAN / Internet / Bookmark / This server
 };
 
 static std::vector<PABrowserServer> g_servers;
@@ -103,10 +105,8 @@ static void PA_Browser_Defaults(void)
 {
     Cvar_Get("pa_bookmarks", "", CVAR_ARCHIVE);
     Cvar_Get("pa_browser_status", "", 0);
-    // Master placeholder (see file header): no login, not queried yet.
-    Cvar_Get("pa_master_host", "master.333networks.com", CVAR_ARCHIVE);
-    Cvar_Get("pa_master_port", "27900", CVAR_ARCHIVE);
-    Cvar_Get("pa_master_gamename", "mohpa", CVAR_ARCHIVE);
+    // Internet master (cl_pa_master.cpp): no login.
+    CL_PA_Master_Defaults();
     // Filter screen cvars (mp_filters.urc checkboxes/pulldown).
     Cvar_Get("ui_filter_set_name", "LAN Servers", CVAR_ARCHIVE);
     Cvar_Get("ui_hide_invader", "0", CVAR_ARCHIVE);
@@ -234,6 +234,7 @@ static void PA_Browser_Rebuild(void)
         server.gameType   = Cvar_VariableIntegerValue("g_gametype");
         server.bookmark   = false;
         server.local      = true;
+        server.source     = "This server";
         g_servers.push_back(server);
     }
 
@@ -252,8 +253,49 @@ static void PA_Browser_Rebuild(void)
         server.gameType    = info.gameType;
         server.bookmark    = PA_Browser_IsBookmarked(server.address.c_str());
         server.local       = false;
+        server.source      = "LAN";
         if (!PA_Browser_Filtered(server)) {
             g_servers.push_back(server);
+        }
+    }
+
+    // Internet master results (real replies only; dedup vs LAN).
+    {
+        const std::vector<PAInternetServer>& internet = CL_PA_Master_Servers();
+        size_t                               j;
+
+        for (j = 0; j < internet.size(); j++) {
+            bool            found = false;
+            size_t          k;
+            PABrowserServer server;
+
+            for (k = 0; k < g_servers.size(); k++) {
+                if (!Q_stricmp(g_servers[k].address.c_str(), internet[j].address.c_str())
+                    || !Q_stricmp(
+                           g_servers[k].joinAddress.c_str(), internet[j].joinAddress.c_str()
+                       )) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) {
+                continue;
+            }
+            server.name        = internet[j].name.c_str();
+            server.map         = internet[j].map.c_str();
+            server.gametype    = internet[j].gametype.c_str();
+            server.address     = internet[j].address.c_str();
+            server.joinAddress = internet[j].joinAddress.c_str();
+            server.clients     = internet[j].clients;
+            server.maxClients  = internet[j].maxClients;
+            server.ping        = internet[j].ping;
+            server.gameType    = internet[j].gameType;
+            server.bookmark    = PA_Browser_IsBookmarked(server.address.c_str());
+            server.local       = false;
+            server.source      = "Internet";
+            if (!PA_Browser_Filtered(server)) {
+                g_servers.push_back(server);
+            }
         }
     }
 
@@ -287,6 +329,7 @@ static void PA_Browser_Rebuild(void)
                 server.gameType    = 0;
                 server.bookmark    = true;
                 server.local       = false;
+                server.source      = "Bookmark";
                 g_servers.push_back(server);
             }
         }
@@ -305,9 +348,10 @@ static void PA_Browser_Rebuild(void)
     }
     g_version++;
     Com_Printf(
-        "pa_browser: %d server(s) listed (%d LAN), selected %d\n",
+        "pa_browser: %d server(s) listed (%d LAN, %d Internet), selected %d\n",
         (int)g_servers.size(),
         cls.numlocalservers,
+        (int)CL_PA_Master_Servers().size(),
         g_selected
     );
 }
@@ -317,27 +361,29 @@ void CL_PA_Browser_Refresh(void)
     PA_Browser_Defaults();
     // LAN broadcast scan; replies land in cls.localServers.
     CL_LocalServers_f();
+    // Internet master query (no login); results merge in Rebuild
+    // as CL_PA_Master_Poll reports them. Skipped when the filter
+    // hides Internet servers or pa_master_enabled is 0.
+    CL_PA_Master_Start();
     g_scanning     = true;
     g_scanStart    = cls.realtime;
     g_lastLanCount = -1;
     PA_Browser_Rebuild();
     PA_Browser_SetStatus(
-        va("Searching LAN... (Internet master %s:%d gamename %s: placeholder, no login needed)",
-           Cvar_VariableString("pa_master_host"),
-           Cvar_VariableIntegerValue("pa_master_port"),
-           Cvar_VariableString("pa_master_gamename"))
+        va("Searching LAN... %s", CL_PA_Master_Status())
     );
-    Com_Printf(
-        "pa_browser: LAN scan started; master placeholder %s:%d gamename %s (not queried, no login)\n",
-        Cvar_VariableString("pa_master_host"),
-        Cvar_VariableIntegerValue("pa_master_port"),
-        Cvar_VariableString("pa_master_gamename")
-    );
+    Com_Printf("pa_browser: LAN scan started; %s\n", CL_PA_Master_Status());
 }
 
 // Poll scan progress; called from the browser widget Draw.
 static void PA_Browser_Poll(void)
 {
+    if (CL_PA_Master_Poll()) {
+        PA_Browser_Rebuild();
+        if (!g_scanning) {
+            PA_Browser_SetStatus(CL_PA_Master_Status());
+        }
+    }
     if (!g_scanning) {
         return;
     }
@@ -345,22 +391,27 @@ static void PA_Browser_Poll(void)
         g_lastLanCount = cls.numlocalservers;
         PA_Browser_Rebuild();
     }
-    if (cls.realtime - g_scanStart > 3000) {
+    if (cls.realtime - g_scanStart > 3000 && !CL_PA_Master_Active()) {
         g_scanning = false;
         PA_Browser_Rebuild();
         if (g_servers.empty()) {
             PA_Browser_SetStatus(
-                "No LAN servers found. Host a game, bookmark an IP, or Refresh. "
-                "(Internet master: placeholder, no login needed)"
+                va("No servers found. Host a game, bookmark an IP, or Refresh. (%s)",
+                   CL_PA_Master_Status())
             );
         } else {
             PA_Browser_SetStatus(
-                va("%d server(s) found on LAN. Select one and click Play.",
-                   (int)g_servers.size())
+                va("%d server(s) found. Select one and click Play. (%s)",
+                   (int)g_servers.size(), CL_PA_Master_Status())
             );
         }
-        Com_Printf("pa_browser: LAN scan done, %s\n", g_status.c_str());
+        Com_Printf("pa_browser: scan done, %s\n", g_status.c_str());
     }
+}
+
+void CL_PA_Browser_Frame(void)
+{
+    PA_Browser_Poll();
 }
 
 static const PABrowserServer *PA_Browser_Selected(void)
@@ -689,7 +740,7 @@ public:
         DeleteAllItems();
         if (!server) {
             AddItem(new PABrowserItem("Status", g_status.length() ? g_status.c_str() : "No server selected"));
-            AddItem(new PABrowserItem("Master", "Placeholder - no login needed"));
+            AddItem(new PABrowserItem("Master", CL_PA_Master_Status()));
         } else {
             AddItem(new PABrowserItem("Name", server->name.c_str()));
             AddItem(new PABrowserItem("Map", server->map.c_str()));
@@ -701,9 +752,7 @@ public:
             ));
             AddItem(new PABrowserItem("Ping", server->ping >= 0 ? va("%d", server->ping) : "-"));
             AddItem(new PABrowserItem("Address", server->address.c_str()));
-            AddItem(new PABrowserItem(
-                "Source", server->local ? "This server" : server->bookmark ? "Bookmark / LAN" : "LAN"
-            ));
+            AddItem(new PABrowserItem("Source", server->source.c_str()));
         }
         m_seenVersion = g_version;
     }
@@ -861,13 +910,13 @@ public:
     void FrameInitialized(void) override
     {
         UIPulldownMenuContainer::FrameInitialized();
-        // Filter sets: LAN works now; Internet is the master
-        // placeholder (no login). Selecting either refreshes.
+        // Filter sets: LAN, Internet master (no login), bookmarks.
+        // Selecting any of them refreshes.
         ClearPopups();
         AddChoice("LAN Servers", "set ui_filter_set_name \"LAN Servers\"; set ui_hide_internet 1; pa_browser_refresh");
         AddChoice(
-            "Internet (master placeholder)",
-            "set ui_filter_set_name \"Internet (placeholder)\"; set ui_hide_internet 0; pa_browser_refresh"
+            "Internet",
+            "set ui_filter_set_name \"Internet\"; set ui_hide_internet 0; pa_browser_refresh"
         );
         AddChoice("Bookmarks", "set ui_filter_set_name Bookmarks; pa_browser_refresh");
     }
@@ -903,7 +952,7 @@ public:
         UIListBox::FrameInitialized();
         if (!getNumItems()) {
             AddItem("LAN Servers", "set ui_filter_set_name \"LAN Servers\"");
-            AddItem("Internet (master placeholder)", "set ui_filter_set_name \"Internet (placeholder)\"");
+            AddItem("Internet", "set ui_filter_set_name \"Internet\"; set ui_hide_internet 0");
             AddItem("Bookmarks", "set ui_filter_set_name Bookmarks");
             setCurrentItem(1);
         }
@@ -985,6 +1034,11 @@ static void PA_Browser_Status_f(void)
 {
     size_t i;
 
+    if (CL_PA_Master_Poll()) {
+        PA_Browser_Rebuild();
+    }
+    Com_Printf("pa_master: %s\n", CL_PA_Master_Status());
+
     Com_Printf("pa_browser: %s\n", g_status.c_str());
     for (i = 0; i < g_servers.size(); i++) {
         Com_Printf(
@@ -1015,13 +1069,32 @@ static void PA_IP_Connect_f(void)
     }
 }
 
+static void PA_Master_Refresh_f(void)
+{
+    // Internet-only refresh: show Internet servers and query.
+    Cvar_SetValue("ui_hide_internet", 0);
+    CL_PA_Browser_Refresh();
+}
+
+static void PA_Master_Status_f(void)
+{
+    if (CL_PA_Master_Poll()) {
+        PA_Browser_Rebuild();
+    }
+    Com_Printf("pa_master: %s (%d Internet server(s))\n",
+               CL_PA_Master_Status(), (int)CL_PA_Master_Servers().size());
+}
+
 void CL_PA_Browser_InitCommands(void)
 {
     PA_Browser_Defaults();
+    CL_PA_Social_InitCommands();
     Cmd_AddCommand("pa_browser_refresh", PA_Browser_Refresh_f);
     Cmd_AddCommand("pa_ip_connect", PA_IP_Connect_f);
     Cmd_AddCommand("pa_browser_join", PA_Browser_Join_f);
     Cmd_AddCommand("pa_browser_add", PA_Browser_Add_f);
     Cmd_AddCommand("pa_browser_status", PA_Browser_Status_f);
     Cmd_AddCommand("bookmark", PA_Browser_Bookmark_f);
+    Cmd_AddCommand("pa_master_refresh", PA_Master_Refresh_f);
+    Cmd_AddCommand("pa_master_status", PA_Master_Status_f);
 }

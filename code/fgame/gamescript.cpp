@@ -776,7 +776,10 @@ void GameScript::Close(void)
         delete m_StateScripts.ObjectAt(i);
     }
 
+    // Close() can run twice (failed compile in Load(), then ~GameScript on
+    // map change): clear both lists or the second call double-deletes.
     m_CatchBlocks.FreeObjectList();
+    m_StateScripts.FreeObjectList();
 
     if (m_ProgToSource) {
         delete m_ProgToSource;

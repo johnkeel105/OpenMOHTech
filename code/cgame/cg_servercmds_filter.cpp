@@ -34,6 +34,10 @@ static const char *whiteListedVariables[] = {
     "r_fastsky",
 
     "ui_hud",
+    // Pacific Assault select flow: server tells the client
+    // which side's class menu to show
+    "ui_player_team_axis",
+    "ui_player_team_allies",
     "subtitle0",
     "subtitle1",
     "subtitle2",

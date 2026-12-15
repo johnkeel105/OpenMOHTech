@@ -81,4 +81,56 @@ qboolean PA_Terrain_Trace( const float start[3], const float end[3],
 	const float mins[3], const float maxs[3], float *fraction,
 	float normal[3], qboolean *startsolid, qboolean *allsolid );
 
+/* ConvexBrush volumes (.wld ConvexBrushList, 2026-12-15 census:
+   every .wld carries the list; shell_start ships one +/-16
+   notexture template cube, campaign maps carry authored volumes).
+   Faces are stored as outward-normal planes (normal + dist from
+   the first face vertex); a point is inside when it is behind
+   every plane.  materialName classifies the volume: names with
+   water/ocean are water volumes, everything else is collision.
+   Consumption today: parsed, classified, point-queryable and
+   logged at load; trace integration is deferred until campaign
+   movement needs it (BSP brushes + terrain heightfield cover the
+   shell).  PA_Convex_PointContents returns a CONTENTS_* style bit
+   (CONTENTS_WATER 0x20 / CONTENTS_SOLID 1) or 0. */
+#define PA_CONVEX_MAX_FACES 32
+typedef struct paConvexBrush_s {
+	char	materialName[PA_WLD_MAX_MODEL];
+	float	mins[3];
+	float	maxs[3];
+	float	planes[PA_CONVEX_MAX_FACES][4];	/* normal xyz, dist */
+	int		numFaces;
+	int		numVerts;
+	int		havoc;
+	qboolean isWater;
+} paConvexBrush_t;
+int PA_Convex_NumBrushes( void );
+const paConvexBrush_t *PA_Convex_GetBrushes( void );
+int PA_Convex_PointContents( const float point[3] );
+
+/* .wdb culling tree (2026-12-15): PERSISTENT DBRecord tree, each
+   record carrying GeomAabb bounding_volumes, antiportals list,
+   children, flags/index/visibleIndex/isVisibilityRecord/score.
+   shell_start: 185 records.  Consumption today: parsed and
+   point-queryable (smallest containing record = the visibility
+   cell a point belongs to); frustum culling of baked surfaces
+   still brute-forces (defer OK per checklist) because records
+   carry no surface/object references in the data we can see --
+   only AABBs -- so the tree alone cannot name what to draw. */
+typedef struct paWdbRecord_s {
+	float	mins[3];
+	float	maxs[3];
+	int		depth;
+	int		flags;
+	int		index;
+	int		visibleIndex;
+	int		numChildren;
+	int		numAntiportals;
+	qboolean isVisibilityRecord;
+} paWdbRecord_t;
+int PA_Wdb_NumRecords( void );
+const paWdbRecord_t *PA_Wdb_GetRecords( void );
+/* Index of smallest-volume record containing point, or -1. */
+int PA_Wdb_PointQuery( const float point[3] );
+
 #endif // PA_WLD_H

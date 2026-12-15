@@ -2693,6 +2693,13 @@ void CL_Frame ( int msec ) {
 		return;
 	}
 
+	// Pacific Assault server browser: advance LAN/Internet master
+	// queries every frame, not only while the list widget draws.
+	{
+		extern void CL_PA_Browser_Frame(void);
+		CL_PA_Browser_Frame();
+	}
+
 	// r_pa_bodies is a user-facing performance setting (archived,
 	// Settings panel), but the PA world bake registers it
 	// CVAR_CHEAT (tr_pa_world.c), which would block the menu

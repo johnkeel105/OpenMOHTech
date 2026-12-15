@@ -109,6 +109,99 @@ You can host your own [server](docs/markdown/02-running/02-running-server.md#) o
 
 *More screenshots [here](docs/assets/images)*
 
+## Facts and Education
+
+OpenMOHTech is also a study of how *Pacific Assault* actually
+works. The retail data — archives, scripts, materials and
+metadata — lets us read the game as it shipped, not as later
+memory or the marketing would have it. The notes below are
+the lessons; behaviour is documented from the data, with no
+decompiled EA code.
+
+### The data
+
+Pacific Assault ships as `pak0.rez`–`pak10.rez` — there is
+no pak7, and there never was. The `.rez` format (header
+`MOPA`) mixes stored, LZSS and RLE entries; a clean-room
+decoder reproduces every entry exactly. The tent you see in
+the shell menu is not BSP geometry: the BSP is mostly a
+collision/entity skeleton, while the visible scene is placed
+from an XML `.wld` file — 318 objects in `shell_start`, the
+tent itself a single model, most of the rest vegetation.
+
+Models are Granny 2 (`.gr2`, authored in 3ds Max 5, Z-up
+centimetres). The mysterious `mohpa_hag.dll` is simply the
+Granny runtime renamed — 635 exports, all `Granny*`, no EA
+game logic. The `.hag` files are EA's own model-definition
+layer on top: weapon stats, animation sets and material
+overrides all live there, in plain text.
+
+### The renderer that was tiered
+
+Retail Pacific Assault was sold as a DirectX 9 game, but the
+data tells a tiered story: of 13,561 metamaterial records,
+about 45% are DirectX 8 / pixel-shader 1.x fallbacks. The
+48 material templates include HDR, bloom, shadowmaps and
+an FFT ocean at the high end — and a fixed-function path
+underneath that a GL1 renderer can approximate. That is why
+OpenMOHTech's baseline is GL1 across all four games, with a
+modern high tier planned as an option rather than a
+replacement.
+
+### Physics that was pinned on
+
+Havok was a headline feature, yet every one of the 107,081
+`havoc` placement properties across the game's 41 `.wld`
+files is set to 0. Physics is opt-in per entity and per
+script, used in few scenes; most of Pacific Assault is
+scripting and animation. The script surface is write-only —
+twelve `havok_*` commands and no physics queries at all.
+So OpenMOHTech builds with physics stubbed off and will add
+a modern solver only where a scene actually demands it.
+
+### Sound and menus
+
+The shell menu is a real 3D scene with a flying camera,
+ambient radio (a 71-track playlist), Hellcat flybys on
+authored routes, coffee steam, and a DUKW by the pier that
+gently rocks — its float animation ships in the data, roll
+up to about 7°, no vertical bob. Menus are the same `.urc`
+widget system Allied Assault used, extended with Pacific
+widgets; localization is a Westwood `.csf` file with 6,510
+labels. Sound definitions carry weighted variant pools —
+repeated alias names are not duplicates but choices.
+
+### Multiplayer, as shipped
+
+The headline mode was Invasion; the eight invasion maps
+became nine with the Corregidor map in the patch data.
+Retail had no bots, and Internet play was gated behind an
+EA account login (LAN was not). The call sign was always
+independent of that login. OpenMOHTech keeps the maps and
+modes, drops the login gate, and adds optional bots named
+for Japanese and USMC Pacific aces — an admitted deviation,
+toggleable in Create Game.
+
+### Tidbits
+
+- The cut first-time jeep ride into camp still ships its
+  script in `pak0.rez`. Restoring it is on the list.
+- Weapon placement is in the data: the first-person idle
+  animation's `JO_gun`/`JO_eyes` tags give the exact
+  viewmodel transform, and the aim animation centres the
+  sights on the eye tag — aim-down-sights was authored, not
+  guessed.
+- One weapon texture path in the retail data points at an
+  absolute `Z:/MOHPA/...` developer drive.
+- `mohpa.exe` imports exactly one Direct3D function,
+  `Direct3DCreate9`; Miles audio, DirectInput and PunkBuster
+  were all loaded dynamically. The game is monolithic —
+  there is no `gamex86`/`cgamex86` pair to port.
+- Client and server binaries share 97.8% of their strings;
+  the client-only remainder is concentrated in UI, shell,
+  medals and stats — which is exactly where Pacific Assault
+  diverged from Allied Assault.
+
 ## Development & Compiling
 
 - 💻 [Building from source](docs/markdown/04-coding/01-compiling.md)

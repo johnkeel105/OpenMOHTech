@@ -432,7 +432,7 @@ void UIFakkBindList::RepositionBindWidgets(void)
             return;
         }
         if (m_bVirtual) {
-            wid->ProcessEvent(&evVirtualRes);
+            wid->ProcessEvent(evVirtualRes);
             wid->Realign();
         }
         wid->setFrame(UIRect2D(x * sx, y * sy, w * sx, h));

@@ -36,6 +36,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "consoleevent.h"
 #include "g_bot.h"
 #include "g_phys.h"
+#include "pa_invasion.h"
 
 typedef struct {
     const char *command;
@@ -73,6 +74,9 @@ consolecmd_t G_ConsoleCmds[] = {
     {"compilescript",   G_CompileScript,      qfalse},
     {"addbot",          G_AddBotCommand,      qfalse},
     {"pa_bottest",      G_PABotTestCommand,   qtrue},
+    {"pa_obj_status",   PA_ObjStatusCommand,  qtrue},
+    {"pa_obj_complete", PA_ObjCompleteCommand, qfalse},
+    {"pa_obj_reset",    PA_ObjResetCommand,   qfalse},
     {"addbotnamed",     G_AddBotNamedCommand, qfalse},
     {"removebot",       G_RemoveBotCommand,   qfalse},
 #ifdef _DEBUG
@@ -112,8 +116,14 @@ void G_InitConsoleCommands(void)
     gi.AddCommand("safezoom", NULL);
     gi.AddCommand("zoomoff", NULL);
     gi.AddCommand("join_team", NULL);
+    gi.AddCommand("auto_join_team", NULL);
     gi.AddCommand("spectator", NULL);
     gi.AddCommand("primarydmweapon", NULL);
+    // Pacific Assault retail select menus (dm_teamselect /
+    // dm_combatclassselect[_axis] stuffcommands)
+    gi.AddCommand("combatclassselect", NULL);
+    gi.AddCommand("secondaryselect", NULL);
+    gi.AddCommand("classselectiondone", NULL);
     gi.AddCommand("secondarydmweapon", NULL);
     gi.AddCommand("dmmessage", NULL);
 

@@ -450,11 +450,71 @@ static void PA_MP_ApplyServerList(const char *name)
 
 void CL_PA_MP_ApplySettings(void);
 
+/*
+====================
+Create wizard page 5 is the last page
+
+User decision 2026-12-15: the enlist-for-stat-tracking screen
+(retail wizard page 6, login and nologin variants) is gone.
+Stats are local only (pa_profile.cfg); there is no EA account
+to enlist with and no ranking service. Page 5 already has a
+Finish button that starts the server, so its Next button --
+which only led to page 6 -- is hidden/disabled on every show,
+retail .urc untouched. choosePageSixMenu below also starts
+the server directly, so no stuffed command can resurrect the
+screen.
+====================
+*/
+static void PA_MP_ApplyWizard5(void)
+{
+    Menu *menu = menuManager.FindMenu("mp_create_wizard_5");
+    int   i, hidden = 0;
+
+    Cvar_SetValue("ui_stat_tracking", 0);
+    Cvar_SetValue("ui_stattracking", 0);
+    if (!menu) {
+        return;
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid   = menu->m_itemlist.ObjectAt(i);
+        const char *title = wid->getTitle();
+        const char *cvar  = wid->getCvarName();
+        str         cmd   = wid->getCommand();
+
+        if (!Q_stricmp(title, "SHELL:SWButtonNext")
+            || strstr(cmd.c_str(), "choosePageSixMenu")
+            || (!*title && !*cvar && !cmd.length()
+                && !wid->getMaterialName().length()
+                && wid->getFrame().size.width <= 8.0f)) {
+            // Next button and the bottom-bar spacers around it.
+            // Disable, not just hide: ShowMenu re-shows enabled
+            // widgets.
+            wid->Disable();
+            wid->setShow(false);
+            hidden++;
+        }
+    }
+    Com_Printf("pa_mp: wizard 5 is last page, hid %d Next widget(s)\n", hidden);
+}
+
 static void PA_MP_SwapMenu(const char *name)
 {
+    // The stat-tracking/enlist screens never show, however a
+    // stuffed command names them.
+    if (!Q_stricmp(name, "mp_create_wizard_6_login")
+        || !Q_stricmp(name, "mp_create_wizard_6_nologin")) {
+        Cvar_SetValue("ui_stat_tracking", 0);
+        Cvar_SetValue("ui_stattracking", 0);
+        Com_Printf("swapmenu: %s removed (local stats only), starting server\n", name);
+        Cbuf_AddText("ui_startdmmap\n");
+        return;
+    }
     UI_PushMenu(name);
     if (!Q_stricmp(name, "mp_create_wizard_3")) {
         PA_MP_ApplyBotsRow();
+    }
+    if (!Q_stricmp(name, "mp_create_wizard_5")) {
+        PA_MP_ApplyWizard5();
     }
     if (!Q_stricmp(name, "mp_findgame_basic")) {
         PA_MP_ApplyIPConnect();
@@ -675,14 +735,16 @@ static void PA_MP_ChoosePageFour_f(void)
     Com_Printf("choosePageFourMenu: gametype %d -> %s\n", Cvar_VariableIntegerValue("ui_gametype"), menu);
 }
 
-// Create wizard page 6: stat tracking/ranking was the enlisted
-// (logged-in) variant; without accounts the nologin page is the
-// honest one, and its Finish button starts the server as before.
+// Create wizard page 6 was the enlist-for-stat-tracking screen
+// (login/nologin variants). Removed 2026-12-15: stats are local
+// only, so page 5's Next/Finish starts the server directly and
+// no enlist screen is ever shown.
 static void PA_MP_ChoosePageSix_f(void)
 {
     Cvar_SetValue("ui_stat_tracking", 0);
-    PA_MP_SwapMenu("mp_create_wizard_6_nologin");
-    Com_Printf("choosePageSixMenu: no account, stat tracking off\n");
+    Cvar_SetValue("ui_stattracking", 0);
+    Com_Printf("choosePageSixMenu: enlist screen removed, local stats only, starting server\n");
+    Cbuf_AddText("ui_startdmmap\n");
 }
 
 /*
@@ -878,21 +940,25 @@ static void PA_MP_RunReg_f(void)
 }
 
 // Enlist buttons (setup screens, wizard page 6): enlisting was
-// creating/logging into the EA profile. Locally it just records
-// the call sign and continues to the screen the .urc named.
+// creating/logging into the EA profile for stat tracking. That
+// screen is removed and stats are local only; this command is
+// kept so retail .urc stuffcommands don't error. It records
+// the call sign locally and never shows a stat-tracking page.
 static void PA_MP_Enlist_f(void)
 {
     const char *next = Cvar_VariableString("ui_post_enlist_menu");
 
     PA_MP_SyncCallSign();
-    Cvar_SetValue("ui_enlisted", 1);
+    Cvar_SetValue("ui_enlisted", 0);
+    Cvar_SetValue("ui_stat_tracking", 0);
+    Cvar_SetValue("ui_stattracking", 0);
     Cbuf_AddText("pa_saveprofile\n");
-    if (next && *next) {
+    if (next && *next && !strstr(next, "wizard_6")) {
         PA_MP_SwapMenu(next);
     } else {
         PA_MP_ShowWelcome("enlist");
     }
-    Com_Printf("enlist: local call sign only, no EA account\n");
+    Com_Printf("enlist: no EA account, stats local only\n");
 }
 
 // Pre-connect login popup hooks: nothing to log into.
@@ -1382,11 +1448,139 @@ CLASS_DECLARATION(UIListBox, UIModBrowser, NULL) {
     {NULL, NULL}
 };
 
+/*
+====================
+Team / class / weapon select (retail PA menus)
+
+Pak5 ships the full retail flow: ui/dm_teamselect.urc
+(Dm_SelectTeam), ui/inv_teamselect.urc (Inv_SelectTeam),
+ui/dm_combatclassselect[_axis].urc (SelectCombatClass[_axis]:
+combatclassselect + secondaryselect + classselectiondone on
+Start) and ui/dm_primaryselect[_axis].urc
+(SelectPrimaryWeapon[_axis], weapon list only).  The engine
+and cgame still ask for the Allied Assault names (SelectTeam /
+ObjSelectTeam / SelectPrimaryWeapon), so UI_PushMenu
+translates them here when PA data is mounted, the same way
+the scoreboard names are translated.  FFA auto-join is
+server-side and unchanged; SelectFFAModel is already the
+retail PA menu name.
+
+The menus bind cvars retail's engine maintained
+(com_groupalliesname/axisname, cg_*_side_string,
+cg_teamautobalance, ui_enable_<class>, ui_desc,
+ui_combatclass_desc, ui_grenade_count); seed them on show so
+buttons are enabled and labels are not blank.  Note our
+enabledcvar only tests != 0 (retail's extra range arguments
+are not modelled), hence cg_teamautobalance 1 here regardless
+of the server autobalance setting -- team balance is still
+enforced server-side on join_team.
+====================
+*/
+const char *CL_PA_MP_TranslateSelectMenu(const char *name)
+{
+    if (!menuManager.FindMenu("shell_mainmenu")) {
+        return NULL; /* Allied Assault data: keep AA menus */
+    }
+    int gametype = Cvar_VariableIntegerValue("g_gametype");
+    if (!Q_stricmp(name, "SelectTeam") || !Q_stricmp(name, "ObjSelectTeam")) {
+        const char *pa = gametype == 6 ? "Inv_SelectTeam" : "Dm_SelectTeam";
+        return menuManager.FindMenu(pa) ? pa : NULL;
+    }
+    if (!Q_stricmp(name, "SelectPrimaryWeapon")) {
+        const char *pa = Cvar_VariableIntegerValue("ui_player_team_axis")
+                             ? "SelectCombatClass_axis"
+                             : "SelectCombatClass";
+        return menuManager.FindMenu(pa) ? pa : NULL;
+    }
+    if (!Q_stricmp(name, "SelectPrimaryWeapon_axis")
+        || !Q_stricmp(name, "SelectPrimaryWeapon_german")) {
+        return menuManager.FindMenu("SelectCombatClass_axis")
+                   ? "SelectCombatClass_axis"
+                   : NULL;
+    }
+    return NULL;
+}
+
+void CL_PA_MP_ApplySelectMenu(const char *name)
+{
+    static const char *selectMenus[] = {
+        "Dm_SelectTeam", "Inv_SelectTeam", "SelectTeam", "SelectFFAModel",
+        "SelectCombatClass", "SelectCombatClass_axis",
+        "SelectPrimaryWeapon", "SelectPrimaryWeapon_axis", NULL
+    };
+    bool isSelect = false;
+    for (int i = 0; selectMenus[i]; i++) {
+        if (!Q_stricmp(name, selectMenus[i])) {
+            isSelect = true;
+            break;
+        }
+    }
+    if (!isSelect || !menuManager.FindMenu("shell_mainmenu")) {
+        return;
+    }
+    const char *allies = Cvar_VariableString("ui_ablegroupname");
+    const char *axis   = Cvar_VariableString("ui_bakergroupname");
+    Cvar_Set("com_groupalliesname", *allies ? allies : "Allies");
+    Cvar_Set("com_groupaxisname", *axis ? axis : "Axis");
+    Cvar_Set("cg_allied_side_string", "Allies");
+    Cvar_Set("cg_axis_side_string", "Axis");
+    Cvar_SetValue("cg_teamautobalance", 1);
+    /* All four classes selectable; ui_percent_* restriction
+       percentages from the create wizard are not enforced
+       yet (server records the class either way). */
+    Cvar_SetValue("ui_enable_infantry", 1);
+    Cvar_SetValue("ui_enable_corpsman", 1);
+    Cvar_SetValue("ui_enable_engineer", 1);
+    Cvar_SetValue("ui_enable_ammotech", 1);
+    if (!*Cvar_VariableString("ui_combatclass_desc")) {
+        Cvar_Set("ui_combatclass_desc", "infantry");
+    }
+    /* Weapon description key must belong to this side's
+       linkstring table, or the label draws the raw key. */
+    if (!Q_stricmp(name, "SelectCombatClass_axis")
+        || !Q_stricmp(name, "SelectPrimaryWeapon_axis")) {
+        Cvar_Set("ui_desc", "japan44");
+    } else if (!Q_stricmp(name, "SelectCombatClass")
+               || !Q_stricmp(name, "SelectPrimaryWeapon")) {
+        Cvar_Set("ui_desc", "garand");
+    }
+    if (!*Cvar_VariableString("ui_grenade_count")) {
+        Cvar_Set("ui_grenade_count", "2");
+    }
+    Com_Printf("pa_select: menu %s gametype %i axis %i\n", name,
+               Cvar_VariableIntegerValue("g_gametype"),
+               Cvar_VariableIntegerValue("ui_player_team_axis"));
+}
+
+/* uidescselect: hover/mouseaway command in the class menus.
+   "uidescselect <weapon>" shows that weapon's name/description
+   (ui_desc linkstring table in the .urc); bare "uidescselect"
+   is the backpack button; "uidescselect <cvar> <fromcvar>"
+   restores a description cvar from the selected value. */
+static void PA_MP_UiDescSelect_f(void)
+{
+    if (Cmd_Argc() > 2) {
+        const char *value = Cvar_VariableString(Cmd_Argv(2));
+        if (*value) {
+            Cvar_Set(Cmd_Argv(1), value);
+        }
+    } else if (Cmd_Argc() > 1) {
+        Cvar_Set("ui_desc", Cmd_Argv(1));
+    } else {
+        const char *cls = Cvar_VariableString("ui_combatclass_desc");
+        Cvar_Set("ui_desc", va("backpack_%s", *cls ? cls : "infantry"));
+    }
+}
+
 void CL_PA_MP_InitCommands(void)
 {
     // Name-only login page by default; 0 = retail EA login page.
     Cvar_Get("name_only_login", "1", CVAR_ARCHIVE);
     PA_MP_ServerDefaults();
+    // Local stats only: an archived stat-tracking 1 from the
+    // removed enlist screen must not resurrect it.
+    Cvar_SetValue("ui_stat_tracking", 0);
+    Cvar_SetValue("ui_stattracking", 0);
 
     Cmd_AddCommand("pa_mp_login", PA_MP_Login_f);
     Cmd_AddCommand("swapmenu", PA_MP_SwapMenu_f);
@@ -1427,6 +1621,11 @@ void CL_PA_MP_InitCommands(void)
     Cmd_AddCommand("applymods", PA_MP_NoBackend_f);
     Cmd_AddCommand("ui_switch_punkbuster_on", PA_MP_NoBackend_f);
     Cmd_AddCommand("ui_switch_stattracking_on", PA_MP_NoBackend_f);
+    // Retail class-menu hover descriptions (client-side only;
+    // combatclassselect/secondaryselect/classselectiondone
+    // deliberately stay unregistered here so they forward to
+    // the server, like join_team).
+    Cmd_AddCommand("uidescselect", PA_MP_UiDescSelect_f);
 
     // Find Game server browser: LAN + direct IP/bookmarks, master
     // placeholder, no login (cl_pa_browser.cpp).

@@ -221,6 +221,12 @@ static int				pa_maxOverrides;
 static char				pa_terrainFile[MAX_QPATH];
 static char				pa_loadedMap[MAX_QPATH];
 static paWldGlobalLight_t pa_globalLight;
+static paConvexBrush_t *pa_convex;
+static int pa_numConvex;
+static int pa_maxConvex;
+static paWdbRecord_t *pa_wdb;
+static int pa_numWdb;
+static int pa_maxWdb;
 static const char *PA_PropText( const paNode_t *node, const char *name );
 static int PA_ParseFloats( const char *text, float *out, int count );
 
@@ -342,6 +348,195 @@ static void PA_FillCommon( const paNode_t *node, paWldInstance_t *inst ) {
 	PA_ParseFloats( PA_PropText( node, "world_rot" ), inst->quat, 4 );
 	PA_ParseFloats( PA_PropText( node, "world_min" ), inst->worldMin, 3 );
 	PA_ParseFloats( PA_PropText( node, "world_max" ), inst->worldMax, 3 );
+}
+
+/* ConvexBrush: faces prop -> ConvexBrushFace children, each with
+   normal VECTOR3 + vertices -> ConvexBrushFaceVertex pos VECTOR3.
+   materialName emb_string on the brush; havoc on the parent list
+   (passed in by the walker via stats-independent global). */
+static int pa_convexListHavoc;
+static void PA_AddConvexBrush( const paNode_t *node ) {
+	paConvexBrush_t *br;
+	const paNode_t *faces;
+	int i, j, k;
+	if ( pa_numConvex >= pa_maxConvex ) {
+		int newMax = pa_maxConvex ? pa_maxConvex * 2 : 64;
+		paConvexBrush_t *grown = (paConvexBrush_t *)Z_Malloc(
+			(int)( sizeof( *grown ) * newMax ) );
+		if ( pa_convex ) {
+			memcpy( grown, pa_convex,
+				sizeof( *grown ) * pa_numConvex );
+			Z_Free( pa_convex );
+		}
+		pa_convex = grown;
+		pa_maxConvex = newMax;
+	}
+	br = &pa_convex[pa_numConvex++];
+	memset( br, 0, sizeof( *br ) );
+	PA_PropString( node, "materialName", br->materialName,
+		sizeof( br->materialName ) );
+	br->havoc = pa_convexListHavoc;
+	br->isWater = ( Q_stristr( br->materialName, "water" ) ||
+		Q_stristr( br->materialName, "ocean" ) ) ? qtrue : qfalse;
+	for ( i = 0; i < 3; i++ ) {
+		br->mins[i] = 1e30f;
+		br->maxs[i] = -1e30f;
+	}
+	faces = PA_FindProp( node, "faces" );
+	if ( !faces ) return;
+	for ( i = 0; i < faces->numChildren; i++ ) {
+		const paNode_t *face = faces->children[i];
+		const paNode_t *verts;
+		float normal[3] = { 0, 0, 0 };
+		float first[3] = { 0, 0, 0 };
+		qboolean haveFirst = qfalse;
+		if ( !face->className ||
+		     strcmp( face->className, "ConvexBrushFace" ) ) {
+			continue;
+		}
+		PA_ParseFloats( PA_PropText( face, "normal" ), normal, 3 );
+		verts = PA_FindProp( face, "vertices" );
+		if ( verts ) {
+			for ( j = 0; j < verts->numChildren; j++ ) {
+				float pos[3] = { 0, 0, 0 };
+				if ( PA_ParseFloats( PA_PropText(
+					verts->children[j], "pos" ),
+					pos, 3 ) != 3 ) {
+					continue;
+				}
+				if ( !haveFirst ) {
+					memcpy( first, pos, sizeof( first ) );
+					haveFirst = qtrue;
+				}
+				br->numVerts++;
+				for ( k = 0; k < 3; k++ ) {
+					if ( pos[k] < br->mins[k] )
+						br->mins[k] = pos[k];
+					if ( pos[k] > br->maxs[k] )
+						br->maxs[k] = pos[k];
+				}
+			}
+		}
+		if ( haveFirst &&
+		     br->numFaces < PA_CONVEX_MAX_FACES ) {
+			float *pl = br->planes[br->numFaces++];
+			pl[0] = normal[0]; pl[1] = normal[1];
+			pl[2] = normal[2];
+			pl[3] = normal[0] * first[0] +
+				normal[1] * first[1] +
+				normal[2] * first[2];
+		}
+	}
+}
+
+int PA_Convex_NumBrushes( void ) { return pa_numConvex; }
+const paConvexBrush_t *PA_Convex_GetBrushes( void ) { return pa_convex; }
+
+int PA_Convex_PointContents( const float point[3] ) {
+	int i, f, contents = 0;
+	for ( i = 0; i < pa_numConvex; i++ ) {
+		const paConvexBrush_t *br = &pa_convex[i];
+		qboolean inside = br->numFaces > 0;
+		for ( f = 0; f < br->numFaces && inside; f++ ) {
+			const float *pl = br->planes[f];
+			if ( pl[0] * point[0] + pl[1] * point[1] +
+			     pl[2] * point[2] > pl[3] + 0.01f ) {
+				inside = qfalse;
+			}
+		}
+		if ( inside ) {
+			contents |= br->isWater ? 0x20 /*CONTENTS_WATER*/
+						: 1 /*CONTENTS_SOLID*/;
+		}
+	}
+	return contents;
+}
+
+/* .wdb DBRecord tree walk (separate from PA_Walk: records nest
+   through children props and carry no model instances). */
+static void PA_WdbWalk( const paNode_t *node, int depth ) {
+	int i;
+	if ( node->className && !strcmp( node->className, "DBRecord" ) ) {
+		paWdbRecord_t *rec;
+		const paNode_t *bv = PA_FindProp( node, "bounding_volumes" );
+		const paNode_t *children = PA_FindProp( node, "children" );
+		const paNode_t *anti = PA_FindProp( node, "antiportals" );
+		if ( pa_numWdb >= pa_maxWdb ) {
+			int newMax = pa_maxWdb ? pa_maxWdb * 2 : 256;
+			paWdbRecord_t *grown = (paWdbRecord_t *)Z_Malloc(
+				(int)( sizeof( *grown ) * newMax ) );
+			if ( pa_wdb ) {
+				memcpy( grown, pa_wdb,
+					sizeof( *grown ) * pa_numWdb );
+				Z_Free( pa_wdb );
+			}
+			pa_wdb = grown;
+			pa_maxWdb = newMax;
+		}
+		rec = &pa_wdb[pa_numWdb++];
+		memset( rec, 0, sizeof( *rec ) );
+		rec->depth = depth;
+		rec->flags = PA_PropInt( node, "flags", 0 );
+		rec->index = PA_PropInt( node, "index", -1 );
+		rec->visibleIndex = PA_PropInt( node, "visibleIndex", -1 );
+		rec->isVisibilityRecord =
+			PA_PropInt( node, "isVisibilityRecord", 0 ) != 0;
+		rec->numChildren = children ? children->numChildren : 0;
+		rec->numAntiportals = anti ? anti->numChildren : 0;
+		if ( bv && bv->numChildren > 0 ) {
+			/* first GeomAabb; union any extras */
+			for ( i = 0; i < bv->numChildren; i++ ) {
+				float mn[3] = { 0, 0, 0 };
+				float mx[3] = { 0, 0, 0 };
+				int a;
+				PA_ParseFloats( PA_PropText(
+					bv->children[i], "m_oMins" ), mn, 3 );
+				PA_ParseFloats( PA_PropText(
+					bv->children[i], "m_oMaxs" ), mx, 3 );
+				for ( a = 0; a < 3; a++ ) {
+					if ( i == 0 || mn[a] < rec->mins[a] )
+						rec->mins[a] = mn[a];
+					if ( i == 0 || mx[a] > rec->maxs[a] )
+						rec->maxs[a] = mx[a];
+				}
+			}
+		}
+		if ( children ) {
+			for ( i = 0; i < children->numChildren; i++ ) {
+				PA_WdbWalk( children->children[i],
+					depth + 1 );
+			}
+		}
+		return;
+	}
+	for ( i = 0; i < node->numChildren; i++ ) {
+		PA_WdbWalk( node->children[i], depth );
+	}
+}
+
+int PA_Wdb_NumRecords( void ) { return pa_numWdb; }
+const paWdbRecord_t *PA_Wdb_GetRecords( void ) { return pa_wdb; }
+
+int PA_Wdb_PointQuery( const float point[3] ) {
+	int i, best = -1;
+	double bestVol = 0;
+	for ( i = 0; i < pa_numWdb; i++ ) {
+		const paWdbRecord_t *r = &pa_wdb[i];
+		double vol;
+		if ( point[0] < r->mins[0] || point[0] > r->maxs[0] ||
+		     point[1] < r->mins[1] || point[1] > r->maxs[1] ||
+		     point[2] < r->mins[2] || point[2] > r->maxs[2] ) {
+			continue;
+		}
+		vol = (double)( r->maxs[0] - r->mins[0] ) *
+			( r->maxs[1] - r->mins[1] ) *
+			( r->maxs[2] - r->mins[2] );
+		if ( best < 0 || vol < bestVol ) {
+			best = i;
+			bestVol = vol;
+		}
+	}
+	return best;
 }
 
 // Walk the DOM; returns via counters.  Unknown classes are counted.
@@ -466,6 +661,10 @@ static void PA_Walk( const paNode_t *node, paStats_t *stats ) {
 		} else if ( !strcmp( cls, "PGlobalLight" ) ) {
 			PA_ParseGlobalLight( node, "AmbientColor", "Color",
 				"Direction" );
+		} else if ( !strcmp( cls, "ConvexBrushList" ) ) {
+			pa_convexListHavoc = PA_PropInt( node, "havoc", 0 );
+		} else if ( !strcmp( cls, "ConvexBrush" ) ) {
+			PA_AddConvexBrush( node );
 		} else if ( !strcmp( cls, "InstanceMaterialOverride" ) ) {
 			paWldLightOverride_t *ov;
 			if ( pa_numOverrides >= pa_maxOverrides ) {
@@ -810,10 +1009,17 @@ void PA_Wld_Clear( void ) {
 	PA_Terrain_ClearHeightfield();
 	if ( pa_instances ) Z_Free( pa_instances );
 	if ( pa_overrides ) Z_Free( pa_overrides );
+	if ( pa_convex ) Z_Free( pa_convex );
+	if ( pa_wdb ) Z_Free( pa_wdb );
 	pa_instances = NULL;
 	pa_overrides = NULL;
+	pa_convex = NULL;
+	pa_wdb = NULL;
 	pa_numInstances = pa_maxInstances = 0;
 	pa_numOverrides = pa_maxOverrides = 0;
+	pa_numConvex = pa_maxConvex = 0;
+	pa_numWdb = pa_maxWdb = 0;
+	pa_convexListHavoc = 0;
 	pa_terrainFile[0] = '\0';
 	pa_loadedMap[0] = '\0';
 	memset( &pa_globalLight, 0, sizeof( pa_globalLight ) );
@@ -944,6 +1150,56 @@ int PA_Wld_LoadForMap( const char *mapName ) {
 	if ( PA_LoadCompanion( path, &stats ) ) {
 		Com_Printf( "PA_Wld: %s: %i objects, %i lightmap overrides\n",
 			path, stats.objects, pa_numOverrides );
+	}
+
+	/* ConvexBrush volumes consumed from the .wld walk above. */
+	if ( pa_numConvex > 0 ) {
+		int water = 0;
+		for ( i = 0; i < pa_numConvex; i++ ) {
+			if ( pa_convex[i].isWater ) water++;
+		}
+		Com_Printf( "PA_Convex: %i brushes (%i water, %i collision) "
+			"first '%s' faces=%i bounds (%.0f %.0f %.0f)-"
+			"(%.0f %.0f %.0f) havoc=%i\n",
+			pa_numConvex, water, pa_numConvex - water,
+			pa_convex[0].materialName, pa_convex[0].numFaces,
+			pa_convex[0].mins[0], pa_convex[0].mins[1],
+			pa_convex[0].mins[2], pa_convex[0].maxs[0],
+			pa_convex[0].maxs[1], pa_convex[0].maxs[2],
+			pa_convex[0].havoc );
+	}
+
+	/* .wdb culling tree: same serialization, DBRecord root. */
+	Com_sprintf( path, sizeof( path ), "%s.wdb", base );
+	{
+		void *buffer = NULL;
+		long length = FS_ReadFileEx( path, &buffer, qtrue );
+		if ( length > 0 && buffer ) {
+			paNode_t *root = PA_ParseDocument(
+				(const char *)buffer, length, NULL );
+			if ( root ) {
+				int leaves = 0, anti = 0, vis = 0, maxDepth = 0;
+				PA_WdbWalk( root, 0 );
+				PA_FreeNode( root );
+				for ( i = 0; i < pa_numWdb; i++ ) {
+					if ( !pa_wdb[i].numChildren ) leaves++;
+					anti += pa_wdb[i].numAntiportals;
+					if ( pa_wdb[i].isVisibilityRecord ) vis++;
+					if ( pa_wdb[i].depth > maxDepth )
+						maxDepth = pa_wdb[i].depth;
+				}
+				Com_Printf( "PA_Wdb: %s: %i records, %i leaves, "
+					"maxDepth %i, antiportals %i, "
+					"visibility %i\n",
+					path, pa_numWdb, leaves, maxDepth,
+					anti, vis );
+			} else {
+				Com_Printf( S_COLOR_YELLOW
+					"PA_Wdb: %s malformed, skipping\n",
+					path );
+			}
+		}
+		if ( buffer ) FS_FreeFile( buffer );
 	}
 
 	PA_Terrain_LoadHeightfield();

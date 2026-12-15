@@ -854,6 +854,10 @@ public:
     void RetrieveVoteOptions(Event *ev); // Added in 2.0
     void EventPrimaryDMWeapon(Event *ev);
     void EventSecondaryDMWeapon(Event *ev);
+    // Pacific Assault retail team/class/weapon select flow
+    void EventPACombatClassSelect(Event *ev);
+    void EventPASecondarySelect(Event *ev);
+    void EventPAClassSelectionDone(Event *ev);
     void ResetScore();
     void DeadBody(Event *ev);
     void Gib();
@@ -889,6 +893,8 @@ public:
     void EventGetCurrentDMWeaponType(Event *ev); // Added in 2.30
     void PhysicsOn(Event *ev);
     void PhysicsOff(Event *ev);
+    void PhysicsOnPartialImmobilize(Event *ev);
+    void PhysicsOffPartialImmobilize(Event *ev);
 
     void Think() override;
     bool IsReady(void) const;

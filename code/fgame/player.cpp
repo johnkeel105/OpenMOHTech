@@ -70,9 +70,29 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
    (index+1) tells cgame/renderer which gun.  Gate: PA map
    (.wld companion) + MP + no active Weapon.  Selection: the
    retail class keys cycle within pistol/rifle/smg/mg/heavy,
-   grenade key cycles melee, next/prev cycle all, and the
-   pa_weapon cvar selects by name substring (listen/test). */
+   grenade key cycles grenade/explosive (frag/JPN/training/
+   satchel/landmines, indices 20+), next/prev cycle all, and
+   the pa_weapon cvar selects by name substring (listen/test).
+   Projectile/landmine firetypes parse the referenced
+   models/projectiles/*.hag and its explosion .tik too, and
+   throw/place a real Projectile entity (bounce + gravity from
+   the .hag, charge/cook from the weapon .hag). */
 #include "../qcommon/pa_weapons.h"
+/* One thrown/placed explosive, all values from retail data:
+   speed/minspeed/addvelocity/life/dmlife/minlife/gravity/
+   hitdamage/bouncesounds/explosionmodel from the projectile
+   .hag, explDamage/explRadius from the explosion .tik init
+   (dm wins).  Training grenade's explosion is Animate-class
+   with no radiusdamage, so it pops harmlessly, as authored. */
+struct PAProjDef {
+    char  path[96];
+    char  explosionModel[96];
+    char  bounce[64], bounceMetal[64], bounceHard[64], bounceWater[64];
+    char  meansOfDeath[24];
+    float speed, minspeed, addVelZ, life, dmlife, minlife, gravity;
+    float hitdamage, explDamage, explRadius, explKnockback, size;
+    bool  ok;
+};
 struct PAWeaponDef {
     char  name[64];
     char  type[16];
@@ -87,6 +107,10 @@ struct PAWeaponDef {
     float fireAdd, fireFalloff, fireCap, fireTimeCap;
     int   clipsize, startammo, semiauto, bulletcount;
     int   cantpartial, tracerfreq;
+    /* projectile/landmine firetypes (grenade/satchel/mine) */
+    float minCharge, maxCharge, cookTime, maxRange;
+    PAProjDef proj;  /* primary (arcing throw / placed mine) */
+    PAProjDef proj2; /* secondary (straight throw), if authored */
     bool  ok;
 };
 static PAWeaponDef pa_defs[PA_NUM_WEAPONS];
@@ -103,8 +127,18 @@ static void PA_ParseHagFile(const char *path, PAWeaponDef *d, int depth)
     gi.FS_FreeFile(buf);
 }
 /* dm value wins over sp over unprefixed: track rank per field */
-struct PAFieldRank { int damage, delay, range, spread, crouch, prone, fire, startammo, bulletcount; };
+struct PAFieldRank {
+    int damage, delay, range, spread, crouch, prone, fire, startammo,
+        bulletcount, clipsize, projectile, explDamage, explRadius;
+};
 static PAFieldRank pa_rank;
+/* When non-NULL, PA_ParseHagText also fills this projectile def
+   (parsing a models/projectiles/*.hag or its explosion .tik).
+   pa_parseInitOnly stops at the animations block so sfx
+   "radius" lines in an explosion .tik cannot pose as the
+   authored blast radius. */
+static PAProjDef *pa_projTarget = NULL;
+static bool       pa_parseInitOnly = false;
 static int PA_ModeRank(const char *mode)
 {
     if (!mode) return 1;
@@ -142,6 +176,7 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
             nt++;
         }
         if (!nt) continue;
+        if (pa_parseInitOnly && !Q_stricmp(tok[0], "animations")) break;
         if (!Q_stricmp(tok[0], "$include") && nt > 1) {
             PA_ParseHagFile(tok[1], d, depth + 1);
             continue;
@@ -165,13 +200,33 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
         if (base >= nt) continue;
         const char *key = tok[base];
         const char *val = base + 1 < nt ? tok[base + 1] : "1";
-        if (!Q_stricmp(key, "secondary")) continue;
+        if (!Q_stricmp(key, "secondary")) {
+            /* only the secondary projectile path is needed
+               (straight throw); its stats parse like primary */
+            if (!pa_projTarget && !strstr(line, "realism")) {
+                for (int t = base + 1; t + 1 < nt; t++) {
+                    if (!Q_stricmp(tok[t], "projectile")) {
+                        Q_strncpyz(d->proj2.path, tok[t + 1],
+                                   sizeof(d->proj2.path));
+                    }
+                }
+            }
+            continue;
+        }
         int rank = PA_ModeRank(mode);
         if (!rank && mode) continue;
         if (!mode && !Q_stricmp(key, "name")) Q_strncpyz(d->name, val, sizeof(d->name));
         else if (!mode && !Q_stricmp(key, "weapontype")) Q_strncpyz(d->type, val, sizeof(d->type));
         else if (!mode && !Q_stricmp(key, "firetype")) Q_strncpyz(d->firetype, val, sizeof(d->firetype));
-        else if (!mode && !Q_stricmp(key, "clipsize")) d->clipsize = atoi(val);
+        else if (!Q_stricmp(key, "clipsize") && rank >= pa_rank.clipsize) { pa_rank.clipsize = rank; d->clipsize = atoi(val); }
+        else if (!pa_projTarget && !Q_stricmp(key, "projectile") && rank >= pa_rank.projectile) {
+            pa_rank.projectile = rank;
+            Q_strncpyz(d->proj.path, val, sizeof(d->proj.path));
+        }
+        else if (!mode && !Q_stricmp(key, "minchargetime")) d->minCharge = atof(val);
+        else if (!mode && !Q_stricmp(key, "maxchargetime")) d->maxCharge = atof(val);
+        else if (!mode && !Q_stricmp(key, "cooktime")) d->cookTime = atof(val);
+        else if (!mode && !Q_stricmp(key, "maxrange")) d->maxRange = atof(val);
         else if (!mode && !Q_stricmp(key, "semiauto")) d->semiauto = atoi(val) ? 1 : 0;
         else if (!mode && !Q_stricmp(key, "cantpartialreload")) d->cantpartial = atoi(val) ? 1 : 0;
         else if (!Q_stricmp(key, "bulletdamage") && rank >= pa_rank.damage) { pa_rank.damage = rank; d->damage = atof(val); }
@@ -203,6 +258,57 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
         else if (!Q_stricmp(key, "bulletcount") && rank >= pa_rank.bulletcount) { pa_rank.bulletcount = rank; d->bulletcount = atoi(val); }
         else if (!Q_stricmp(key, "bulletknockback")) d->knockback = atof(val);
         else if (!Q_stricmp(key, "tracerfrequency")) d->tracerfreq = atoi(val);
+        /* projectile .hag / explosion .tik keys (pa_projTarget) */
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "speed")) pa_projTarget->speed = atof(val);
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "minspeed")) pa_projTarget->minspeed = atof(val);
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "addvelocity")) {
+            pa_projTarget->addVelZ = nt > base + 3 ? atof(tok[base + 3]) : 0;
+        }
+        else if (pa_projTarget && !pa_parseInitOnly && !mode && !Q_stricmp(key, "life")
+                 && pa_projTarget->life == 0) pa_projTarget->life = atof(val);
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "dmlife")) pa_projTarget->dmlife = atof(val);
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "minlife")) pa_projTarget->minlife = atof(val);
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "gravity")) pa_projTarget->gravity = atof(val);
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "hitdamage")) pa_projTarget->hitdamage = atof(val);
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "explosionmodel")) {
+            Q_strncpyz(pa_projTarget->explosionModel, val,
+                       sizeof(pa_projTarget->explosionModel));
+        }
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "bouncesound")) {
+            Q_strncpyz(pa_projTarget->bounce, val, sizeof(pa_projTarget->bounce));
+        }
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "bouncesound_metal")) {
+            Q_strncpyz(pa_projTarget->bounceMetal, val, sizeof(pa_projTarget->bounceMetal));
+        }
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "bouncesound_hard")) {
+            Q_strncpyz(pa_projTarget->bounceHard, val, sizeof(pa_projTarget->bounceHard));
+        }
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "bouncesound_water")) {
+            Q_strncpyz(pa_projTarget->bounceWater, val, sizeof(pa_projTarget->bounceWater));
+        }
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "meansofdeath")) {
+            Q_strncpyz(pa_projTarget->meansOfDeath, val,
+                       sizeof(pa_projTarget->meansOfDeath));
+        }
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "setsize")) {
+            /* setsize "-2 -2 -2" "2 2 2": half-extent from maxs */
+            float sx = 0, sy = 0, sz = 0;
+            if (nt > base + 2) sscanf(tok[base + 2], "%f %f %f", &sx, &sy, &sz);
+            pa_projTarget->size = sx > 0 ? sx : 2.0f;
+        }
+        else if (pa_projTarget && !Q_stricmp(key, "radiusdamage")
+                 && rank >= pa_rank.explDamage) {
+            pa_rank.explDamage = rank;
+            pa_projTarget->explDamage = atof(val);
+        }
+        else if (pa_projTarget && !Q_stricmp(key, "radius")
+                 && rank >= pa_rank.explRadius) {
+            pa_rank.explRadius = rank;
+            pa_projTarget->explRadius = atof(val);
+        }
+        else if (pa_projTarget && !mode && !Q_stricmp(key, "knockback")) {
+            pa_projTarget->explKnockback = atof(val);
+        }
     }
 }
 static void PA_ParseWeaponDefs()
@@ -230,7 +336,39 @@ static void PA_ParseWeaponDefs()
         char path[MAX_QPATH];
         Com_sprintf(path, sizeof(path), "models/weapons/%s", pa_weapons[i].hag);
         PA_ParseHagFile(path, &d, 0);
-        d.ok = d.damage > 0 && d.delay > 0;
+        /* projectile/landmine: parse the referenced projectile
+           .hag(s) and each one's explosion .tik init block */
+        for (int pi = 0; pi < 2; pi++) {
+            PAProjDef &pr = pi ? d.proj2 : d.proj;
+            if (!pr.path[0]) continue;
+            pa_projTarget = &pr;
+            PA_ParseHagFile(pr.path, &d, 0);
+            if (pr.explosionModel[0]) {
+                pa_rank.explDamage = 0;
+                pa_rank.explRadius = 0;
+                pa_parseInitOnly   = true;
+                PA_ParseHagFile(pr.explosionModel, &d, 0);
+                pa_parseInitOnly = false;
+            }
+            pa_projTarget = NULL;
+            /* landmine_axis projectile authors no explosionmodel;
+               mines detonate via the retail script damage anyway */
+            pr.ok = pr.speed > 0
+                    && (pr.explosionModel[0]
+                        || !Q_stricmp(d.firetype, "landmine"));
+            gi.Printf("PA_ProjDef[%i]%s %s speed=%.0f-%.0f addZ=%.0f "
+                       "life=%.1f dm=%.1f min=%.2f grav=%.2f hit=%.0f "
+                       "expl=%s dmg=%.0f radius=%.0f mod=%s%s\n",
+                       i, pi ? " secondary" : "", pr.path, pr.minspeed,
+                       pr.speed, pr.addVelZ, pr.life, pr.dmlife, pr.minlife,
+                       pr.gravity, pr.hitdamage, pr.explosionModel,
+                       pr.explDamage, pr.explRadius, pr.meansOfDeath,
+                       pr.ok ? "" : " [PARSE FAIL]");
+        }
+        bool explosive = !Q_stricmp(d.firetype, "projectile")
+                         || !Q_stricmp(d.firetype, "landmine");
+        d.ok = explosive ? (d.delay > 0 && d.proj.ok)
+                         : (d.damage > 0 && d.delay > 0);
         gi.Printf("PA_WeaponDef[%i] %s (%s/%s) dmg=%.0f delay=%.3f clip=%i "
                    "start=%i semi=%i spread=%.0f-%.0f range=%.0f pellets=%i snd=%s%s\n",
                    i, d.name, d.type, d.firetype, d.damage, d.delay, d.clipsize,
@@ -250,6 +388,24 @@ struct PAWeaponState {
     float fireMultTime;  /* last decay update */
     float lastShotTime;
     bool  initAll;
+    /* Retail team/class/weapon select flow (pak5
+       ui/dm_teamselect.urc, dm_combatclassselect[_axis].urc,
+       dm_primaryselect[_axis].urc): the menus stuff
+       combatclassselect <class>, secondaryselect <weapon> and
+       classselectiondone (Start).  selClass/selWeapon are the
+       pending choice (-1 = none yet), selDone means Start was
+       pressed and the choice is the spawn loadout.  Class
+       backpacks (corpsman/engineer/ammotech items) are not
+       modelled yet; the class is recorded and logged, the
+       weapon is what spawns. */
+    int   selClass;
+    int   selWeapon;
+    bool  selDone;
+    /* grenade/satchel charge: level.time the attack button went
+       down (0 = not charging), secondary = straight throw */
+    float chargeStart;
+    bool  chargeSecondary;
+    char  lastPaWeapon[64]; /* pa_weapon cvar value already applied */
 };
 static PAWeaponState pa_weap[64];
 static bool PA_IsPacificMap()
@@ -277,6 +433,9 @@ static PAWeaponState &PA_WeapState(int entnum)
         st.fireMult   = 0;
         st.fireMultTime = 0;
         st.lastShotTime = -100;
+        st.selClass     = -1;
+        st.selWeapon    = -1;
+        st.selDone      = false;
     }
     return st;
 }
@@ -285,16 +444,26 @@ static void PA_InitWeaponAmmo(PAWeaponState &st, int idx)
     if (st.init[idx]) return;
     st.init[idx] = true;
     const PAWeaponDef &d = pa_defs[idx];
-    st.clip[idx]    = d.clipsize > 0 ? (d.startammo < d.clipsize ? d.startammo : d.clipsize) : 0;
-    st.reserve[idx] = d.startammo - st.clip[idx];
+    int start = d.startammo;
+    if (start <= 0 && (!Q_stricmp(d.firetype, "projectile")
+                       || !Q_stricmp(d.firetype, "landmine"))) {
+        /* Retail dm startammo is 0 for grenades/mines/satchel:
+           the combat-class loadout grants them, and class
+           backpacks are not modelled yet.  FFA deviation: grant
+           a small carried count so the class is usable. */
+        start = !Q_stricmp(d.type, "explosive") ? 2 : 4;
+    }
+    st.clip[idx]    = d.clipsize > 0 ? (start < d.clipsize ? start : d.clipsize) : 0;
+    st.reserve[idx] = start - st.clip[idx];
     if (st.reserve[idx] < 0) st.reserve[idx] = 0;
 }
 static void PA_SelectWeapon(PAWeaponState &st, int idx, const char *why)
 {
     if (idx < 0 || idx >= PA_NUM_WEAPONS || !pa_defs[idx].ok) return;
-    st.cur        = idx;
-    st.reloadDone = 0;
-    st.fireMult   = 0;
+    st.cur          = idx;
+    st.reloadDone   = 0;
+    st.fireMult     = 0;
+    st.chargeStart  = 0;
     PA_InitWeaponAmmo(st, idx);
     gi.Printf("PA_Weapon: select [%i] %s (%s) clip=%i reserve=%i\n",
                idx, pa_defs[idx].name, why, st.clip[idx], st.reserve[idx]);
@@ -307,12 +476,260 @@ static void PA_CycleWeapon(PAWeaponState &st, const char *type, int dir)
         if (!pa_defs[idx].ok) continue;
         if (type && Q_stricmp(pa_defs[idx].type, type)
             && !(type[0] == 'h' && !Q_stricmp(pa_defs[idx].type, "shotgun"))
+            && !(!Q_stricmp(type, "grenade")
+                 && !Q_stricmp(pa_defs[idx].type, "explosive"))
             && !(type[0] == 'm' && type[1] == 'e' && !Q_stricmp(pa_defs[idx].type, "sword"))) {
             continue;
         }
         PA_SelectWeapon(st, idx, type ? type : "cycle");
         return;
     }
+}
+
+/* ---- PA grenades / satchel / landmines ----
+   Retail behaviour mirrored from the data + AA Weapon/
+   Projectile semantics: hold attack to charge (pin pull),
+   release to throw; charge_fraction = charge/maxCharge once
+   past minCharge, speed lerps minspeed->speed, fuse life is
+   dmlife*(1-fraction) floored at minlife, holding past
+   cookTime explodes in hand.  Primary adds the authored
+   addvelocity arc, secondary is the straight throw.  The
+   thrown body is a real Projectile entity (MOVETYPE_BOUNCE,
+   authored gravity/size/bounce sounds, hitdamage on touch);
+   it has no .tik model (the .hag/.gr2 projectile mesh is not
+   drawn yet), so it is invisible in flight -- the explosion
+   .tik FX/damage at fuse end is the visible part.  Landmines
+   place at the authored maxRange, arm after the retail
+   script's 1.2s, trigger on a non-owner stepping within
+   40 units (script noose floor), and do the script's
+   landminedamage 100/150.  Live explosives are ticked from
+   the PA player-think block once per frame. */
+struct PAExplosive {
+    Projectile *ent;
+    int         ownerNum;
+    int         weaponIdx;
+    bool        mine;
+    bool        armLogged;
+    float       explodeTime; /* fuse end; 0 for mines */
+    float       armTime;     /* mines: armed from here */
+    float       born;
+    float       peakZ;
+    Vector      startPos;
+};
+static PAExplosive pa_explosives[64];
+static float       pa_explosivesTicked = -1;
+
+static PAExplosive *PA_NewExplosiveSlot()
+{
+    for (int i = 0; i < 64; i++) {
+        if (!pa_explosives[i].ent) return &pa_explosives[i];
+    }
+    return NULL;
+}
+static int PA_MeansOfDeath(const char *name)
+{
+    if (!Q_stricmp(name, "grenade")) return MOD_GRENADE;
+    if (!Q_stricmp(name, "satchel")) return MOD_GRENADE;
+    if (!Q_stricmp(name, "landmine")) return MOD_LANDMINE;
+    return MOD_EXPLOSION;
+}
+static void PA_Detonate(PAExplosive *ex, const char *why)
+{
+    if (!ex || !ex->ent) return;
+    Projectile        *ent   = ex->ent;
+    const PAWeaponDef &def   = pa_defs[ex->weaponIdx];
+    const PAProjDef   &pr    = def.proj;
+    Vector             pos   = ent->origin;
+    Entity            *owner = G_GetEntity(ex->ownerNum);
+    if (!owner) owner = world;
+    ex->ent = NULL;
+    gi.Printf("PA_Explosive: %s detonate (%s) at (%.0f %.0f %.0f) "
+              "age=%.2f peakZ=%.0f owner=%i\n",
+              def.name, why, pos.x, pos.y, pos.z, level.time - ex->born,
+              ex->peakZ, ex->ownerNum);
+    if (ex->mine) {
+        /* global/landmine.scr: landminedamage self 100 150 */
+        ent->Sound("landmine_explode", CHAN_WEAPON, 1.0f, 600.0f);
+        RadiusDamage(pos, ent, owner, 100.0f, NULL, MOD_LANDMINE, 150.0f);
+        ExplosionAttack(pos, owner, "models/fx/landmine_explode.tik",
+                        Vector(0, 0, 1), NULL, 1.0f, NULL, false);
+    } else if (pr.explosionModel[0]) {
+        /* authored explosion .tik: FX + dm radiusdamage/radius */
+        ExplosionAttack(pos, owner, pr.explosionModel, Vector(0, 0, 1),
+                        NULL, 1.0f, NULL, false);
+        if (pr.explDamage <= 0) {
+            gi.Printf("PA_Explosive: %s explosion has no radiusdamage "
+                       "(authored harmless)\n", def.name);
+        }
+    }
+    for (int i = 0; i < game.maxclients; i++) {
+        gentity_t *e = &g_entities[i];
+        if (e->inuse && e->client && e->entity
+            && e->entity->IsSubclassOfPlayer()) {
+            gi.Printf("PA_Explosive:   %s health=%.0f dead=%i\n",
+                       e->client->pers.netname, e->entity->health,
+                       (int)(e->entity->deadflag != DEAD_NO));
+        }
+    }
+    ent->setSolidType(SOLID_NOT);
+    ent->setMoveType(MOVETYPE_NONE);
+    ent->PostEvent(EV_Remove, level.frametime);
+}
+static void PA_TickExplosives()
+{
+    if (pa_explosivesTicked == level.time) return;
+    pa_explosivesTicked = level.time;
+    for (int i = 0; i < 64; i++) {
+        PAExplosive *ex = &pa_explosives[i];
+        if (!ex->ent) continue;
+        if (ex->ent->origin.z > ex->peakZ) ex->peakZ = ex->ent->origin.z;
+        if (ex->mine) {
+            if (level.time < ex->armTime) continue;
+            if (!ex->armLogged) {
+                ex->armLogged = true;
+                gi.Printf("PA_Explosive: %s armed at (%.0f %.0f %.0f)\n",
+                          pa_defs[ex->weaponIdx].name, ex->ent->origin.x,
+                          ex->ent->origin.y, ex->ent->origin.z);
+                ex->ent->Sound("landmine_primed", CHAN_WEAPON, 1.0f, 300.0f);
+            }
+            for (int c = 0; c < game.maxclients; c++) {
+                gentity_t *e = &g_entities[c];
+                if (!e->inuse || !e->client || !e->entity
+                    || !e->entity->IsSubclassOfPlayer()
+                    || e->entity->deadflag != DEAD_NO
+                    || c == ex->ownerNum) {
+                    continue;
+                }
+                Vector d = e->entity->origin - ex->ent->origin;
+                if (fabs(d.z) < 64.0f
+                    && d.x * d.x + d.y * d.y < 40.0f * 40.0f) {
+                    gi.Printf("PA_Explosive: landmine stepped on by %s\n",
+                               e->client->pers.netname);
+                    PA_Detonate(ex, "stepped on");
+                    break;
+                }
+            }
+        } else if (level.time >= ex->explodeTime) {
+            PA_Detonate(ex, "fuse");
+        }
+    }
+}
+/* Spawn the thrown/placed body.  Returns NULL if no slot. */
+static PAExplosive *PA_SpawnExplosive(
+    Entity *owner, int weaponIdx, const PAProjDef &pr, Vector pos,
+    Vector vel, float fuse, bool mine)
+{
+    PAExplosive *ex = PA_NewExplosiveSlot();
+    if (!ex) return NULL;
+    Projectile *proj = new Projectile;
+    proj->setMoveType(mine ? MOVETYPE_NONE : MOVETYPE_BOUNCE);
+    proj->SetOwner(owner);
+    proj->velocity     = vel;
+    proj->gravity      = pr.gravity > 0 ? pr.gravity : 1.0f;
+    proj->damage       = mine ? 0 : pr.hitdamage;
+    proj->knockback    = 25.0f;
+    proj->meansofdeath = (meansOfDeath_t)PA_MeansOfDeath(pr.meansOfDeath);
+    proj->projFlags   |= P_BOUNCE_TOUCH;
+    proj->bouncesound        = pr.bounce;
+    proj->bouncesound_metal  = pr.bounceMetal;
+    proj->bouncesound_hard   = pr.bounceHard;
+    proj->bouncesound_water  = pr.bounceWater;
+    proj->explosionmodel     = pr.explosionModel;
+    float s = pr.size > 0 ? pr.size : 2.0f;
+    proj->setSolidType(mine ? SOLID_TRIGGER : SOLID_BBOX);
+    proj->edict->clipmask = MASK_PROJECTILE;
+    proj->setSize(Vector(-s, -s, -s), Vector(s, s, s));
+    proj->setOrigin(pos);
+    pos.copyTo(proj->edict->s.origin2);
+    ex->ent         = proj;
+    ex->armLogged   = false;
+    ex->ownerNum    = owner->entnum;
+    ex->weaponIdx   = weaponIdx;
+    ex->mine        = mine;
+    ex->born        = level.time;
+    ex->peakZ       = pos.z;
+    ex->startPos    = pos;
+    ex->explodeTime = mine ? 0 : level.time + fuse;
+    ex->armTime     = mine ? level.time + 1.2f : 0;
+    return ex;
+}
+
+/* ---- Retail PA team/class/weapon select flow ----
+   Menu census (pak5): Dm_SelectTeam / Inv_SelectTeam stuff
+   "join_team allies|axis" or "auto_join_team";
+   SelectCombatClass[_axis] stuffs "combatclassselect
+   infantry|corpsman|engineer|ammotech", "secondaryselect
+   <name>" per variable-equip button and "classselectiondone"
+   on Start; SelectPrimaryWeapon[_axis] is the same weapon
+   list without the class buttons.  FFA keeps auto-join
+   (g_client.cpp); Team DM (2) and Invasion (6) go through
+   team -> class/weapon -> Start -> spawn. */
+static const char *pa_classNames[] = {"infantry", "corpsman", "engineer", "ammotech"};
+#define PA_NUM_CLASSES ((int)(sizeof(pa_classNames) / sizeof(pa_classNames[0])))
+
+static int PA_ParseClass(const char *name)
+{
+    for (int i = 0; i < PA_NUM_CLASSES; i++) {
+        if (!Q_stricmp(name, pa_classNames[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* secondaryselect names are the retail .urc button arguments;
+   indices are pa_weapons[] order.  A few console aliases. */
+static int PA_ParseSelectWeapon(const char *name)
+{
+    static const struct {
+        const char *select;
+        int         idx;
+    } table[] = {
+        /* Allies variable equip (dm_combatclassselect.urc) */
+        {"m1Carbine", 4}, {"springfield", 5}, {"garand", 3},
+        {"m1Sniper", 6},  {"thompson50", 10}, {"reising55", 12},
+        {"browning", 15}, {"riot", 17},
+        /* Axis variable equip (dm_combatclassselect_axis.urc) */
+        {"japan44", 8},   {"arisaka", 7},     {"model100smg", 13},
+        {"Model96LMG", 16}, {"JPNsniper", 9},
+        /* console aliases */
+        {"colt45", 0},    {"nambu", 2},       {"thompson", 10},
+        {"thompson30", 11}, {"reising", 12},  {"bar", 15},
+        {"type100", 13},  {"model96", 16},    {"johnson", 14},
+        {NULL, -1}
+    };
+    for (int i = 0; table[i].select; i++) {
+        if (!Q_stricmp(name, table[i].select)) {
+            return table[i].idx;
+        }
+    }
+    /* fall back to a .hag / display-name substring, like pa_weapon */
+    PA_ParseWeaponDefs();
+    for (int i = 0; i < PA_NUM_WEAPONS; i++) {
+        if (strstr(pa_weapons[i].hag, name) || strstr(pa_defs[i].name, name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Team modes on a PA map run the select flow; FFA auto-joins. */
+static bool PA_SelectFlow(void)
+{
+    return PA_IsPacificMap()
+           && (g_gametype->integer == GT_TEAM || g_gametype->integer == GT_LIBERATION);
+}
+
+/* Make the pending selection the held gun, with fresh
+   clip/reserve (spawn loadout, not whatever was left). */
+static void PA_ApplySelection(int entnum, const char *why)
+{
+    PAWeaponState &st = PA_WeapState(entnum);
+    if (st.selWeapon < 0) {
+        return;
+    }
+    st.init[st.selWeapon] = false;
+    PA_SelectWeapon(st, st.selWeapon, why);
 }
 
 /* Current authored spread (world units at bulletrange), mirroring
@@ -1202,6 +1619,35 @@ Event EV_Player_PrimaryDMWeapon
     "Sets the player's primary DM weapon",
     EV_NORMAL
 );
+/* Pacific Assault retail select menus (dm_combatclassselect
+   [_axis].urc / dm_primaryselect[_axis].urc stuffcommands). */
+Event EV_Player_PACombatClassSelect
+(
+    "combatclassselect",
+    EV_CONSOLE,
+    "s",
+    "classname",
+    "Pacific Assault: select combat class (infantry/corpsman/engineer/ammotech)",
+    EV_NORMAL
+);
+Event EV_Player_PASecondarySelect
+(
+    "secondaryselect",
+    EV_CONSOLE,
+    "s",
+    "weaponname",
+    "Pacific Assault: select variable-equip weapon (garand/arisaka/...)",
+    EV_NORMAL
+);
+Event EV_Player_PAClassSelectionDone
+(
+    "classselectiondone",
+    EV_CONSOLE,
+    NULL,
+    NULL,
+    "Pacific Assault: confirm class/weapon selection and spawn",
+    EV_NORMAL
+);
 Event EV_Player_DeadBody
 (
     "deadbody",
@@ -1227,6 +1673,27 @@ Event EV_Player_Physics_Off
     NULL,
     NULL,
     "turn player physics off.",
+    EV_NORMAL
+);
+// Pacific Assault cinematic locks: partial immobilize keeps the
+// player in place (FL_PARTIAL_IMMOBILE -> PMF_NO_MOVE) without
+// the full physics_off state reset.
+Event EV_Player_Physics_On_PartialImmobilize
+(
+    "physics_on_partial_immobilize",
+    EV_DEFAULT,
+    NULL,
+    NULL,
+    "PA: release partial immobilize lock.",
+    EV_NORMAL
+);
+Event EV_Player_Physics_Off_PartialImmobilize
+(
+    "physics_off_partial_immobilize",
+    EV_DEFAULT,
+    NULL,
+    NULL,
+    "PA: partially immobilize the player (movement lock).",
     EV_NORMAL
 );
 Event EV_Player_ArmWithWeapons // Added in 2.30
@@ -2176,11 +2643,16 @@ CLASS_DECLARATION(Sentient, Player, "player") {
     {&EV_Player_Vote,                     &Player::Vote                         },
     {&EV_Player_RetrieveVoteOptions,      &Player::RetrieveVoteOptions          },
     {&EV_Player_PrimaryDMWeapon,          &Player::EventPrimaryDMWeapon         },
+    {&EV_Player_PACombatClassSelect,      &Player::EventPACombatClassSelect     },
+    {&EV_Player_PASecondarySelect,        &Player::EventPASecondarySelect       },
+    {&EV_Player_PAClassSelectionDone,     &Player::EventPAClassSelectionDone    },
     {&EV_Player_DeadBody,                 &Player::DeadBody                     },
     {&EV_Player_ArmWithWeapons,           &Player::ArmWithWeapons               },
     {&EV_Player_GetCurrentDMWeaponType,   &Player::EventGetCurrentDMWeaponType  },
     {&EV_Player_Physics_On,               &Player::PhysicsOn                    },
     {&EV_Player_Physics_Off,              &Player::PhysicsOff                   },
+    {&EV_Player_Physics_On_PartialImmobilize, &Player::PhysicsOnPartialImmobilize },
+    {&EV_Player_Physics_Off_PartialImmobilize, &Player::PhysicsOffPartialImmobilize },
     {&EV_Player_AttachToLadder,           &Player::AttachToLadder               },
     {&EV_Player_UnattachFromLadder,       &Player::UnattachFromLadder           },
     {&EV_Player_TweakLadderPos,           &Player::TweakLadderPos               },
@@ -5216,12 +5688,16 @@ void Player::Think(void)
         && PA_IsPacificMap()) {
         PAWeaponState &pw = PA_WeapState(entnum);
         PA_InitWeaponAmmo(pw, pw.cur);
-        /* pa_weapon cvar: select by name substring (listen/test) */
+        PA_TickExplosives();
+        /* pa_weapon cvar: select by name substring (listen/test);
+           per-player and never for bots, so a test thrower is the
+           human and bot loadouts stay untouched */
         {
-            static char lastPaWeapon[64] = "";
-            cvar_t     *sel = gi.Cvar_Get("pa_weapon", "", 0);
-            if (sel->string[0] && Q_stricmp(sel->string, lastPaWeapon)) {
-                Q_strncpyz(lastPaWeapon, sel->string, sizeof(lastPaWeapon));
+            cvar_t *sel = gi.Cvar_Get("pa_weapon", "", 0);
+            if (sel->string[0] && !G_IsBot(edict)
+                && Q_stricmp(sel->string, pw.lastPaWeapon)) {
+                Q_strncpyz(pw.lastPaWeapon, sel->string,
+                           sizeof(pw.lastPaWeapon));
                 for (int i = 0; i < PA_NUM_WEAPONS; i++) {
                     if (strstr(pa_defs[i].name, sel->string)
                         || strstr(pa_weapons[i].hag, sel->string)) {
@@ -5242,7 +5718,7 @@ void Player::Think(void)
             case WEAPON_COMMAND_USE_SMG:     type = "smg"; break;
             case WEAPON_COMMAND_USE_MG:      type = "mg"; break;
             case WEAPON_COMMAND_USE_HEAVY:   type = "heavy"; break;
-            case WEAPON_COMMAND_USE_GRENADE: type = "melee"; break;
+            case WEAPON_COMMAND_USE_GRENADE: type = "grenade"; break;
             case WEAPON_COMMAND_USE_NEXT_WEAPON: break;
             case WEAPON_COMMAND_USE_PREV_WEAPON: dir = -1; break;
             default: cmd = 0; break;
@@ -5262,8 +5738,174 @@ void Player::Think(void)
             gi.Printf("PA_Weapon: %s reloaded clip=%i reserve=%i\n",
                        def.name, pw.clip[pw.cur], pw.reserve[pw.cur]);
         }
-        bool wantFire = def.semiauto ? (server_new_buttons & BUTTON_ATTACKLEFT) != 0
-                                     : (buttons & BUTTON_ATTACKLEFT) != 0;
+        /* grenade/satchel charge-throw + landmine place/defuse */
+        bool explosive = !Q_stricmp(def.firetype, "projectile")
+                         || !Q_stricmp(def.firetype, "landmine");
+        if (explosive && def.ok) {
+            bool atkL = (buttons & BUTTON_ATTACKLEFT) != 0;
+            bool atkR = (buttons & BUTTON_ATTACKRIGHT) != 0;
+            bool newL = (server_new_buttons & BUTTON_ATTACKLEFT) != 0;
+            bool newR = (server_new_buttons & BUTTON_ATTACKRIGHT) != 0;
+            Vector fwd, right, up;
+            v_angle.AngleVectors(&fwd, &right, &up);
+            if (!Q_stricmp(def.firetype, "landmine")) {
+                if (newL && level.time >= pw.nextFire && !pw.reloadDone) {
+                    if (pw.clip[pw.cur] > 0) {
+                        float range = def.maxRange > 0 ? def.maxRange : 120.0f;
+                        Vector eye  = EyePosition();
+                        trace_t tr  = G_Trace(eye, vec_zero, vec_zero,
+                                              eye + fwd * range, this,
+                                              MASK_PLAYERSOLID, false,
+                                              "PA landmine place");
+                        Vector at   = tr.endpos;
+                        trace_t dn  = G_Trace(at + Vector(0, 0, 32),
+                                              vec_zero, vec_zero,
+                                              at - Vector(0, 0, 256), this,
+                                              MASK_PLAYERSOLID, false,
+                                              "PA landmine floor");
+                        if (dn.fraction < 1.0f) at = dn.endpos;
+                        /* retail script cap: 8 mines per player,
+                           oldest is removed when placing a 9th */
+                        int mineCount = 0;
+                        PAExplosive *oldest = NULL;
+                        for (int i = 0; i < 64; i++) {
+                            PAExplosive *e2 = &pa_explosives[i];
+                            if (e2->ent && e2->mine
+                                && e2->ownerNum == entnum) {
+                                mineCount++;
+                                if (!oldest || e2->born < oldest->born) {
+                                    oldest = e2;
+                                }
+                            }
+                        }
+                        if (mineCount >= 8 && oldest) {
+                            gi.Printf("PA_Explosive: %s oldest landmine "
+                                      "removed (8 cap)\n", def.name);
+                            oldest->ent->PostEvent(EV_Remove, 0);
+                            oldest->ent = NULL;
+                        }
+                        PAExplosive *ex = PA_SpawnExplosive(
+                            this, pw.cur, def.proj,
+                            at + Vector(0, 0, 4), vec_zero, 0, true);
+                        if (ex) {
+                            pw.clip[pw.cur]--;
+                            pw.nextFire = level.time + def.delay;
+                            if (pw.reserve[pw.cur] > 0) {
+                                pw.reloadDone = level.time + 1.0f;
+                            }
+                            Sound("landmine_place", CHAN_WEAPON, 1.0f, 300.0f);
+                            gi.Printf("PA_Explosive: %s placed landmine at "
+                                      "(%.0f %.0f %.0f) clip=%i reserve=%i "
+                                      "arms in 1.2s\n",
+                                      client ? client->pers.netname : "?",
+                                      at.x, at.y, at.z, pw.clip[pw.cur],
+                                      pw.reserve[pw.cur]);
+                        }
+                    } else {
+                        gi.Printf("PA_Weapon: %s dry (no ammo)\n", def.name);
+                    }
+                } else if (newR && level.time >= pw.nextFire) {
+                    /* secondary firetype defuse (bulletrange 120) */
+                    float range = def.maxRange > 0 ? def.maxRange : 120.0f;
+                    PAExplosive *best = NULL;
+                    float bestDist = range + 40.0f;
+                    for (int i = 0; i < 64; i++) {
+                        PAExplosive *e2 = &pa_explosives[i];
+                        if (!e2->ent || !e2->mine) continue;
+                        float dist = (e2->ent->origin - origin).length();
+                        if (dist < bestDist) {
+                            bestDist = dist;
+                            best     = e2;
+                        }
+                    }
+                    if (best) {
+                        gi.Printf("PA_Explosive: %s defused landmine "
+                                  "(owner=%i dist=%.0f)\n",
+                                  client ? client->pers.netname : "?",
+                                  best->ownerNum, bestDist);
+                        best->ent->Sound("landmine_defuse", CHAN_WEAPON,
+                                         1.0f, 300.0f);
+                        best->ent->PostEvent(EV_Remove, 0);
+                        best->ent = NULL;
+                        pw.reserve[pw.cur]++;
+                        pw.nextFire = level.time + def.delay;
+                    }
+                }
+            } else {
+                if (!pw.chargeStart && (newL || newR)
+                    && level.time >= pw.nextFire && !pw.reloadDone) {
+                    if (pw.clip[pw.cur] > 0) {
+                        pw.chargeStart     = level.time;
+                        pw.chargeSecondary = newR && !newL;
+                        gi.Printf("PA_Explosive: %s charging %s%s\n",
+                                  client ? client->pers.netname : "?",
+                                  def.name,
+                                  pw.chargeSecondary ? " (secondary)" : "");
+                    } else if (pw.reserve[pw.cur] > 0) {
+                        pw.reloadDone = level.time + 1.0f;
+                    } else {
+                        gi.Printf("PA_Weapon: %s dry (no ammo)\n", def.name);
+                    }
+                }
+                if (pw.chargeStart) {
+                    bool  held   = pw.chargeSecondary ? atkR : atkL;
+                    float charge = level.time - pw.chargeStart;
+                    bool  overcook = def.cookTime > 0
+                                     && charge >= def.cookTime;
+                    if (overcook || !held) {
+                        const PAProjDef &pr =
+                            (pw.chargeSecondary && def.proj2.ok)
+                                ? def.proj2 : def.proj;
+                        float fraction = 0;
+                        if (def.maxCharge > 0 && charge >= def.minCharge) {
+                            fraction = charge / def.maxCharge;
+                            if (fraction > 1) fraction = 1;
+                        }
+                        float speed = pr.minspeed
+                                      + (pr.speed - pr.minspeed) * fraction;
+                        float fuse = (pr.dmlife > 0 ? pr.dmlife : pr.life)
+                                     * (1.0f - fraction);
+                        if (fuse < pr.minlife) fuse = pr.minlife;
+                        Vector pos = EyePosition() + fwd * 16.0f;
+                        Vector vel = overcook ? vec_zero
+                                              : fwd * speed
+                                                    + Vector(0, 0, pr.addVelZ);
+                        PAExplosive *ex = PA_SpawnExplosive(
+                            this, pw.cur, pr, pos, vel,
+                            overcook ? 0.01f : fuse, false);
+                        pw.chargeStart = 0;
+                        if (ex) {
+                            pw.clip[pw.cur]--;
+                            pw.nextFire  = level.time + 0.8f;
+                            pw.fireUntil = level.time + 0.367f;
+                            if (pw.reserve[pw.cur] > 0) {
+                                pw.reloadDone = level.time + 1.0f;
+                            }
+                            if (def.sound[0]) {
+                                Sound(def.sound, CHAN_WEAPON, 1.0f, 300.0f);
+                            }
+                            cvar_t *kick = gi.Cvar_Get("pa_vm_kick_seq",
+                                                       "0", 0);
+                            kick->value += 1.0f;
+                            kick->integer = (int)kick->value;
+                            gi.Printf("PA_Explosive: %s %s %s charge=%.2f "
+                                      "fraction=%.2f speed=%.0f fuse=%.2f "
+                                      "vel=(%.0f %.0f %.0f) clip=%i "
+                                      "reserve=%i\n",
+                                      client ? client->pers.netname : "?",
+                                      overcook ? "overcooked" : "threw",
+                                      def.name, charge, fraction, speed,
+                                      fuse, vel.x, vel.y, vel.z,
+                                      pw.clip[pw.cur], pw.reserve[pw.cur]);
+                        }
+                    }
+                }
+            }
+        }
+        bool wantFire = !explosive
+                        && (def.semiauto
+                                ? (server_new_buttons & BUTTON_ATTACKLEFT) != 0
+                                : (buttons & BUTTON_ATTACKLEFT) != 0);
         if (wantFire && level.time >= pw.nextFire && !pw.reloadDone && def.ok) {
             pw.nextFire = level.time + def.delay;
             bool melee  = !Q_stricmp(def.firetype, "melee");
@@ -9435,6 +10077,22 @@ void Player::EquipWeapons()
         return;
     }
 
+    if (PA_IsPacificMap() && g_gametype->integer != GT_SINGLE_PLAYER) {
+        /* Spawn loadout is the select-flow choice (fresh
+           clip/reserve each spawn); FFA auto-join and bots
+           have selWeapon set too, everyone else keeps the
+           default Garand.  The .tik giveItem path below has
+           no PA weapons to give. */
+        PAWeaponState &st = PA_WeapState(entnum);
+        if (st.selDone && st.selWeapon >= 0) {
+            PA_ApplySelection(entnum, "spawn");
+            gi.Printf("PA_Select: %s spawn class=%s weapon=%s team=%i\n",
+                      client->pers.netname,
+                      st.selClass >= 0 ? pa_classNames[st.selClass] : "infantry",
+                      pa_defs[st.selWeapon].name, (int)GetTeam());
+        }
+    }
+
     // Fixed in OPM
     //  Old behavior was calling GetPlayerTeamType() regardless of the team
     if (GetTeam() == TEAM_AXIS) {
@@ -10086,7 +10744,23 @@ void Player::Join_DM_Team(Event *ev)
     //
     RemoveOwnedProjectiles();
 
-    if (IsPrimaryWeaponValid()) {
+    if (PA_SelectFlow() && !G_IsBot(edict)) {
+        /* Retail PA Team DM / Invasion: picking a side opens
+           the combat-class menu; Start (classselectiondone)
+           spawns.  A side switch invalidates the old side's
+           weapon list, so the pending weapon is cleared.
+           Bots and FFA keep auto-join below. */
+        PAWeaponState &st = PA_WeapState(entnum);
+        st.selDone        = false;
+        st.selWeapon      = -1;
+        client->pers.dm_primary[0] = 0;
+        if (!IsSpectator()) {
+            Spectator();
+        }
+        gi.Printf("PA_Select: %s joined %s, class select\n",
+                  client->pers.netname, team == TEAM_AXIS ? "axis" : "allies");
+        UserSelectWeapon(true);
+    } else if (IsPrimaryWeaponValid()) {
         if (IsSpectator()) {
             if (m_fSpawnTimeLeft) {
                 m_bRespawnWhenReady = true;
@@ -10142,6 +10816,15 @@ void Player::Auto_Join_DM_Team(Event *ev)
 
     teamtype_t autoTeam = dmManager.GetAutoJoinTeam();
     G_PA_AssignBotName(edict, autoTeam);
+    if (G_IsBot(edict) && PA_IsPacificMap()) {
+        /* Bots never see the select menus: infantry with the
+           side's first listed gun, selection already done. */
+        PAWeaponState &st = PA_WeapState(entnum);
+        st.selClass       = 0;
+        st.selWeapon      = autoTeam == TEAM_AXIS ? 8 : PA_DEFAULT_WEAPON;
+        st.selDone        = true;
+        PA_ApplySelection(entnum, "bot auto-join");
+    }
     if (autoTeam == TEAM_AXIS) {
         event.AddString("axis");
     } else {
@@ -10789,6 +11472,102 @@ void Player::EventPrimaryDMWeapon(Event *ev)
     }
 }
 
+/* Pacific Assault retail select flow: the class/weapon menus
+   only record the pending choice; Start (classselectiondone)
+   confirms it and spawns.  Console use is identical:
+     join_team axis
+     combatclassselect engineer
+     secondaryselect arisaka
+     classselectiondone
+   FFA never requires this (auto-join), but the commands still
+   work there to change the spawn gun. */
+void Player::EventPACombatClassSelect(Event *ev)
+{
+    if (!PA_IsPacificMap() || g_gametype->integer == GT_SINGLE_PLAYER) {
+        return;
+    }
+    int cls = PA_ParseClass(ev->GetString(1));
+    if (cls < 0) {
+        gi.SendServerCommand(
+            edict - g_entities, "print \"usage: combatclassselect infantry|corpsman|engineer|ammotech\\n\""
+        );
+        return;
+    }
+    PAWeaponState &st = PA_WeapState(entnum);
+    st.selClass       = cls;
+    gi.Printf("PA_Select: %s class=%s team=%i\n",
+              client->pers.netname, pa_classNames[cls], (int)GetTeam());
+}
+
+void Player::EventPASecondarySelect(Event *ev)
+{
+    if (!PA_IsPacificMap() || g_gametype->integer == GT_SINGLE_PLAYER) {
+        return;
+    }
+    int idx = PA_ParseSelectWeapon(ev->GetString(1));
+    if (idx < 0) {
+        gi.SendServerCommand(
+            edict - g_entities,
+            "print \"usage: secondaryselect garand|m1Carbine|springfield|m1Sniper|thompson50|"
+            "reising55|browning|riot|japan44|arisaka|model100smg|Model96LMG|JPNsniper\\n\""
+        );
+        return;
+    }
+    PAWeaponState &st = PA_WeapState(entnum);
+    st.selWeapon      = idx;
+    gi.Printf("PA_Select: %s weapon=%s [%i] team=%i\n",
+              client->pers.netname, pa_defs[idx].name, idx, (int)GetTeam());
+}
+
+void Player::EventPAClassSelectionDone(Event *ev)
+{
+    if (!PA_IsPacificMap() || g_gametype->integer == GT_SINGLE_PLAYER) {
+        return;
+    }
+    PAWeaponState &st = PA_WeapState(entnum);
+    if (st.selClass < 0) {
+        st.selClass = 0; /* infantry */
+    }
+    if (st.selWeapon < 0) {
+        /* Start with no weapon clicked: side's first listed gun */
+        st.selWeapon = GetTeam() == TEAM_AXIS ? 8 /* japan44 */ : PA_DEFAULT_WEAPON;
+    }
+    st.selDone = true;
+    /* dm_primary is the generic "has a primary / may spawn"
+       marker; the actual PA gun is selWeapon. */
+    Q_strncpyz(client->pers.dm_primary, "rifle", sizeof(client->pers.dm_primary));
+    PA_ApplySelection(entnum, "classselectiondone");
+    gi.Printf("PA_Select: %s done class=%s weapon=%s team=%i spectator=%i\n",
+              client->pers.netname, pa_classNames[st.selClass],
+              pa_defs[st.selWeapon].name, (int)GetTeam(), (int)IsSpectator());
+
+    if (IsSpectator()) {
+        if (current_team
+            && (current_team->m_teamnumber == TEAM_AXIS
+                || current_team->m_teamnumber == TEAM_ALLIES)) {
+            if (m_fSpawnTimeLeft) {
+                m_bRespawnWhenReady = true;
+            } else if (AllowTeamRespawn()) {
+                EndSpectator();
+                if (deadflag) {
+                    deadflag = DEAD_DEAD;
+                }
+                PostEvent(EV_Player_Respawn, 0);
+                gi.centerprintf(edict, " ");
+            } else {
+                gi.Printf("PA_Select: %s spawn held (team respawn not allowed yet)\n",
+                          client->pers.netname);
+            }
+        } else {
+            /* Start before picking a side: back to team select */
+            gi.SendServerCommand(edict - g_entities,
+                                 "stufftext \"wait 250;pushmenu_teamselect\"");
+        }
+    }
+    /* Alive: selection already applied above and re-applies
+       on every respawn (EquipWeapons). */
+}
+
 void Player::DeadBody(Event *ev)
 {
     Body *body;
@@ -10855,6 +11634,19 @@ void Player::PhysicsOff(Event *ev)
 void Player::PhysicsOn(Event *ev)
 {
     flags &= ~FL_IMMOBILE;
+    flags &= ~FL_PARTIAL_IMMOBILE;
+}
+
+void Player::PhysicsOffPartialImmobilize(Event *ev)
+{
+    flags |= FL_PARTIAL_IMMOBILE;
+    gi.Printf("PA_Physics: physics_off_partial_immobilize -- player movement locked\n");
+}
+
+void Player::PhysicsOnPartialImmobilize(Event *ev)
+{
+    flags &= ~FL_PARTIAL_IMMOBILE;
+    gi.Printf("PA_Physics: physics_on_partial_immobilize -- player movement released\n");
 }
 
 void Player::GetIsSpectator(Event *ev)
@@ -12647,6 +13439,23 @@ void Player::UserSelectWeapon(bool bWait)
 {
     nationality_t nationality;
     char          buf[256];
+
+    if (PA_IsPacificMap() && g_gametype->integer != GT_SINGLE_PLAYER) {
+        /* Retail PA class+weapon menu for the player's side
+           (SelectCombatClass / SelectCombatClass_axis in
+           pak5 dm_combatclassselect[_axis].urc).  Also tell
+           the client which side, for the generic
+           pushmenu_weaponselect translation. */
+        gi.SendServerCommand(
+            edict - g_entities,
+            "stufftext \"%sset ui_player_team_axis %i; set ui_player_team_allies %i; "
+            "pushmenu %s\"",
+            bWait ? "wait 250;" : "",
+            GetTeam() == TEAM_AXIS ? 1 : 0,
+            GetTeam() == TEAM_AXIS ? 0 : 1,
+            GetTeam() == TEAM_AXIS ? "SelectCombatClass_axis" : "SelectCombatClass");
+        return;
+    }
 
     if (g_protocol < PROTOCOL_MOHTA_MIN) {
         //

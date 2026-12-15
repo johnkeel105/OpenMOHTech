@@ -102,15 +102,3 @@ public:
 
     void Draw(void) override;
 };
-
-// Pacific Assault LabelWordWrap: a label whose text wraps at the rect width
-// (medal description text boxes). Allied Assault has no such widget.
-class UILabelWordWrap : public UILabel
-{
-public:
-    CLASS_PROTOTYPE(UILabelWordWrap);
-
-    UILabelWordWrap();
-
-    void Draw(void) override;
-};

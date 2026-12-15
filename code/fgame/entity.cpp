@@ -1545,7 +1545,52 @@ Event EV_Entity_SetShader
 );
 #endif
 
+/*
+====================
+Pacific Assault Morpheus/Havok script commands
+
+Retail mohpa.exe defines 12 havok_* commands (plus
+disconnect_paths_havok); held .scr usage is write-only -- no
+script reads a physics result back (HAVOK_INTERSECTION.md).
+Physics-off strategy: accept every command on any entity, log
+it, keep the entity animation/game driven. Bone-mode and blend
+values are recorded in the log only; wake/sleep/force/remove
+are no-ops, props stay static, solid and damageable.
+Signatures follow held-script usage; uppercase = optional.
+====================
+*/
+Event EV_PA_HavokGameDriven("havok_game_driven", EV_DEFAULT, "S", "bone", "PA stub: bone stays game driven", EV_NORMAL);
+Event EV_PA_HavokPhysicsDriven("havok_physics_driven", EV_DEFAULT, "S", "bone", "PA stub: no physics body, bone stays game driven", EV_NORMAL);
+Event EV_PA_HavokForceAwake("havok_force_awake", EV_DEFAULT, NULL, NULL, "PA stub: no physics body to wake", EV_NORMAL);
+Event EV_PA_HavokEnableWakeup("havok_enable_wakeup", EV_DEFAULT, NULL, NULL, "PA stub: wakeup is a no-op", EV_NORMAL);
+Event EV_PA_HavokDisableWakeup("havok_disable_wakeup", EV_DEFAULT, NULL, NULL, "PA stub: wakeup is a no-op", EV_NORMAL);
+Event EV_PA_HavokLockSleeping("havok_lock_sleeping", EV_DEFAULT, "B", "lock", "PA stub: no physics body to sleep", EV_NORMAL);
+Event EV_PA_HavokSetRagdollHardBlendTime("havok_set_ragdoll_hard_blend_time", EV_DEFAULT, "F", "time", "PA stub: ragdoll blend time recorded, death anim fallback", EV_NORMAL);
+Event EV_PA_HavokSetRagdollSoftBlendTime("havok_set_ragdoll_soft_blend_time", EV_DEFAULT, "F", "time", "PA stub: ragdoll blend time recorded, death anim fallback", EV_NORMAL);
+Event EV_PA_HavokRagdollMaxHardBlendTime("havok_ragdoll_max_hard_blend_time", EV_DEFAULT, "F", "time", "PA stub: ragdoll blend time recorded, death anim fallback", EV_NORMAL);
+Event EV_PA_HavokApplyForceToBone("havok_apply_force_to_bone", EV_DEFAULT, "SVVF", "bone origin direction force", "PA stub: force ignored, prop stays put", EV_NORMAL);
+Event EV_PA_HavokRemoveObjectsInAABB("havok_remove_objects_in_aabb", EV_DEFAULT, "VV", "mins maxs", "PA stub: no physics objects to remove", EV_NORMAL);
+Event EV_PA_HavokSetPhysicsToGameOriginBoneName("havok_set_physics_to_game_origin_bone_name", EV_DEFAULT, "S", "bone", "PA stub: origin bone recorded, no physics body", EV_NORMAL);
+Event EV_PA_DisconnectPathsHavok("disconnect_paths_havok", EV_DEFAULT, NULL, NULL, "PA stub: nav paths are static", EV_NORMAL);
+Event EV_PA_GoRagdoll("goragdoll", EV_DEFAULT, NULL, NULL, "PA: ragdoll death falls back to death animation", EV_NORMAL);
+Event EV_PA_ForceRagdollDeath("forceragdolldeath", EV_DEFAULT, NULL, NULL, "PA: ragdoll death falls back to death animation", EV_NORMAL);
+
 CLASS_DECLARATION(SimpleEntity, Entity, NULL) {
+    {&EV_PA_HavokGameDriven,           &Entity::EventHavokStub           },
+    {&EV_PA_HavokPhysicsDriven,        &Entity::EventHavokStub           },
+    {&EV_PA_HavokForceAwake,           &Entity::EventHavokStub           },
+    {&EV_PA_HavokEnableWakeup,         &Entity::EventHavokStub           },
+    {&EV_PA_HavokDisableWakeup,        &Entity::EventHavokStub           },
+    {&EV_PA_HavokLockSleeping,         &Entity::EventHavokStub           },
+    {&EV_PA_HavokSetRagdollHardBlendTime, &Entity::EventHavokStub        },
+    {&EV_PA_HavokSetRagdollSoftBlendTime, &Entity::EventHavokStub        },
+    {&EV_PA_HavokRagdollMaxHardBlendTime, &Entity::EventHavokStub        },
+    {&EV_PA_HavokApplyForceToBone,     &Entity::EventHavokStub           },
+    {&EV_PA_HavokRemoveObjectsInAABB,  &Entity::EventHavokStub           },
+    {&EV_PA_HavokSetPhysicsToGameOriginBoneName, &Entity::EventHavokStub },
+    {&EV_PA_DisconnectPathsHavok,      &Entity::EventHavokStub           },
+    {&EV_PA_GoRagdoll,                 &Entity::EventGoRagdoll           },
+    {&EV_PA_ForceRagdollDeath,         &Entity::EventGoRagdoll           },
     {&EV_Damage,                       &Entity::DamageEvent              },
     {&EV_DamageType,                   &Entity::DamageType               },
     {&EV_Kill,                         &Entity::Kill                     },
@@ -5710,6 +5755,53 @@ void Entity::EventConnectPaths(Event *ev)
 void Entity::EventDisconnectPaths(Event *ev)
 {
     DisconnectPaths();
+}
+
+/*
+====================
+Entity::EventHavokStub
+
+Pacific Assault Morpheus/Havok command, physics-off: accept and
+log, never error, never create a body. Scripts assume success
+and never read a result back, so a logged no-op is faithful
+until a scene demands Jolt/Bullet (HAVOK_INTERSECTION.md).
+====================
+*/
+void Entity::EventHavokStub(Event *ev)
+{
+    gi.Printf(
+        "PA_HavokStub: %s on %s (%s) args %d -- no-op, game driven\n",
+        ev->getName(),
+        targetname.c_str(),
+        getClassname(),
+        ev->NumArgs()
+    );
+}
+
+/*
+====================
+Entity::EventGoRagdoll
+
+goragdoll / forceragdolldeath: retail swaps the corpse to a
+Havok ragdoll (g_ragdolldeaths / dm_maxragdolls gate it, MP
+defaults off). Physics-off fallback is the death animation,
+which the killed path already plays; here we only make sure a
+dead entity stays dead and non-solid to movement, and log.
+Live entities are left alone (retail: valid only when killed).
+====================
+*/
+void Entity::EventGoRagdoll(Event *ev)
+{
+    gi.Printf(
+        "PA_Ragdoll: %s on %s (%s) deadflag %d -- death-anim fallback, no ragdoll body\n",
+        ev->getName(),
+        targetname.c_str(),
+        getClassname(),
+        deadflag
+    );
+    if (deadflag != DEAD_NO) {
+        velocity = vec_zero;
+    }
 }
 
 void Entity::Delete(void)

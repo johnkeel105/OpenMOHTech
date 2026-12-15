@@ -310,6 +310,24 @@ Event EV_Actor_Physics_Off
     "turn physics off.",
     EV_NORMAL
 );
+Event EV_Actor_Physics_On_PartialImmobilize
+(
+    "physics_on_partial_immobilize",
+    EV_DEFAULT,
+    NULL,
+    NULL,
+    "PA: release partial immobilize lock.",
+    EV_NORMAL
+);
+Event EV_Actor_Physics_Off_PartialImmobilize
+(
+    "physics_off_partial_immobilize",
+    EV_DEFAULT,
+    NULL,
+    NULL,
+    "PA: partially immobilize the actor (movement lock).",
+    EV_NORMAL
+);
 Event EV_Actor_SetAnim
 (
     "setanim",
@@ -2425,6 +2443,8 @@ CLASS_DECLARATION(SimpleActor, Actor, "Actor") {
     {&EV_Actor_Dumb,                          &Actor::Dumb                              },
     {&EV_Actor_Physics_On,                    &Actor::PhysicsOn                         },
     {&EV_Actor_Physics_Off,                   &Actor::PhysicsOff                        },
+    {&EV_Actor_Physics_On_PartialImmobilize,  &Actor::PhysicsOnPartialImmobilize        },
+    {&EV_Actor_Physics_Off_PartialImmobilize, &Actor::PhysicsOffPartialImmobilize       },
     {&EV_Actor_SetAnim,                       &Actor::EventSetAnim                      },
     {&EV_Actor_SetAnimLength,                 &SimpleActor::EventSetAnimLength          },
     {&EV_Actor_EndActionAnim,                 &Actor::EventEndActionAnim                },
@@ -5690,6 +5710,20 @@ Enable physics.
 void Actor::PhysicsOn(Event *ev)
 {
     m_bDoPhysics = true;
+    flags &= ~FL_PARTIAL_IMMOBILE;
+}
+
+void Actor::PhysicsOffPartialImmobilize(Event *ev)
+{
+    flags |= FL_PARTIAL_IMMOBILE;
+    velocity = vec_zero;
+    gi.Printf("PA_Physics: physics_off_partial_immobilize -- actor movement locked\n");
+}
+
+void Actor::PhysicsOnPartialImmobilize(Event *ev)
+{
+    flags &= ~FL_PARTIAL_IMMOBILE;
+    gi.Printf("PA_Physics: physics_on_partial_immobilize -- actor movement released\n");
 }
 
 /*

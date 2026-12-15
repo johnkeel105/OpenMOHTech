@@ -1371,6 +1371,8 @@ public:
     void           Dumb(Event *ev);
     void           PhysicsOn(Event *ev);
     void           PhysicsOff(Event *ev);
+    void           PhysicsOnPartialImmobilize(Event *ev);
+    void           PhysicsOffPartialImmobilize(Event *ev);
     void           EventStart(Event *ev);
     void           EventGetMood(Event *ev);
     void           EventSetMood(Event *ev);

@@ -6,9 +6,14 @@
    retail .hag definition by both fgame and the GL1 renderer, so
    this table carries no authored numbers.  Order is the shared
    weapon index (STAT_EQUIPPED_WEAPON = index + 1 on PA maps).
-   Excluded for now (projectile/item firetypes, no bullet stats):
-   grenades, satchel, landmines, flamethrower, corpsman/ammo
-   satchels, packed mortars/Lewis/Boys, binoculars, psyman. */
+   Grenades/satchel/landmines (indices 20+, appended so the gun
+   indices above never move) are projectile/landmine firetypes:
+   fgame parses their weapon .hag for charge/cook/ammo, the
+   referenced models/projectiles/*.hag for speed/fuse/gravity/
+   explosionmodel, and that explosion .tik for dm radiusdamage/
+   radius -- again no authored numbers here.  Still excluded:
+   flamethrower, corpsman/ammo satchels, packed mortars/Lewis/
+   Boys, binoculars, psyman. */
 #ifndef PA_WEAPONS_H
 #define PA_WEAPONS_H
 
@@ -44,6 +49,15 @@ static const paWeaponEntry_t pa_weapons[] = {
 	/* melee */
 	{ "US_Axe.hag", "models/characters/player/arms/US_Axe/us_axe_idle.gr2" },
 	{ "sword.hag", "models/characters/player/arms/US_Axe/us_axe_idle.gr2" },
+	/* grenade class (retail grenade key cycles these) */
+	{ "m2frag_grenade.hag", "models/characters/player/arms/grenade/grenade_idle.gr2" },
+	{ "JPNfrag_grenade.hag", "models/characters/player/arms/JPNgrenade/JPNgrenade_idle.gr2" },
+	{ "training_grenade.hag", "models/characters/player/arms/grenade/grenade_idle.gr2" },
+	/* dm_ satchel is the MP variant (dm projectile, 15s fuse) */
+	{ "dm_satchel_charge_base.hag", "models/characters/player/arms/satchelCharge/satchelCharge_idle.gr2" },
+	/* no landmine arms set ships; grenade arms pose is the fallback */
+	{ "landmine_allied.hag", "models/characters/player/arms/grenade/grenade_idle.gr2" },
+	{ "landmine_axis.hag", "models/characters/player/arms/grenade/grenade_idle.gr2" },
 };
 #define PA_NUM_WEAPONS ((int)(sizeof(pa_weapons) / sizeof(pa_weapons[0])))
 #define PA_DEFAULT_WEAPON 3 /* M1 Garand */

@@ -161,6 +161,23 @@ void CG_ParseServerinfo(void)
     cgi.Cvar_Set("cg_obj_axistext3", Info_ValueForKey(info, "g_obj_axistext3"));
     cgi.Cvar_Set("cg_obj_axistext4", Info_ValueForKey(info, "g_obj_axistext4"));
     cgi.Cvar_Set("cg_obj_axistext5", Info_ValueForKey(info, "g_obj_axistext5"));
+    // Pacific Assault Invasion objective state (pa_invasion.cpp
+    // publishes retail cvar names as serverinfo): feed the
+    // hud_objective.urc / inv_scoreboard.urc linkcvars.
+    cgi.Cvar_Set("g_invobjno", Info_ValueForKey(info, "g_invobjno"));
+    cgi.Cvar_Set("g_num_objectives", Info_ValueForKey(info, "g_num_objectives"));
+    cgi.Cvar_Set("g_allied_side", Info_ValueForKey(info, "g_allied_side"));
+    cgi.Cvar_Set("ui_hud_objective", Info_ValueForKey(info, "ui_hud_objective"));
+    cgi.Cvar_Set("ui_scoreboard_objective", Info_ValueForKey(info, "ui_scoreboard_objective"));
+    cgi.Cvar_Set("ui_scoreboard_team_icon", Info_ValueForKey(info, "ui_scoreboard_team_icon"));
+    cgi.Cvar_Set("cg_show_dmobj1", Info_ValueForKey(info, "cg_show_dmobj1"));
+    cgi.Cvar_Set("cg_show_dmobj2", Info_ValueForKey(info, "cg_show_dmobj2"));
+    cgi.Cvar_Set("cg_show_dmobj3", Info_ValueForKey(info, "cg_show_dmobj3"));
+    cgi.Cvar_Set("cg_show_dmobj4", Info_ValueForKey(info, "cg_show_dmobj4"));
+    cgi.Cvar_Set("invader_obj1_flag", Info_ValueForKey(info, "invader_obj1_flag"));
+    cgi.Cvar_Set("invader_obj2_flag", Info_ValueForKey(info, "invader_obj2_flag"));
+    cgi.Cvar_Set("invader_obj3_flag", Info_ValueForKey(info, "invader_obj3_flag"));
+    cgi.Cvar_Set("invader_obj4_flag", Info_ValueForKey(info, "invader_obj4_flag"));
     cgi.Cvar_Set("cg_scoreboardpic", Info_ValueForKey(info, "g_scoreboardpic"));
     cgi.Cvar_Set("cg_scoreboardpicover", Info_ValueForKey(info, "g_scoreboardpicover"));
     mapChecksumStr = Info_ValueForKey(info, "sv_mapChecksum");
@@ -193,6 +210,15 @@ void CG_ParseServerinfo(void)
         Com_sprintf(cgs.mapname, sizeof(cgs.mapname), "maps/%s.bsp", map);
     } else {
         Com_sprintf(cgs.mapname, sizeof(cgs.mapname), "maps/%s_sml.bsp", map);
+    }
+
+    // PA Invasion objective HUD (retail hud_objective.urc); only
+    // when the server publishes objectives, so AA Liberation
+    // (also gametype 6) never asks for a missing menu.
+    if (atoi(Info_ValueForKey(info, "g_num_objectives")) > 0) {
+        cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_objective\n");
+    } else {
+        cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_objective\n");
     }
 
     // hide/show huds

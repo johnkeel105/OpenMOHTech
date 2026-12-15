@@ -1028,31 +1028,44 @@ void G_ClientBegin(gentity_t *ent, usercmd_t *cmd)
             }
         }
 
-        // Pacific Assault DM/FFA: PA data has no AA team/weapon-select
-        // menu flow, so joining is automatic with a default rifle.
-        // Detected by the .wld companion only PA maps ship.  Retail
-        // PA Invasion (objectives) is not this path: gametypes here
-        // are FFA / team deathmatch on the invasion maps, whose BSPs
-        // ship info_player_deathmatch spawns for exactly that.
+        // Pacific Assault MP join flow, detected by the .wld
+        // companion only PA maps ship:
+        //  - FFA (1): auto-join with a default rifle, as before.
+        //  - Team DM (2) / Invasion (6): retail select flow --
+        //    the player spectates, Dm_SelectTeam/Inv_SelectTeam
+        //    is pushed, join_team opens SelectCombatClass
+        //    [_axis], Start (classselectiondone) spawns.
+        //  - Bots always auto-join (no menus), every mode.
         if (player && !level.intermissiontime
-            && (g_gametype->integer == GT_FFA || g_gametype->integer == GT_TEAM)) {
+            && (g_gametype->integer == GT_FFA || g_gametype->integer == GT_TEAM
+                || g_gametype->integer == GT_LIBERATION)) {
             char wldPath[MAX_QPATH];
             Com_sprintf(wldPath, sizeof(wldPath), "maps/%s.wld", level.mapname.c_str());
             if (gi.FS_ReadFile(wldPath, NULL, qtrue) != -1) {
-                if (!ent->client->pers.dm_primary[0]) {
-                    Q_strncpyz(ent->client->pers.dm_primary, "rifle",
-                        sizeof(ent->client->pers.dm_primary));
+                if (g_gametype->integer == GT_FFA || G_IsBot(ent)) {
+                    if (!ent->client->pers.dm_primary[0]) {
+                        Q_strncpyz(ent->client->pers.dm_primary, "rifle",
+                            sizeof(ent->client->pers.dm_primary));
+                    }
+                    player->PostEvent(EV_Player_AutoJoinDMTeam, 0.5f);
+                    gi.Printf("PA DM: auto-join %s on %s (gametype %i)\n",
+                        ent->client->pers.netname, level.mapname.c_str(),
+                        g_gametype->integer);
+                } else {
+                    // No dm_primary preset: that is what keeps
+                    // the player spectating until Start.
+                    gi.SendServerCommand(ent - g_entities,
+                        "stufftext \"wait 100;pushmenu_teamselect\"");
+                    gi.Printf("PA DM: team/class select for %s on %s (gametype %i)\n",
+                        ent->client->pers.netname, level.mapname.c_str(),
+                        g_gametype->integer);
                 }
-                player->PostEvent(EV_Player_AutoJoinDMTeam, 0.5f);
-                Com_Printf("PA DM: auto-join %s on %s (gametype %i)\n",
-                    ent->client->pers.netname, level.mapname.c_str(),
-                    g_gametype->integer);
             } else {
-                Com_Printf("PA DM: no .wld for %s, no auto-join\n",
+                gi.Printf("PA DM: no .wld for %s, no auto-join\n",
                     level.mapname.c_str());
             }
         } else if (g_gametype->integer != GT_SINGLE_PLAYER) {
-            Com_Printf("PA DM: auto-join skipped player=%p "
+            gi.Printf("PA DM: auto-join skipped player=%p "
                        "intermission=%i gametype=%i map=%s\n",
                 (void *)player, (int)level.intermissiontime,
                 g_gametype->integer, level.mapname.c_str());
