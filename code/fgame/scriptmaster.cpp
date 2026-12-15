@@ -430,7 +430,12 @@ static int bLoadForMap(char *psMapsBuffer, const char *name)
     }
 
     while (token && *token) {
-        if (!Q_stricmpn(token, mapname->string, strlen(token))) {
+        // Pacific Assault ubersound: maps "*" means every map.
+        // The client registration path (cg_commands.cpp) already
+        // special-cases it; without this the dedicated server
+        // registered 1,644 fewer aliases than the client and
+        // server-side sound lookups failed on dedicated only.
+        if (!Q_stricmp(token, "*") || !Q_stricmpn(token, mapname->string, strlen(token))) {
             return true;
         }
 

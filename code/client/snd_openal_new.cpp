@@ -26,6 +26,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../server/server.h"
 #include "snd_codec.h"
 #include "../qcommon/alias.h"
+#include "../qcommon/cm_public.h"
 #ifdef USE_INTERNAL_OPENAL_HEADERS
 #    include "AL/efx.h"
 #    include "AL/efx-presets.h"
@@ -4328,6 +4329,290 @@ static void PA_ShellAudio_Update(void)
     }
 }
 
+
+/*
+==============
+PA MP audio bootstrap
+
+Retail MP map scripts start the soundtrack (soundtrack
+music/<map>.mus + forcemusic <mood> <mood>) and exec
+global/mp_ambience.scr, which plays every BSP script_origin
+with targetname "speaker" ($alias / $wait: wait >= 1 replays
+every $wait seconds, wait 0 or absent loops). The Morpheus
+interpreter does not reliably reach those lines in PA scripts
+(unknown commands / compile errors), so maps were far quieter
+than retail. Mirroring PA_ShellAudio, this reimplements that
+behaviour client-side from the same authored data: soundtrack
++ mood table below is verbatim from maps/dm/mp_*_inv.scr
+(pak0; Bataan's music/bataan.mus is missing in retail data,
+so it stays silent there exactly as authored), speakers are
+parsed from the loaded BSP entity string. Remove once
+Morpheus map scripts execute to avoid double ambience.
+s_pa_mpaudio 0 disables; dm_cull_placed_sounds 1 skips the
+placed speakers, as in mp_ambience.scr::init. AA maps never
+match the table, so AA audio is untouched.
+==============
+*/
+typedef struct {
+    const char *map;
+    const char *soundtrack;
+    int         mood;
+    int         fallback_mood;
+} pa_mp_audio_t;
+
+static const pa_mp_audio_t pa_mp_audio_table[] = {
+    {"mp_airfield_inv",     "music/airfield.mus",     mood_aux2,   mood_aux2},
+    {"mp_bataan_inv",       "music/bataan.mus",       mood_aux1,   mood_aux2},
+    {"mp_bougainville_inv", "music/4_2.mus",          mood_aux2,   mood_aux2},
+    {"mp_bridge_inv",       "music/bridge.mus",       mood_normal, mood_normal},
+    {"mp_gavutu_inv",       "music/gavutu.mus",       mood_aux1,   mood_aux2},
+    {"mp_gifu_inv",         "music/gifu.mus",         mood_normal, mood_normal},
+    {"mp_matanikau_inv",    "music/matanikau.mus",    mood_aux1,   mood_aux2},
+    {"mp_wakeisland_inv",   "music/wakeisland.mus",   mood_aux1,   mood_aux2},
+    {"mp_corregidor_inv",   "music/corregidor.mus",   mood_aux1,   mood_aux2},
+};
+
+#define PA_MP_MAX_SPEAKERS 192
+
+typedef struct {
+    char        alias[64];
+    vec3_t      origin;
+    int         wait; // seconds; < 1 = loop
+    sfxHandle_t handle;
+    float       volume;
+    float       mindist;
+    float       maxdist;
+    float       pitch;
+    int         streamed;
+    int         next_time;
+} pa_mp_speaker_t;
+
+static char            pa_mp_active_map[64];
+static pa_mp_speaker_t pa_mp_speakers[PA_MP_MAX_SPEAKERS];
+static int             pa_mp_num_speakers;
+
+// Extract "key" "value" from one BSP entity block.
+static qboolean PA_MP_EntityValue(const char *block, const char *key, char *out, size_t outsize)
+{
+    char        needle[64];
+    const char *p;
+    const char *end;
+    size_t      len;
+
+    Com_sprintf(needle, sizeof(needle), "\"%s\"", key);
+    p = strstr(block, needle);
+    if (!p) {
+        return qfalse;
+    }
+    p += strlen(needle);
+    while (*p && *p != '"') {
+        p++;
+    }
+    if (!*p) {
+        return qfalse;
+    }
+    p++;
+    end = strchr(p, '"');
+    if (!end) {
+        return qfalse;
+    }
+    len = (size_t)(end - p);
+    if (len >= outsize) {
+        len = outsize - 1;
+    }
+    memcpy(out, p, len);
+    out[len] = 0;
+    return qtrue;
+}
+
+static void PA_MP_LoadSpeakers(void)
+{
+    char *entities;
+    char *p;
+    int   missing_alias = 0;
+    int   missing_file  = 0;
+
+    pa_mp_num_speakers = 0;
+    entities           = CM_EntityString();
+    if (!entities) {
+        Com_Printf("PA MP audio: no entity string, no placed speakers\n");
+        return;
+    }
+
+    p = entities;
+    while (*p && pa_mp_num_speakers < PA_MP_MAX_SPEAKERS) {
+        char *block_start = strchr(p, '{');
+        char *block_end;
+        char  saved;
+        char  targetname[64];
+        char  alias[64];
+        char  origin[64];
+        char  wait[16];
+
+        if (!block_start) {
+            break;
+        }
+        block_end = strchr(block_start, '}');
+        if (!block_end) {
+            break;
+        }
+        saved      = *block_end;
+        *block_end = 0;
+
+        if (PA_MP_EntityValue(block_start, "targetname", targetname, sizeof(targetname))
+            && !Q_stricmp(targetname, "speaker")
+            && PA_MP_EntityValue(block_start, "$alias", alias, sizeof(alias))
+            && PA_MP_EntityValue(block_start, "origin", origin, sizeof(origin))) {
+            pa_mp_speaker_t *spk   = &pa_mp_speakers[pa_mp_num_speakers];
+            AliasListNode_t *node  = NULL;
+            const char      *file  = Alias_FindRandom(alias, &node);
+
+            memset(spk, 0, sizeof(*spk));
+            Q_strncpyz(spk->alias, alias, sizeof(spk->alias));
+            sscanf(origin, "%f %f %f", &spk->origin[0], &spk->origin[1], &spk->origin[2]);
+            spk->wait = PA_MP_EntityValue(block_start, "$wait", wait, sizeof(wait)) ? atoi(wait) : 0;
+
+            if (!file || !node) {
+                // Retail data holes (e.g. Matanikau RadioStatic_LP2_mp).
+                missing_alias++;
+                Com_DPrintf("PA MP audio: speaker alias %s not defined\n", alias);
+            } else {
+                spk->handle   = S_RegisterSound(file, node->streamed, qtrue);
+                spk->volume   = node->volume;
+                spk->mindist  = node->dist;
+                spk->maxdist  = node->maxDist;
+                spk->pitch    = node->pitch;
+                spk->streamed = node->streamed;
+                if (!spk->handle) {
+                    missing_file++;
+                    Com_DPrintf("PA MP audio: speaker file %s (%s) failed to load\n", file, alias);
+                }
+            }
+            pa_mp_num_speakers++;
+        }
+
+        *block_end = saved;
+        p          = block_end + 1;
+    }
+
+    Com_Printf(
+        "PA MP audio: %d placed speakers (%d undefined alias, %d missing file)\n",
+        pa_mp_num_speakers,
+        missing_alias,
+        missing_file
+    );
+}
+
+static void PA_MPAudio_Update(void)
+{
+    static cvar_t        *s_pa_mpaudio;
+    char                  mapname[64];
+    const char           *base;
+    const pa_mp_audio_t  *mp = NULL;
+    size_t                i;
+    int                   j;
+    vec3_t                listener;
+    qboolean              have_listener = qfalse;
+
+    if (!s_pa_mpaudio) {
+        s_pa_mpaudio = Cvar_Get("s_pa_mpaudio", "1", 0);
+    }
+    if (!s_pa_mpaudio->integer || clc.state != CA_ACTIVE) {
+        return;
+    }
+
+    base = COM_SkipPath(cl.mapname);
+    Q_strncpyz(mapname, base, sizeof(mapname));
+    COM_StripExtension(mapname, mapname, sizeof(mapname));
+
+    for (i = 0; i < ARRAY_LEN(pa_mp_audio_table); i++) {
+        if (!Q_stricmp(mapname, pa_mp_audio_table[i].map)) {
+            mp = &pa_mp_audio_table[i];
+            break;
+        }
+    }
+
+    if (!mp) {
+        pa_mp_active_map[0] = 0;
+        pa_mp_num_speakers  = 0;
+        return;
+    }
+
+    if (Q_stricmp(pa_mp_active_map, mp->map)) {
+        Q_strncpyz(pa_mp_active_map, mp->map, sizeof(pa_mp_active_map));
+
+        // Soundtrack + forcemusic mood, once per map entry. If
+        // Morpheus later sets its own soundtrack via CS_MUSIC it
+        // replaces this.
+        if (Q_stricmp(current_soundtrack, mp->soundtrack)) {
+            MUSIC_NewSoundtrack(mp->soundtrack);
+        }
+        MUSIC_UpdateMood(mp->mood, mp->fallback_mood);
+        Com_Printf("PA MP audio: %s soundtrack %s\n", mp->map, mp->soundtrack);
+
+        if (Cvar_Get("dm_cull_placed_sounds", "0", 0)->integer) {
+            pa_mp_num_speakers = 0;
+            Com_Printf("PA MP audio: placed speakers culled (dm_cull_placed_sounds)\n");
+        } else {
+            PA_MP_LoadSpeakers();
+        }
+        for (j = 0; j < pa_mp_num_speakers; j++) {
+            pa_mp_speakers[j].next_time = cls.realtime;
+        }
+    }
+
+    if (!pa_mp_num_speakers) {
+        return;
+    }
+    if (al_initialized) {
+        qalGetListenerfv(AL_POSITION, listener);
+        have_listener = qtrue;
+    }
+
+    for (j = 0; j < pa_mp_num_speakers; j++) {
+        pa_mp_speaker_t *spk = &pa_mp_speakers[j];
+        qboolean         in_range = qtrue;
+
+        if (!spk->handle) {
+            continue;
+        }
+        if (have_listener && spk->maxdist > 0) {
+            vec3_t dir;
+
+            VectorSubtract(spk->origin, listener, dir);
+            in_range = VectorLengthSquared(dir) < Square(spk->maxdist);
+        }
+
+        if (spk->wait >= 1) {
+            // mp_ambience.scr::sound: playsound, wait $wait, repeat.
+            // Out-of-range plays are skipped but the schedule is
+            // kept, as retail plays them inaudibly.
+            if (cls.realtime >= spk->next_time) {
+                spk->next_time = cls.realtime + spk->wait * 1000;
+                if (in_range) {
+                    S_StartSound(
+                        spk->origin,
+                        ENTITYNUM_NONE,
+                        CHAN_AUTO,
+                        spk->handle,
+                        spk->volume,
+                        spk->mindist,
+                        spk->pitch,
+                        spk->maxdist,
+                        spk->streamed
+                    );
+                }
+            }
+        } else if (in_range) {
+            // Looping sounds must be re-added every frame; range
+            // gating keeps far speakers out of the 64 loop slots.
+            S_AddLoopingSound(
+                spk->origin, vec_zero, spk->handle, spk->volume, spk->mindist, spk->maxdist, spk->pitch, 0
+            );
+        }
+    }
+}
+
 /*
 ==============
 Music_Update
@@ -4342,6 +4627,7 @@ void Music_Update()
     }
 
     PA_ShellAudio_Update();
+    PA_MPAudio_Update();
 
     if (!music_active) {
         return;

@@ -151,7 +151,9 @@ void UIVertScroll::DrawThumb(void)
         thumbRect.size.height = 6.0;
     }
 
-    thumbInside = UColor(0.15, 0.196, 0.278, 1.0);
+    // Honour setThumbColor instead of always painting the thumb
+    // the default blue (the PA bind list sets its bind.scr palette).
+    thumbInside = m_thumbcolor;
 
     if (thumbRect.pos.y + thumbRect.size.height - thumbdiff > 0.0) {
         thumbRect.pos.y -= thumbRect.pos.y + thumbRect.size.height - thumbdiff;

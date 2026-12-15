@@ -815,6 +815,62 @@ void CG_Footstep(const char *szTagName, centity_t *ent, refEntity_t *pREnt, int 
     CG_FootstepMain(&trace, iRunning, iEquipment);
 }
 
+
+/* PA audible footfall: retail ubersound aliases are
+   FS_hard_<surface>01 (MP variants in ubersound.scr
+   "MP FOOTSTEPS_HARD", maps "dm mp"), equipment is
+   snd_step_equipment01.  The inherited AA snd_step_*
+   aliases do not exist in PA data.  Called from the PA
+   body-marker path at half the authored run cycle
+   (LoopTranslation 163.9u / 2), matching root motion. */
+void CG_PA_Footstep(centity_t *ent)
+{
+    vec3_t  vStart, vEnd, vMins, vMaxs;
+    trace_t trace;
+    const char *alias = "FS_hard_dirt01";
+    int contents;
+
+    VectorCopy(ent->lerpOrigin, vStart);
+    vStart[2] += GROUND_DISTANCE + 16.0f;
+    VectorCopy(vStart, vEnd);
+    vEnd[2] -= 64.0f;
+    VectorSet(vMins, -4, -4, 0);
+    VectorSet(vMaxs, 4, 4, 2);
+    CG_Trace(&trace, vStart, vMins, vMaxs, vEnd,
+             ent->currentState.number, MASK_PLAYERSOLID,
+             qtrue, qtrue, "PA Footsteps");
+    if (trace.fraction == 1.0f) {
+        return; /* airborne / no floor */
+    }
+    contents = CG_PointContents(trace.endpos, -1);
+    if (contents & MASK_WATER) {
+        alias = "FS_hard_water01";
+    } else {
+        switch (trace.surfaceFlags & MASK_SURF_TYPE) {
+        case SURF_FOLIAGE: case SURF_GRASS: alias = "FS_hard_foliage01"; break;
+        case SURF_SAND:    alias = "FS_hard_sand01"; break;
+        case SURF_PUDDLE:  alias = "FS_hard_puddle01"; break;
+        case SURF_GRAVEL:  alias = "FS_hard_gravel01"; break;
+        case SURF_MUD:     alias = "FS_hard_mud01"; break;
+        case SURF_DIRT:    alias = "FS_hard_dirt01"; break;
+        case SURF_ROCK:    alias = "FS_hard_stone01"; break;
+        case SURF_WOOD:    alias = "FS_hard_woodsolid01"; break;
+        case SURF_METAL:   alias = "FS_hard_metalsolid01"; break;
+        case SURF_CARPET:  alias = "FS_hard_carpet01"; break;
+        default:           alias = "FS_hard_dirt01"; break;
+        }
+    }
+    if (cg_debugFootsteps->integer) {
+        cgi.DPrintf("PA Footstep: ent %i %s\n",
+                    ent->currentState.number, alias);
+    }
+    commandManager.PlaySound(alias, trace.endpos, -1, 1.0f, -1, -1, 1);
+    if (random() < 0.3f) {
+        commandManager.PlaySound("snd_step_equipment01",
+                                 trace.endpos, -1, 1.0f, -1, -1, 1);
+    }
+}
+
 void CG_MeleeImpact(vec3_t vStart, vec3_t vEnd)
 {
     vec3_t  vMins, vMaxs;

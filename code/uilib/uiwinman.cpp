@@ -911,20 +911,25 @@ void UIWindowManager::BindKeyToCommand(str command, int key, int index, qboolean
                 bind->key2 = -1;
             } else {
                 uii.Key_SetBinding(bind->key1, "");
+                // Record the new primary in the cache too: without
+                // this GetKeyStringForCommand saw the stale key1
+                // unbound, dropped it, and the row showed "None"
+                // after a successful primary rebind (the bind
+                // itself was set and persisted).
+                bind->key1 = key;
             }
 
-            if (!command.length()) {
-                uii.Key_SetBinding(key, "");
-            } else {
-                uii.Key_SetBinding(key, command.c_str());
-            }
+            uii.Key_SetBinding(key, command.c_str());
         } else {
             if (bind->key2 == key) {
                 return;
             }
 
             if (bind->key1 == key) {
-                uii.Key_SetBinding(bind->key2, "");
+                // Already the primary key; pressing it for the
+                // alternate slot used to silently clear the
+                // alternate. Leave both slots alone.
+                return;
             } else {
                 uii.Key_SetBinding(bind->key2, "");
                 bind->key2 = key;

@@ -445,8 +445,11 @@ void UILayout::ProcessCommands(bool bFullLoad)
                      "43", "125", "584", "34");
             sendRect(m_currentcontainer->FindWidget("AlwaysRunBar"),
                      "43", "159", "584", "34");
+            // Height 448 = header + 27 rows at the authored 16px
+            // row height exactly; 458 left a clipped 28th row
+            // spilling over the Default strip.
             sendRect(m_currentcontainer->FindWidget("bindlist"),
-                     "43", "202", "584", "458");
+                     "43", "202", "584", "448");
             Com_Printf("UI: Controls page bars aligned, bindlist "
                        "stretched to panel\n");
         }
@@ -493,16 +496,29 @@ void UILayout::ProcessCommands(bool bFullLoad)
                 }
                 widget->ProcessEvent(ev);
             };
-            // Spacing (user, 2026-12-14): Resolution and below stay
-            // exactly where they are; move the retail upper rows
-            // (gamma/brightness/contrast/subtitles) up one 33px
-            // pitch into the empty calibration-box area, freeing
-            // space above Resolution. Their grey bars are authored
-            // in 1024x768 (y 426+, pitch 54) while text/sliders
-            // are 640x480, so re-centre each bar on its moved row
-            // (bar y = text y - 9, as Settings). Retail .inc
-            // untouched; instruction labels share the name
-            // "PopupText" and stay put.
+            // Spacing (user, 2026-12-15): Resolution and below stay
+            // exactly where they are; the whole upper block --
+            // calibration instructions, greyscale bar, and the
+            // gamma/brightness/contrast/subtitles rows -- moves up
+            // with even spacing. Retail authoring mixes scales:
+            // calibration_box and the grey bars are 1024x768
+            // (box y 173 h 217, bars y 426+ pitch 54) while text/
+            // sliders are 640x480 (instructions y 120-182, rows
+            // y 270+ pitch 33), and everything renders at one
+            // scale, so the box sat low with its greyscale strip
+            // (bottom ~20% of the FE_Box_03_Calibration texture)
+            // overlapping the Subtitles row, the instruction
+            // labels (w 100) clipped their text, and a huge empty
+            // box separated the instructions from Gamma. Now:
+            // instructions compact at the top of the panel and
+            // widened so the full text shows, the box shrunk to
+            // h 96 so its strip lands at y ~182-201 just above
+            // Gamma, and the four rows at an even 33px pitch
+            // (220/253/286/319) with each grey bar re-centred on
+            // its row (bar y = text y - 9, as Settings). Retail
+            // .inc untouched. The instruction labels all share
+            // the name "PopupText", so they are matched by title;
+            // the "Monitor Calibration" title stays in the header.
             {
                 static const struct {
                     const char *name;
@@ -511,22 +527,46 @@ void UILayout::ProcessCommands(bool bFullLoad)
                     const char *w;
                     const char *h;
                 } upper[] = {
-                    {"GammaBar", "43", "228", "584", "34"},
-                    {"GammaText", "45", "237", "100", "16"},
-                    {"GammaSlider", "273", "236", "100", "15"},
-                    {"BrightnessBar", "43", "261", "584", "34"},
-                    {"BrightnessBarText", "45", "270", "100", "16"},
-                    {"BrightnessSlider", "273", "270", "100", "15"},
-                    {"ContrastBar", "43", "294", "584", "34"},
-                    {"ContrastText", "45", "303", "100", "16"},
-                    {"ContrastSlider", "273", "304", "100", "15"},
-                    {"SubtitlesBar", "43", "329", "584", "34"},
-                    {"SubtitlesText", "45", "338", "100", "16"},
-                    {"SubtitlesBox", "262", "338", "118", "15"},
+                    {"calibration_box", "43", "108", "584", "96"},
+                    {"GammaBar", "43", "211", "584", "34"},
+                    {"GammaText", "45", "220", "100", "16"},
+                    {"GammaSlider", "273", "219", "100", "15"},
+                    {"BrightnessBar", "43", "244", "584", "34"},
+                    {"BrightnessBarText", "45", "253", "100", "16"},
+                    {"BrightnessSlider", "273", "253", "100", "15"},
+                    {"ContrastBar", "43", "277", "584", "34"},
+                    {"ContrastText", "45", "286", "100", "16"},
+                    {"ContrastSlider", "273", "287", "100", "15"},
+                    {"SubtitlesBar", "43", "310", "584", "34"},
+                    {"SubtitlesText", "45", "319", "100", "16"},
+                    {"SubtitlesBox", "262", "319", "118", "15"},
                 };
                 for (const auto &u : upper) {
                     send(m_currentcontainer->FindWidget(u.name), "rect",
                          {u.x, u.y, u.w, u.h});
+                }
+                static const struct {
+                    const char *title;
+                    const char *x;
+                    const char *y;
+                    const char *w;
+                } instructions[] = {
+                    {"Shell:AdjustGamma1", "45", "115", "560"},
+                    {"Shell:AdjustGamma2", "60", "129", "545"},
+                    {"Shell:AdjustBrightness", "45", "145", "560"},
+                    {"Shell:AdjustContrast", "45", "161", "560"},
+                };
+                for (UIWidget *wid = m_currentcontainer->getFirstChild();
+                     wid; wid = wid->getNextSibling()) {
+                    if (stricmp(wid->getName(), "PopupText")) {
+                        continue;
+                    }
+                    for (const auto &ins : instructions) {
+                        if (!stricmp(wid->getTitle(), ins.title)) {
+                            send(wid, "rect",
+                                 {ins.x, ins.y, ins.w, "16"});
+                        }
+                    }
                 }
             }
             auto addRow = [&](const char *name, const char *title,

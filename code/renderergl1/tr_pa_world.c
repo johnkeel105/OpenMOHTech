@@ -31,6 +31,8 @@ cvar_t *r_pa_cam;
    churn; set before map load, takes effect at bake. */
 static cvar_t *r_pa_bodies;
 static cvar_t *r_pa_shadows; /* GL1 projected shadows, default 1 */
+static cvar_t *r_pa_trigroups; /* per-group materials, default 1 */
+static cvar_t *r_pa_initialplacement; /* Model IP in bake, default 1 */
 /* DUKW by the pier bobbing (user memory 2026-12-14, authored):
    dukw_shell.hag idle/float_light = DUKW_shell_animFloat_light.gr2
    loop (13.27s, single point_root orientation track: roll up to
@@ -344,6 +346,38 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 		pa_numMatShaders++;
 	}
 	return shader;
+}
+
+/* Shader for one triangle group's MaterialBinding: shallow-copy
+   the mesh with the binding's resolved fields. */
+static shader_t *PA_GroupShader( const paGr2Mesh_t *mesh,
+		const paGr2TriGroup_t *group ) {
+	int bi = PA_Gr2_GroupBindingIndex( mesh, group );
+	paGr2Mesh_t copy;
+	const paGr2MaterialBinding_t *bind;
+	if ( bi <= 0 ) return PA_MeshShader( mesh );
+	bind = &mesh->materialBindings[bi];
+	copy = *mesh;
+	Q_strncpyz( copy.materialName, bind->name,
+		sizeof( copy.materialName ) );
+	Q_strncpyz( copy.diffuseTex, bind->diffuseTex,
+		sizeof( copy.diffuseTex ) );
+	Q_strncpyz( copy.lightmapTex, bind->lightmapTex,
+		sizeof( copy.lightmapTex ) );
+	Q_strncpyz( copy.metamaterial, bind->metamaterial,
+		sizeof( copy.metamaterial ) );
+	copy.alphaBlend = bind->alphaBlend;
+	copy.alphaTest = bind->alphaTest;
+	copy.alphaRef = bind->alphaRef;
+	copy.cullMode = bind->cullMode;
+	copy.fogEnable = bind->fogEnable;
+	copy.uvScroll[0] = bind->uvScroll[0];
+	copy.uvScroll[1] = bind->uvScroll[1];
+	copy.uvRotateSpeed = bind->uvRotateSpeed;
+	copy.throb = bind->throb;
+	memcpy( copy.throbColor, bind->throbColor,
+		sizeof( copy.throbColor ) );
+	return PA_MeshShader( &copy );
 }
 
 static void PA_GrowSurfs( void ) {
@@ -1253,7 +1287,9 @@ static void PA_ModelTint( const char *model, byte color[4] ) {
 static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 						const float m[16], const byte color[4],
 						shader_t *meshShader,
-						vec3_t instMin, vec3_t instMax ) {
+						vec3_t instMin, vec3_t instMax,
+						int triFirst, int triCount,
+						qboolean shadowCandidate ) {
 	int *remap;
 	int numChunks = 0;
 	int tri, i;
@@ -1276,7 +1312,14 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 		remap[i] = -1;
 	}
 
-	for ( tri = 0; tri + 2 < mesh->numIndices; tri += 3 ) {
+	{
+		int triEnd = mesh->numIndices;
+		if ( triCount >= 0 ) {
+			triEnd = ( triFirst + triCount ) * 3;
+			if ( triEnd > mesh->numIndices )
+				triEnd = mesh->numIndices;
+		}
+		for ( tri = triFirst * 3; tri + 2 < triEnd; tri += 3 ) {
 		unsigned int idx[3];
 		int need = 0;
 		idx[0] = mesh->indices[tri];
@@ -1469,6 +1512,7 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 			indexes[chunkIndexes++] = remap[vi];
 		}
 	}
+	}
 	if ( chunkIndexes >= 3 ) {
 		/* final partial chunk: same flush via recursion-free copy */
 		srfTriangles_t *surf;
@@ -1513,7 +1557,7 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 	ri.Free( remap );
 	ri.Free( verts );
 	ri.Free( indexes );
-	if ( inst && meshMax[0] > meshMin[0] ) {
+	if ( shadowCandidate && inst && meshMax[0] > meshMin[0] ) {
 		PA_ShadowCandidate( inst, mesh, m, meshMin, meshMax );
 	}
 	return numChunks;
@@ -2538,6 +2582,54 @@ static void PA_WaterFrame( void ) {
 	}
 }
 
+/* Bake a mesh honouring triangle groups (per-group material)
+   and the bound Model's InitialPlacement.  Toggles:
+   r_pa_trigroups 0 = one material for the whole mesh,
+   r_pa_initialplacement 0 = file-space bake (pre-2026-12-15). */
+static int PA_BakeMeshGroups( const paWldInstance_t *inst,
+		const paGr2Model_t *model, const paGr2Mesh_t *mesh,
+		const float mIn[16], const byte color[4],
+		vec3_t instMin, vec3_t instMax ) {
+	float m[16];
+	int chunks = 0, gi;
+	memcpy( m, mIn, sizeof( m ) );
+	if ( !r_pa_initialplacement || r_pa_initialplacement->integer ) {
+		float ip[12];
+		if ( PA_Gr2_MeshPlacementMatrix( model, mesh, ip ) ) {
+			float ip16[16], out[16];
+			int r, c, k;
+			memset( ip16, 0, sizeof( ip16 ) );
+			for ( r = 0; r < 3; r++ )
+				for ( c = 0; c < 3; c++ )
+					ip16[c*4+r] = ip[r*4+c];
+			ip16[12] = ip[3]; ip16[13] = ip[7];
+			ip16[14] = ip[11]; ip16[15] = 1.0f;
+			for ( c = 0; c < 4; c++ )
+				for ( r = 0; r < 4; r++ ) {
+					float sum = 0.0f;
+					for ( k = 0; k < 4; k++ )
+						sum += m[k*4+r] * ip16[c*4+k];
+					out[c*4+r] = sum;
+				}
+			memcpy( m, out, sizeof( m ) );
+		}
+	}
+	if ( mesh->numGroups <= 1 || !mesh->groups ||
+			( r_pa_trigroups && !r_pa_trigroups->integer ) ) {
+		return PA_BakeMesh( inst, mesh, m, color,
+			PA_MeshShader( mesh ), instMin, instMax,
+			0, -1, qtrue );
+	}
+	for ( gi = 0; gi < mesh->numGroups; gi++ ) {
+		const paGr2TriGroup_t *gr = &mesh->groups[gi];
+		if ( gr->triCount <= 0 ) continue;
+		chunks += PA_BakeMesh( inst, mesh, m, color,
+			PA_GroupShader( mesh, gr ), instMin, instMax,
+			gr->triFirst, gr->triCount, gi == 0 );
+	}
+	return chunks;
+}
+
 /* Skybox (5 card meshes E/N/S/W/Top), baked scaled around the
    scene.  Not a .wld instance: worldspawn names it exactly
    ("sky_model" "models\SkyBoxes\airfield_skybox1.gr2" on MP maps,
@@ -2606,8 +2698,8 @@ static void PA_BakeSkybox( const char *mapName ) {
 				PA_MeshFiltered( mesh->name, &isCol, &isLod ) ) {
 			continue;
 		}
-		chunks += PA_BakeMesh( NULL, mesh, m, color,
-			PA_MeshShader( mesh ), instMin, instMax );
+		chunks += PA_BakeMeshGroups( NULL, model, mesh, m, color,
+			instMin, instMax );
 	}
 	pa_fullbright = qfalse;
 	ri.Printf( PRINT_ALL, "PA_World: skybox %s meshes=%i chunks=%i "
@@ -2809,6 +2901,13 @@ void R_InitPAWorld( const char *mapName ) {
 	}
 	if ( !r_pa_shadows ) {
 		r_pa_shadows = ri.Cvar_Get( "r_pa_shadows", "1", 0 );
+	}
+	if ( !r_pa_trigroups ) {
+		r_pa_trigroups = ri.Cvar_Get( "r_pa_trigroups", "1", 0 );
+	}
+	if ( !r_pa_initialplacement ) {
+		r_pa_initialplacement = ri.Cvar_Get(
+			"r_pa_initialplacement", "1", 0 );
 	}
 	pa_shadowCount = 0;
 	pa_shadowDropped = 0;
@@ -3028,9 +3127,8 @@ void R_InitPAWorld( const char *mapName ) {
 			}
 			{
 				int surfsBefore = pa_numSurfs;
-				chunks += PA_BakeMesh( inst, mesh, m, color,
-					PA_MeshShader( mesh ), instMin,
-					instMax );
+				chunks += PA_BakeMeshGroups( inst, model, mesh,
+					m, color, instMin, instMax );
 				if ( Q_stristr( inst->model, "_surf" ) ) {
 					int s;
 					for ( s = surfsBefore;
@@ -3856,9 +3954,25 @@ static int PA_AmbBuildModel( const paGr2Model_t *model,
 		     PA_MeshFiltered( mesh->name, &isCol, &isLod ) ) {
 			continue;
 		}
-		shader = PA_MeshShader( mesh );
-		for ( tri = 0; tri + 2 < mesh->numIndices && num < maxSurfs; ) {
-			int chunkTris = ( mesh->numIndices - tri ) / 3;
+		/* triangle groups: one shader per group range;
+		   single-group meshes take the whole range */
+		{
+		int gi, numGroups = ( mesh->numGroups > 1 && mesh->groups &&
+			( !r_pa_trigroups || r_pa_trigroups->integer ) ) ?
+			mesh->numGroups : 1;
+		for ( gi = 0; gi < numGroups && num < maxSurfs; gi++ ) {
+		int triStart = 0, triEnd = mesh->numIndices;
+		if ( numGroups > 1 ) {
+			triStart = mesh->groups[gi].triFirst * 3;
+			triEnd = triStart + mesh->groups[gi].triCount * 3;
+			if ( triEnd > mesh->numIndices )
+				triEnd = mesh->numIndices;
+			shader = PA_GroupShader( mesh, &mesh->groups[gi] );
+		} else {
+			shader = PA_MeshShader( mesh );
+		}
+		for ( tri = triStart; tri + 2 < triEnd && num < maxSurfs; ) {
+			int chunkTris = ( triEnd - tri ) / 3;
 			paAmbSurf_t *as;
 			int t, k;
 			if ( chunkTris > 512 ) chunkTris = 512;
@@ -3932,6 +4046,8 @@ static int PA_AmbBuildModel( const paGr2Model_t *model,
 			}
 			tri += chunkTris * 3;
 			num++;
+		}
+		}
 		}
 		ri.Printf( PRINT_ALL,
 			"PA_ShellAmb: plane mesh %s verts=%i tris=%i "
@@ -5502,15 +5618,70 @@ static const char *pa_bodyAnimNames[4] = {
 static const paGr2Anim_t *pa_bodyAnims[4];
 static qboolean pa_bodyAnimsInit;
 static cvar_t *r_pa_bodyanim, *r_pa_bodyanim_force;
+static cvar_t *r_pa_bodyblend;
+static cvar_t *r_pa_rootmotion, *r_pa_animevents;
+/* Retail partitions (include.hag upper_body + complement),
+   one mask pair per team submodel (body/head/helmet). */
+static paGr2TrackMask_t *pa_bodyUpperMask[2][3];
+static paGr2TrackMask_t *pa_bodyLowerMask[2][3];
 typedef struct {
 	vec3_t lastOrigin;
 	int lastMs;
 	int deadSinceMs;
 	int fireSinceMs;
+	int fireEndMs;
 	qboolean wasDead, wasFiring, seen;
 	float speed;
 	int state;
+	int locoState;		/* idle/run under the fire partition */
+	int prevLocoState;
+	int locoBlendStartMs;
+	float prevLocoTime;	/* frozen (player_transitions.hat) */
+	int prevState;
+	int blendStartMs;
+	float prevAnimTime;	/* frozen */
+	float frameDt;
+	float runPhase;		/* root-motion-matched run clock */
+	float prevEventTime;	/* last loco anim time dispatched */
+	int prevEventAnim;
+	int stepCount;		/* autosteps dispatched */
 } paBodyEntState_t;
+/* Layer spec before per-model mask resolution:
+   maskKind 0 identity, 1 upper_body, 2 lower (complement). */
+typedef struct {
+	const paGr2Anim_t *anim;
+	float time;
+	qboolean loop;
+	float weight;
+	int maskKind;
+} paBodyLayerSpec_t;
+static paBodyTeam_t pa_bodyTeam[2];
+static void PA_BodyComputeMats( int team,
+		const paGr2Model_t *model,
+		const paBodyLayerSpec_t *specs, int numSpecs,
+		float *mats ) {
+	paGr2AnimLayer_t layers[8];
+	int i, part = -1;
+	if ( numSpecs > 8 ) numSpecs = 8;
+	for ( i = 0; i < 3; i++ ) {
+		if ( pa_bodyTeam[team].models[i] == model ) part = i;
+	}
+	for ( i = 0; i < numSpecs; i++ ) {
+		layers[i].anim = specs[i].anim;
+		layers[i].time = specs[i].time;
+		layers[i].loop = specs[i].loop;
+		layers[i].weight = specs[i].weight;
+		layers[i].mask = NULL;
+		layers[i].accumulate = qfalse; /* entity origin moves */
+		if ( part >= 0 && specs[i].maskKind == 1 ) {
+			layers[i].mask = pa_bodyUpperMask[team][part];
+		} else if ( part >= 0 && specs[i].maskKind == 2 ) {
+			layers[i].mask = pa_bodyLowerMask[team][part];
+		}
+	}
+	PA_Gr2_ComputeBoneMatricesBlended( model, layers, numSpecs,
+		NULL, 0, mats );
+}
 static paBodyEntState_t pa_bodyEnt[1024];
 static paBodyTeam_t pa_bodyTeam[2];
 static paAmbSurf_t pa_bodyPool[2][PA_BODY_POOL][PA_BODY_MAX_SURFS];
@@ -5637,6 +5808,30 @@ static paBodyTeam_t *PA_BodyLoad( int team ) {
 			}
 		}
 	}
+	for ( part = 0; part < 3; part++ ) {
+		if ( !pa_bodyUpperMask[team][part] &&
+				bt->models[part] ) {
+			int found = 0;
+			pa_bodyUpperMask[team][part] =
+				PA_Gr2_NewPlayerPartitionMask(
+					bt->models[part],
+					PA_GR2_PARTITION_UPPER_BODY,
+					&found );
+			pa_bodyLowerMask[team][part] =
+				PA_Gr2_NewPlayerPartitionMask(
+					bt->models[part],
+					PA_GR2_PARTITION_UPPER_BODY,
+					NULL );
+			if ( pa_bodyLowerMask[team][part] ) {
+				PA_Gr2_InvertTrackMask(
+					pa_bodyLowerMask[team][part] );
+			}
+			ri.Printf( PRINT_ALL,
+				"PA_BodyAnim: team %i part %i "
+				"upper_body partition %i bones\n",
+				team, part, found );
+		}
+	}
 	if ( !pa_bodyAnimsInit ) {
 		int ai;
 		pa_bodyAnimsInit = qtrue;
@@ -5667,6 +5862,12 @@ static void PA_PlayerBodiesFrame( void ) {
 		r_pa_bodyanim = ri.Cvar_Get( "r_pa_bodyanim", "1", 0 );
 		r_pa_bodyanim_force = ri.Cvar_Get(
 			"r_pa_bodyanim_force", "-1", 0 );
+		r_pa_bodyblend = ri.Cvar_Get( "r_pa_bodyblend",
+			"1", 0 );
+		r_pa_rootmotion = ri.Cvar_Get( "r_pa_rootmotion",
+			"1", 0 );
+		r_pa_animevents = ri.Cvar_Get( "r_pa_animevents",
+			"0", 0 );
 		r_pa_tpweapon = ri.Cvar_Get( "r_pa_tpweapon",
 			"1", 0 );
 	}
@@ -5683,12 +5884,13 @@ static void PA_PlayerBodiesFrame( void ) {
 		paBodyEntState_t *es;
 		vec3_t fwd, left, up = { 0, 0, 1 }, origin;
 		vec3_t gunOrigin, gunAxis[3];
-		float yaw, animTime;
+		float yaw;
+		paBodyLayerSpec_t specs[8];
+		int numSpecs = 0;
 		int team, dead, firing, si, v, ch, state, force;
 		int widx, tpSlot;
 		qboolean haveGun = qfalse;
-		qboolean loop, animated;
-		const paGr2Anim_t *anim;
+		qboolean animated;
 		const paGr2Model_t *matsModel = NULL;
 		int headBone = -1;
 		if ( e->reType != RT_PORTALSURFACE ||
@@ -5710,6 +5912,16 @@ static void PA_PlayerBodiesFrame( void ) {
 		if ( !es->seen ) {
 			es->seen = qtrue;
 			es->state = PA_ANIM_IDLE;
+			es->locoState = PA_ANIM_IDLE;
+			es->prevLocoState = PA_ANIM_IDLE;
+			es->prevState = PA_ANIM_IDLE;
+			es->locoBlendStartMs = now - 1000;
+			es->blendStartMs = now - 1000;
+			es->fireEndMs = now - 1000;
+			es->runPhase = ( e->entityNumber & 15 ) * 0.37f;
+			es->prevEventTime = -1.0f;
+			es->prevEventAnim = -1;
+			es->stepCount = 0;
 			VectorCopy( e->origin, es->lastOrigin );
 			es->lastMs = now;
 		}
@@ -5720,7 +5932,13 @@ static void PA_PlayerBodiesFrame( void ) {
 		if ( firing && !es->wasFiring ) {
 			es->fireSinceMs = now;
 		}
+		if ( !firing && es->wasFiring ) {
+			es->fireEndMs = now;
+		}
 		es->wasFiring = firing ? qtrue : qfalse;
+		es->frameDt = ( now > es->lastMs &&
+			now - es->lastMs < 1000 ) ?
+			( now - es->lastMs ) * 0.001f : 0.0f;
 		if ( now > es->lastMs && now - es->lastMs < 1000 ) {
 			vec3_t delta;
 			float dt = ( now - es->lastMs ) * 0.001f;
@@ -5734,52 +5952,319 @@ static void PA_PlayerBodiesFrame( void ) {
 		}
 		VectorCopy( e->origin, es->lastOrigin );
 		es->lastMs = now;
-		if ( dead ) {
-			state = PA_ANIM_DEATH;
-		} else if ( firing ) {
-			state = PA_ANIM_FIRE;
-		} else if ( es->speed > 50.0f ) {
-			state = PA_ANIM_RUN;
-		} else if ( es->speed < 30.0f ) {
-			state = PA_ANIM_IDLE;
-		} else {
-			state = ( es->state == PA_ANIM_RUN ) ?
-				PA_ANIM_RUN : PA_ANIM_IDLE;
-		}
-		force = r_pa_bodyanim_force->integer;
-		if ( force >= 0 && force <= 3 ) {
-			state = force;
-		}
-		if ( state != es->state ) {
-			ri.Printf( PRINT_ALL,
-				"PA_BodyAnim: ent %i team %i %s -> %s "
-				"speed %.0f dead %i firing %i\n",
-				e->entityNumber, team,
-				pa_bodyAnimNames[es->state],
-				pa_bodyAnimNames[state], es->speed, dead,
-				firing );
-			es->state = state;
-		}
-		anim = pa_bodyAnimsInit ? pa_bodyAnims[state] : NULL;
-		animated = ( r_pa_bodyanim->integer && anim &&
-			!anim->failed ) ? qtrue : qfalse;
-		loop = ( state != PA_ANIM_DEATH ) ? qtrue : qfalse;
-		if ( state == PA_ANIM_DEATH && force != PA_ANIM_DEATH ) {
-			animTime = ( now - es->deadSinceMs ) * 0.001f;
-		} else if ( state == PA_ANIM_DEATH ) {
-			/* forced death loops for screenshot harness */
-			loop = qtrue;
-			animTime = now * 0.001f;
-		} else if ( state == PA_ANIM_FIRE &&
-				force != PA_ANIM_FIRE ) {
-			/* from the firing flag's rising edge; loop=qtrue
-			   (set above) keeps auto fire cycling while the
-			   server holds the flag, single shots play once
-			   because the flag drops after 0.367s */
-			animTime = ( now - es->fireSinceMs ) * 0.001f;
-		} else {
-			animTime = now * 0.001f +
-				( e->entityNumber & 15 ) * 0.37f;
+		/* Locomotion (idle/run) is the lower-body base;
+		   firing is an upper_body partition overlay, per
+		   include.hag.  State changes cross-blend frozen
+		   over 0.2s (player_transitions.hat default).
+		   r_pa_bodyblend 0 = old hard-switch single anim. */
+		{
+			int loco;
+			float phase = ( e->entityNumber & 15 ) * 0.37f;
+			float locoTime = now * 0.001f + phase;
+			qboolean blend = ( r_pa_bodyblend &&
+				r_pa_bodyblend->integer ) ? qtrue : qfalse;
+			if ( es->speed > 50.0f ) {
+				loco = PA_ANIM_RUN;
+			} else if ( es->speed < 30.0f ) {
+				loco = PA_ANIM_IDLE;
+			} else {
+				loco = es->locoState;
+			}
+			/* Root motion: advance the run clock at
+			   entity speed / authored cycle speed
+			   (LoopTranslation/duration, ~246 u/s) so
+			   feet match ground travel instead of
+			   wall-clock sliding.  r_pa_rootmotion 0
+			   restores wall-clock phase. */
+			if ( loco == PA_ANIM_RUN &&
+					r_pa_rootmotion &&
+					r_pa_rootmotion->integer &&
+					pa_bodyAnimsInit &&
+					pa_bodyAnims[PA_ANIM_RUN] ) {
+				float rootSpeed = PA_Gr2_AnimRootSpeed(
+					pa_bodyAnims[PA_ANIM_RUN] );
+				if ( rootSpeed > 1.0f ) {
+					float ratio = es->speed /
+						rootSpeed;
+					if ( ratio < 0.4f ) ratio = 0.4f;
+					if ( ratio > 1.8f ) ratio = 1.8f;
+					es->runPhase +=
+						es->frameDt * ratio;
+				} else {
+					es->runPhase += es->frameDt;
+				}
+				locoTime = es->runPhase;
+			}
+			if ( loco != es->locoState ) {
+				es->prevLocoState = es->locoState;
+				es->prevLocoTime = locoTime;
+				es->locoBlendStartMs = now;
+				es->locoState = loco;
+				es->prevEventAnim = -1;
+			}
+			/* Animation events: Granny text events
+			   (none in PA retail data) plus the .hag
+			   autosteps_run footfalls at half-cycle
+			   boundaries.  Renderer has no sound
+			   access, so dispatch is counted and
+			   optionally logged (r_pa_animevents 1)
+			   for a future cgame sound hook. */
+			if ( pa_bodyAnimsInit &&
+					pa_bodyAnims[loco] &&
+					!pa_bodyAnims[loco]->failed &&
+					es->prevEventAnim == loco &&
+					es->prevEventTime >= 0.0f &&
+					locoTime > es->prevEventTime &&
+					locoTime - es->prevEventTime <
+						2.0f ) {
+				paGr2TextEvent_t evs[8];
+				int nEv = PA_Gr2_AnimEventsBetween(
+					pa_bodyAnims[loco],
+					es->prevEventTime, locoTime,
+					qtrue, evs, 8 );
+				int ei;
+				for ( ei = 0; ei < nEv && ei < 8;
+						ei++ ) {
+					if ( r_pa_animevents &&
+						r_pa_animevents->
+							integer ) {
+						ri.Printf( PRINT_ALL,
+						"PA_BodyAnimEvent: ent %i"
+						" %s %s\n",
+						e->entityNumber,
+						evs[ei].trackName,
+						evs[ei].text );
+					}
+				}
+				if ( loco == PA_ANIM_RUN &&
+						pa_bodyAnims[loco]->
+							duration > 0.0f ) {
+					float half = pa_bodyAnims[loco]->
+						duration * 0.5f;
+					int steps = (int)( locoTime /
+						half ) -
+						(int)( es->
+						prevEventTime / half );
+					if ( steps > 0 && steps < 8 ) {
+						es->stepCount += steps;
+						if ( r_pa_animevents &&
+							r_pa_animevents->
+								integer ) {
+							ri.Printf(
+							PRINT_ALL,
+							"PA_BodyAnimEvent:"
+							" ent %i"
+							" autostep %i"
+							" speed %.0f\n",
+							e->entityNumber,
+							es->stepCount,
+							es->speed );
+						}
+					}
+				}
+			}
+			es->prevEventAnim = loco;
+			es->prevEventTime = locoTime;
+			if ( dead ) {
+				state = PA_ANIM_DEATH;
+			} else if ( firing ) {
+				state = PA_ANIM_FIRE;
+			} else {
+				state = loco;
+			}
+			force = r_pa_bodyanim_force->integer;
+			if ( force >= 0 && force <= 3 ) {
+				state = force;
+			}
+			if ( state != es->state ) {
+				ri.Printf( PRINT_ALL,
+					"PA_BodyAnim: ent %i team %i "
+					"%s -> %s speed %.0f dead %i "
+					"firing %i\n",
+					e->entityNumber, team,
+					pa_bodyAnimNames[es->state],
+					pa_bodyAnimNames[state],
+					es->speed, dead, firing );
+				es->prevState = es->state;
+				es->prevAnimTime = locoTime;
+				es->blendStartMs = now;
+				es->state = state;
+			}
+			animated = qfalse;
+			if ( r_pa_bodyanim->integer &&
+					pa_bodyAnimsInit ) {
+				float bf = 1.0f;
+				if ( blend && now - es->blendStartMs <
+						200 ) {
+					bf = ( now -
+						es->blendStartMs ) /
+						200.0f;
+					bf = bf * bf * ( 3.0f -
+						2.0f * bf );
+				}
+				if ( !blend || dead ||
+						force >= 0 ) {
+					float atime;
+					qboolean aloop = qtrue;
+					if ( state == PA_ANIM_DEATH &&
+							force !=
+							PA_ANIM_DEATH ) {
+						atime = ( now -
+							es->deadSinceMs )
+							* 0.001f;
+						aloop = qfalse;
+					} else if ( state ==
+							PA_ANIM_FIRE &&
+							force !=
+							PA_ANIM_FIRE ) {
+						atime = ( now -
+							es->fireSinceMs )
+							* 0.001f;
+					} else {
+						atime = locoTime;
+					}
+					if ( blend && bf < 1.0f &&
+							es->prevState !=
+							state &&
+							pa_bodyAnims[
+							es->prevState] &&
+							!pa_bodyAnims[
+							es->prevState]->
+							failed ) {
+						specs[numSpecs].anim =
+							pa_bodyAnims[
+							es->prevState];
+						specs[numSpecs].time =
+							es->prevAnimTime;
+						specs[numSpecs].loop =
+							qfalse;
+						specs[numSpecs].weight =
+							1.0f - bf;
+						specs[numSpecs].maskKind =
+							0;
+						numSpecs++;
+					}
+					specs[numSpecs].anim =
+						pa_bodyAnims[state];
+					specs[numSpecs].time = atime;
+					specs[numSpecs].loop = aloop;
+					specs[numSpecs].weight = bf;
+					specs[numSpecs].maskKind = 0;
+					numSpecs++;
+				} else {
+					/* loco base (+ frozen
+					   cross-fade), fire upper */
+					float lf = 1.0f, ff = 0.0f;
+					float fireTime = 0.0f;
+					int baseSpecs, bi;
+					if ( now - es->locoBlendStartMs
+							< 200 ) {
+						lf = ( now -
+							es->locoBlendStartMs )
+							/ 200.0f;
+						lf = lf * lf * ( 3.0f -
+							2.0f * lf );
+					}
+					if ( firing ) {
+						ff = ( now -
+							es->fireSinceMs )
+							/ 200.0f;
+						if ( ff > 1.0f ) {
+							ff = 1.0f;
+						}
+						fireTime = ( now -
+							es->fireSinceMs )
+							* 0.001f;
+					} else if ( now - es->fireEndMs
+							< 200 &&
+							es->fireEndMs >
+							es->fireSinceMs ) {
+						ff = 1.0f - ( now -
+							es->fireEndMs ) /
+							200.0f;
+						fireTime = ( es->fireEndMs -
+							es->fireSinceMs )
+							* 0.001f;
+					}
+					if ( ff < 0.0f ) ff = 0.0f;
+					if ( lf < 1.0f &&
+							es->prevLocoState !=
+							loco ) {
+						specs[numSpecs].anim =
+							pa_bodyAnims[
+							es->prevLocoState];
+						specs[numSpecs].time =
+							es->prevLocoTime;
+						specs[numSpecs].loop =
+							qfalse;
+						specs[numSpecs].weight =
+							1.0f - lf;
+						specs[numSpecs].maskKind =
+							ff > 0.0f ? 2 : 0;
+						numSpecs++;
+					}
+					specs[numSpecs].anim =
+						pa_bodyAnims[loco];
+					specs[numSpecs].time = locoTime;
+					specs[numSpecs].loop = qtrue;
+					specs[numSpecs].weight = lf;
+					specs[numSpecs].maskKind =
+						ff > 0.0f ? 2 : 0;
+					numSpecs++;
+					baseSpecs = numSpecs;
+					if ( ff > 0.0f &&
+							pa_bodyAnims[
+							PA_ANIM_FIRE] &&
+							!pa_bodyAnims[
+							PA_ANIM_FIRE]->
+							failed ) {
+						/* upper: loco fades
+						   out as fire fades in */
+						if ( ff < 1.0f ) {
+							for ( bi = 0;
+								bi <
+								baseSpecs;
+								bi++ ) {
+								specs[
+								numSpecs]
+								= specs[bi];
+								specs[
+								numSpecs]
+								.weight *=
+								1.0f - ff;
+								specs[
+								numSpecs]
+								.maskKind
+								= 1;
+								numSpecs++;
+							}
+						}
+						specs[numSpecs].anim =
+							pa_bodyAnims[
+							PA_ANIM_FIRE];
+						specs[numSpecs].time =
+							fireTime;
+						specs[numSpecs].loop =
+							qtrue;
+						specs[numSpecs].weight = ff;
+						specs[numSpecs].maskKind = 1;
+						numSpecs++;
+					}
+				}
+				{
+					int si2;
+					for ( si2 = 0; si2 < numSpecs;
+							si2++ ) {
+						if ( specs[si2].anim &&
+							!specs[si2].anim->
+							failed &&
+							specs[si2].weight >
+							0.0f ) {
+							animated = qtrue;
+						}
+					}
+				}
+			}
 		}
 		/* yaw only: body stays upright while aiming */
 		yaw = atan2f( e->axis[0][1], e->axis[0][0] );
@@ -5826,9 +6311,8 @@ static void PA_PlayerBodiesFrame( void ) {
 				int a, r2;
 				if ( animated ) {
 					const float *m;
-					PA_Gr2_ComputeBoneMatrices( bm,
-						anim, animTime, loop,
-						mats );
+					PA_BodyComputeMats( team, bm,
+						specs, numSpecs, mats );
 					matsModel = bm;
 					m = &mats[pa_bodyGunBone[team]
 						* 12];
@@ -5875,9 +6359,9 @@ static void PA_PlayerBodiesFrame( void ) {
 			if ( animated && as->skinModel &&
 					as->skinModel != matsModel &&
 					as->skinModel->numBones <= 1024 ) {
-				PA_Gr2_ComputeBoneMatrices(
-					as->skinModel, anim, animTime,
-					loop, mats );
+				PA_BodyComputeMats( team,
+					as->skinModel, specs, numSpecs,
+					mats );
 				matsModel = as->skinModel;
 				headBone = -1;
 				{

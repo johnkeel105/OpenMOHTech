@@ -1042,6 +1042,43 @@ static qboolean CG_PA_PlayerBodyMarker(centity_t *cent, qboolean bThirdPerson)
     if (s1->eType != ET_PLAYER) {
         return qfalse;
     }
+    /* Audible footfalls: distance-based at half the authored
+       run cycle (163.9u LoopTranslation / 2 = ~82u), matching
+       the renderer's root-motion autostep dispatch.  Runs for
+       own player too (first-person steps); dead/spectator/
+       unteamed entities reset.  No other footstep path is
+       audible on PA (pmove events commented out, AA
+       snd_step_* aliases absent from PA ubersound). */
+    {
+        static vec3_t paStepLast[1024];
+        static float  paStepAccum[1024];
+        static int    paStepSeen[1024];
+        int idx = s1->number & 1023;
+        if ((s1->eFlags & EF_DEAD) || !(s1->eFlags & EF_ANY_TEAM)) {
+            paStepSeen[idx] = 0;
+            paStepAccum[idx] = 0;
+        } else if (!paStepSeen[idx]) {
+            paStepSeen[idx] = 1;
+            paStepAccum[idx] = 0;
+            VectorCopy(cent->lerpOrigin, paStepLast[idx]);
+        } else {
+            vec3_t delta;
+            float dist;
+            VectorSubtract(cent->lerpOrigin, paStepLast[idx], delta);
+            delta[2] = 0;
+            dist = VectorLength(delta);
+            VectorCopy(cent->lerpOrigin, paStepLast[idx]);
+            if (dist < 200.0f) { /* not a teleport/respawn */
+                paStepAccum[idx] += dist;
+                while (paStepAccum[idx] >= 82.0f) {
+                    paStepAccum[idx] -= 82.0f;
+                    CG_PA_Footstep(cent);
+                }
+            } else {
+                paStepAccum[idx] = 0;
+            }
+        }
+    }
     if (s1->number == cg.snap->ps.clientNum && !bThirdPerson) {
         return qfalse; /* own body: viewmodel only */
     }

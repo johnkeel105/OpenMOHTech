@@ -62,6 +62,26 @@ static vec3_t          flesh_impact_pos[MAX_IMPACTS];
 static vec3_t          flesh_impact_norm[MAX_IMPACTS];
 static int             flesh_impact_large[MAX_IMPACTS];
 
+
+/* Pacific Assault bullet-impact aliases are bh_large_<surface>01 /
+   bh_small_<surface>01 (ubersound, bullet_impacts channel); the
+   inherited AA snd_bh_<surface> names do not exist in PA data, so
+   impacts were silent on every PA map. Detect PA data by alias
+   existence (cached per map) so AA impacts are untouched. */
+static qboolean CG_PA_BulletImpacts(void)
+{
+    static char     cached_map[MAX_QPATH];
+    static qboolean cached_pa = qfalse;
+
+    if (Q_stricmp(cached_map, cgs.mapname)) {
+        AliasListNode_t *node = NULL;
+
+        Q_strncpyz(cached_map, cgs.mapname, sizeof(cached_map));
+        cached_pa = cgi.Alias_FindRandom("bh_large_dirt", &node) != NULL;
+    }
+    return cached_pa;
+}
+
 void CG_MakeBulletHoleSound(const vec3_t i_vPos, const vec3_t i_vNorm, int iLarge, trace_t *pPreTrace)
 {
     int     iSurfType;
@@ -95,14 +115,23 @@ void CG_MakeBulletHoleSound(const vec3_t i_vPos, const vec3_t i_vNorm, int iLarg
     }
 
     VectorAdd(trace.endpos, trace.plane.normal, vFrom);
-    sSoundName = "snd_bh_";
+    if (CG_PA_BulletImpacts()) {
+        // PA terrain carries no AA surface type; retail impact
+        // default there is dirt, not stone.
+        if (!iSurfType) {
+            iSurfType = SURF_DIRT;
+        }
+        sSoundName = iLarge ? "bh_large_" : "bh_small_";
+    } else {
+        sSoundName = "snd_bh_";
+    }
 
     switch (iSurfType) {
     case SURF_FOLIAGE:
-        sSoundName += "foliage";
+        sSoundName += CG_PA_BulletImpacts() ? "foliage_Sparse" : "foliage";
         break;
     case SURF_SNOW:
-        sSoundName += "snow";
+        sSoundName += CG_PA_BulletImpacts() ? "carpet" : "snow";
         break;
     case SURF_CARPET:
         sSoundName += "carpet";
@@ -111,10 +140,10 @@ void CG_MakeBulletHoleSound(const vec3_t i_vPos, const vec3_t i_vNorm, int iLarg
         sSoundName += "sand";
         break;
     case SURF_PUDDLE:
-        sSoundName += "puddle";
+        sSoundName += CG_PA_BulletImpacts() ? "water" : "puddle";
         break;
     case SURF_GLASS:
-        sSoundName += "glass";
+        sSoundName += CG_PA_BulletImpacts() ? "on_glass_crack" : "glass";
         break;
     case SURF_GRAVEL:
         sSoundName += "gravel";
@@ -126,22 +155,22 @@ void CG_MakeBulletHoleSound(const vec3_t i_vPos, const vec3_t i_vNorm, int iLarg
         sSoundName += "dirt";
         break;
     case SURF_GRILL:
-        sSoundName += "grill";
+        sSoundName += CG_PA_BulletImpacts() ? "metalhollow" : "grill";
         break;
     case SURF_GRASS:
-        sSoundName += "grass";
+        sSoundName += CG_PA_BulletImpacts() ? "foliage_Sparse" : "grass";
         break;
     case SURF_ROCK:
         sSoundName += "stone";
         break;
     case SURF_PAPER:
-        sSoundName += "paper";
+        sSoundName += CG_PA_BulletImpacts() ? "carpet" : "paper";
         break;
     case SURF_WOOD:
-        sSoundName += "wood";
+        sSoundName += CG_PA_BulletImpacts() ? "woodsolid" : "wood";
         break;
     case SURF_METAL:
-        sSoundName += "metal";
+        sSoundName += CG_PA_BulletImpacts() ? "metalsolid" : "metal";
         break;
     default:
         sSoundName += "stone";
@@ -162,18 +191,18 @@ static void CG_MakeBulletHoleType(
 )
 {
     if (bMakeSound) {
-        str   sBulletHole = "snd_bh_";
+        str   sBulletHole = CG_PA_BulletImpacts() ? (iLarge ? "bh_large_" : "bh_small_") : "snd_bh_";
         float fVolume;
 
         switch (iEffectNum) {
         case SFX_BHIT_PAPER_LITE:
-            sBulletHole += "paper";
+            sBulletHole += CG_PA_BulletImpacts() ? "carpet" : "paper";
             break;
         case SFX_BHIT_WOOD_LITE:
-            sBulletHole += "wood";
+            sBulletHole += CG_PA_BulletImpacts() ? "woodsolid" : "wood";
             break;
         case SFX_BHIT_METAL_LITE:
-            sBulletHole += "metal";
+            sBulletHole += CG_PA_BulletImpacts() ? "metalsolid" : "metal";
             break;
         case SFX_BHIT_STONE_LITE:
             sBulletHole += "stone";
@@ -182,19 +211,19 @@ static void CG_MakeBulletHoleType(
             sBulletHole += "dirt";
             break;
         case SFX_BHIT_GRILL_LITE:
-            sBulletHole += "grill";
+            sBulletHole += CG_PA_BulletImpacts() ? "metalhollow" : "grill";
             break;
         case SFX_BHIT_GRASS_LITE:
-            sBulletHole += "grass";
+            sBulletHole += CG_PA_BulletImpacts() ? "foliage_Sparse" : "grass";
             break;
         case SFX_BHIT_MUD_LITE:
             sBulletHole += "mud";
             break;
         case SFX_BHIT_PUDDLE_LITE:
-            sBulletHole += "puddle";
+            sBulletHole += CG_PA_BulletImpacts() ? "water" : "puddle";
             break;
         case SFX_BHIT_GLASS_LITE:
-            sBulletHole += "glass";
+            sBulletHole += CG_PA_BulletImpacts() ? "on_glass_crack" : "glass";
             break;
         case SFX_BHIT_GRAVEL_LITE:
             sBulletHole += "gravel";
@@ -203,10 +232,10 @@ static void CG_MakeBulletHoleType(
             sBulletHole += "sand";
             break;
         case SFX_BHIT_FOLIAGE_LITE:
-            sBulletHole += "foliage";
+            sBulletHole += CG_PA_BulletImpacts() ? "foliage_Sparse" : "foliage";
             break;
         case SFX_BHIT_SNOW_LITE:
-            sBulletHole += "snow";
+            sBulletHole += CG_PA_BulletImpacts() ? "carpet" : "snow";
             break;
         case SFX_BHIT_CARPET_LITE:
             sBulletHole += "carpet";

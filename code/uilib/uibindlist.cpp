@@ -128,6 +128,23 @@ void UIFakkBindList::Filename(Event *ev)
     m_bind = new bind_t();
     CL_LoadBind(ev->GetString(1), m_bind);
 
+    // Scrollbar in the bind.scr palette instead of the default
+    // blue/yellow: track = odd-row background, thumb = title
+    // background, arrows = select foreground. PA bind.scr authors
+    // all of these; only apply colours that were actually authored.
+    if (m_bind->inactivebgcolorodd.a) {
+        m_scroll->setBackgroundColor(m_bind->inactivebgcolorodd, true);
+    }
+    if (m_bind->titlebgcolor.a) {
+        UColor thumb     = m_bind->titlebgcolor;
+        thumb.a          = 1.0f;
+        m_scroll->setThumbColor(thumb);
+        m_scroll->setSolidBorderColor(m_bind->inactivebgcolorodd.a ? m_bind->inactivebgcolorodd : thumb);
+    }
+    if (m_bind->selectfgcolor.a) {
+        m_scroll->setForegroundColor(m_bind->selectfgcolor);
+    }
+
     m_scroll->setPageHeight((getSize().height - m_bind->commandheight) / m_bind->commandheight);
     m_scroll->setNumItems(m_bind->binds.NumObjects());
     m_scroll->InitFrameAlignRight(this, 0, 0);
@@ -178,6 +195,14 @@ void UIFakkBindList::CreateBindWidgets(void)
     listlabel->setTitle(m_bind->headers[0]);
     listlabel->setForegroundColor(m_bind->titlefgcolor);
     listlabel->setBackgroundColor(m_bind->titlebgcolor, true);
+    {
+        // The action column stretches well past its authored 210
+        // on the PA panel; a centred "Action" floated mid-column
+        // away from the left-aligned rows under it.
+        Event evAlign("textalign");
+        evAlign.AddToken("left");
+        listlabel->ProcessEvent(evAlign);
+    }
 
     //
     // List label 2
@@ -707,7 +732,11 @@ void UIFakkBindList::Draw(void)
                 wid->setShow(true);
             }
 
-            if (rect.pos.y >= getSize().height) {
+            // Hide a row that would only partly fit (the list
+            // height is not always a whole number of rows; the
+            // clipped last row used to spill over the panel's
+            // Default strip).
+            if (rect.pos.y + rect.size.height > getSize().height + 0.5f) {
                 wid->setShow(false);
             }
 
@@ -793,8 +822,14 @@ void UIFakkBindListLabel::Draw(void)
     m_font->setColor(m_foreground_color);
 
     UIRect2D frame = getClientFrame();
+    if (m_iFontAlignmentHorizontal == FONT_JUSTHORZ_LEFT) {
+        // Small cell padding: left-aligned action text sat flush
+        // against the cell edge (the AA key-cap art it replaces
+        // had its own padding).
+        frame.pos.x += 4.0f * (m_bVirtual ? m_vVirtualScale[0] : 1.0f);
+    }
     m_font->PrintJustified(
-        getClientFrame(),
+        frame,
         m_iFontAlignmentHorizontal,
         m_iFontAlignmentVertical,
         Sys_LV_CL_ConvertString(m_title),

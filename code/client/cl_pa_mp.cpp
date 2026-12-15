@@ -203,16 +203,18 @@ static void PA_MP_HidePunkBuster(const char *name)
 
 /*
 ====================
-IP Connect (was Find Game)
+Find Game tab / IP Connect basic screen
 
-User decision 2026-12-14: rename Find Game to IP Connect and
-strip the search junk -- no search options, no search results,
-no server list. Just a connect-to-IP field and a Connect button
-(plus the tabs and EXIT). Retail .urc untouched, reshaped in
-place on every show like the name-only login page. The Find Game
-tab keeps its retail baked-texture label.
-The LAN/master browser code (cl_pa_browser.cpp, mp_findgame_vet)
-stays in the tree but is no longer reachable from this screen.
+User decision 2026-12-14, revised: the tab label is back to the
+retail baked-texture "Find Game" so all tabs match (an interim
+"Server List" title in a different font did not), and the tab
+opens the server list (mp_findgame_vet, PA_MP_ApplyServerList
+below) with IP Connect on top, no GameSpy/filters. The basic
+screen (mp_findgame_basic, PA_MP_ApplyIPConnect below) is the
+stripped IP-only variant: no search options, no search results,
+just a connect-to-IP field and a Connect button (plus the tabs
+and EXIT). Retail .urc untouched, reshaped in place on every
+show like the name-only login page.
 ====================
 */
 static void PA_MP_SetWidgetRect(UIWidget *wid, float authoredWidth, float x, float y, float w, float h)
@@ -402,8 +404,11 @@ browser is the default Find Game view (tab keeps its retail
 Find Game baked label so the tabs match).
 Powered by GameSpy logo removed, Filter Set row replaced by the
 IP Connect label (field + Connect button injected in
-uilayout.cpp above the list), Custom Play removed and the
-bottom buttons shifted left into its place.
+uilayout.cpp above the list), Custom Play and the bottom
+Filters button removed (no filter UI on the small-community
+server list; mp_filters code stays unreachable from here) and
+the remaining bottom buttons centred in the bar
+(Refresh/Bookmark/Play at authored x 161/259/357, bar 112-511).
 ====================
 */
 static void PA_MP_ApplyServerList(const char *name)
@@ -425,18 +430,17 @@ static void PA_MP_ApplyServerList(const char *name)
             wid->setShow(true);
             wid->setTitle("IP Connect");
             PA_MP_SetWidgetRect(wid, 72.0f, 43.0f, 122.0f, 80.0f, 20.0f);
-        } else if (!Q_stricmp(title, "SHELL:SBButtonFilters")) {
-            PA_MP_SetWidgetRect(wid, 96.0f, 112.0f, 432.0f, 96.0f, 21.0f);
         } else if (!Q_stricmp(title, "SHELL:SBButtonRefresh")) {
-            PA_MP_SetWidgetRect(wid, 96.0f, 210.0f, 432.0f, 96.0f, 21.0f);
+            PA_MP_SetWidgetRect(wid, 96.0f, 161.0f, 432.0f, 96.0f, 21.0f);
         } else if (!Q_stricmp(title, "SHELL:SBButtonBookmark")
                    || !Q_stricmp(title, "SHELL:SBButtonRemove")) {
-            PA_MP_SetWidgetRect(wid, 96.0f, 308.0f, 432.0f, 96.0f, 21.0f);
+            PA_MP_SetWidgetRect(wid, 96.0f, 259.0f, 432.0f, 96.0f, 21.0f);
         } else if (!Q_stricmp(title, "SHELL:IPPlay")) {
-            PA_MP_SetWidgetRect(wid, 105.0f, 406.0f, 432.0f, 105.0f, 21.0f);
+            PA_MP_SetWidgetRect(wid, 105.0f, 357.0f, 432.0f, 105.0f, 21.0f);
         } else if (strstr(material.c_str(), "powered_by_gamespy")
                    || !strnicmp(wid->getName(), "FilterSetPulldown", 17)
                    || !Q_stricmp(cvar, "ui_filter_set_name")
+                   || !Q_stricmp(title, "SHELL:SBButtonFilters")
                    || !Q_stricmp(title, "SHELL:SBButtonCustomPlay")
                    || (!*title && !*cvar && !material.length()
                        && wid->getFrame().size.width <= 8.0f)) {

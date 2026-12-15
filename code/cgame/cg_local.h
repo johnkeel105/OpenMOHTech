@@ -952,6 +952,7 @@ qboolean CG_LightStyleColor(int style, int realtime, vec4_t color, qboolean clam
     //
     // cg_specialfx.cpp
     void CG_Footstep(const char *szTagName, centity_t *ent, refEntity_t *pREnt, int iRunning, int iEquipment);
+    void CG_PA_Footstep(centity_t *ent);
     void CG_MeleeImpact(vec3_t vStart, vec3_t vEnd);
     void CG_LandingSound(centity_t *ent, refEntity_t *pREnt, float volume, int iEquipment);
     void CG_BodyFallSound(centity_t *ent, refEntity_t *pREnt, float volume);
