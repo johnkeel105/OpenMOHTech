@@ -249,6 +249,11 @@ int         G_WeaponClassNameToNum(str name);
 
 //Checks for the intermission to exit.
 void G_CheckIntermissionExit(void);
+// Pacific Assault: data probe + shell-map test (g_main.cpp).  PA
+// runs as TG_MOH, so PA-only behaviour gates on these, never on
+// the target-game enum; AA/SH/BT see qfalse / non-shell always.
+qboolean G_PADataMounted(void);
+qboolean G_IsShellMap(void);
 void G_CheckStartRules(void);
 void G_CheckExitRules(void);
 

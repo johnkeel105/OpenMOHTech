@@ -29,7 +29,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 void CG_MessageMode_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -38,7 +38,7 @@ void CG_MessageMode_f(void)
 
 void CG_MessageMode_All_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -47,7 +47,7 @@ void CG_MessageMode_All_f(void)
 
 void CG_MessageMode_Team_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -58,7 +58,7 @@ void CG_MessageMode_Private_f(void)
 {
     int clientNum;
 
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -73,7 +73,7 @@ void CG_MessageMode_Private_f(void)
 
 void CG_MessageSingleAll_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -86,7 +86,7 @@ void CG_MessageSingleAll_f(void)
 
 void CG_MessageSingleTeam_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -101,7 +101,7 @@ void CG_MessageSingleClient_f(void)
 {
     int clientNum;
 
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -132,11 +132,20 @@ void CG_MessageSingleClient_f(void)
 
 void CG_InstaMessageMain_f(void)
 {
+    // PA voice commands are the retail dm_voice_commands menu,
+    // not the AA instamsg shader overlay.
+    if (CG_PADataMounted()) {
+        if (cgs.gametype && !CG_IsShellMap()) {
+            cgi.Cmd_Execute(EXEC_NOW, "pushmenu dm_voice_commands\n");
+        }
+        return;
+    }
+
     if (!voiceChat->integer) {
         return;
     }
 
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -145,7 +154,7 @@ void CG_InstaMessageMain_f(void)
 
 void CG_InstaMessageGroupA_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -154,7 +163,7 @@ void CG_InstaMessageGroupA_f(void)
 
 void CG_InstaMessageGroupB_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -163,7 +172,7 @@ void CG_InstaMessageGroupB_f(void)
 
 void CG_InstaMessageGroupC_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -172,7 +181,7 @@ void CG_InstaMessageGroupC_f(void)
 
 void CG_InstaMessageGroupD_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 
@@ -181,7 +190,7 @@ void CG_InstaMessageGroupD_f(void)
 
 void CG_InstaMessageGroupE_f(void)
 {
-    if (!cgs.gametype) {
+    if (!cgs.gametype || CG_IsShellMap()) {
         return;
     }
 

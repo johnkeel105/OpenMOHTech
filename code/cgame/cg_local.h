@@ -821,6 +821,8 @@ extern "C" {
     // cg_consolecmds.c
     //
     qboolean CG_ConsoleCommand(void);
+    qboolean CG_PADataMounted(void);
+    qboolean CG_IsShellMap(void);
     void     CG_InitConsoleCommands(void);
     void     CG_AddTestModel(void);
     void     CG_Mapinfo_f();

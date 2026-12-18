@@ -43,6 +43,13 @@ extern "C" {
 #define TARGET_GAME_PROTOCOL_MOH		8
 #define TARGET_GAME_NAME_MOH			"mohaa"
 
+// Pacific Assault runs as TG_MOH (no target-game enum of its
+// own); when PA .rez data is mounted the identity cvars are
+// re-pointed at these after FS startup (common.c).
+#define PRODUCT_EXTENSION_MOHPA		"Pacific Assault"
+#define TARGET_GAME_VERSION_MOHPA	"1.2"
+#define TARGET_GAME_NAME_MOHPA		"mohpa"
+
 #define HOMEPATH_NAME_UNIX_MOH		".moh"
 #define HOMEPATH_NAME_WIN_MOH		"moh"
 #define HOMEPATH_NAME_MACOSX_MOH	HOMEPATH_NAME_WIN_MOH

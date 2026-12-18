@@ -189,6 +189,37 @@ void UIButtonBase::SetMouseExitedCommand(Event *ev)
 
 void UIButtonBase::Action(void)
 {
+    // Pacific Assault class/weapon select buttons carry a
+    // selectedshader (yellow weapon art / class icon) that
+    // nothing ever turned on. Clicking one selects it (and its
+    // same-command pair, e.g. the class text button + icon
+    // button) and clears the other buttons of the same verb;
+    // remember the choice so re-opening the menu re-seeds the
+    // highlight (CL_PA_MP_ApplySelectMenu).
+    if (Com_PADataMounted() && m_parent) {
+        static const struct {
+            const char *verb;
+            const char *cvar;
+        } selectVerbs[] = {
+            {"combatclassselect ", "ui_pa_sel_class"},
+            {"secondaryselect ", "ui_pa_sel_weapon"},
+        };
+        for (const auto &sv : selectVerbs) {
+            size_t verbLen = strlen(sv.verb);
+            if (!strnicmp(m_command.c_str(), sv.verb, (int)verbLen)) {
+                for (UIWidget *sib = m_parent->getFirstChild(); sib;
+                     sib           = sib->getNextSibling()) {
+                    str cmd = sib->getCommand();
+                    if (!strnicmp(cmd.c_str(), sv.verb, (int)verbLen)) {
+                        sib->setSelected(!stricmp(cmd.c_str(), m_command.c_str()));
+                    }
+                }
+                uii.Cvar_Set(sv.cvar, m_command.c_str() + verbLen);
+                break;
+            }
+        }
+    }
+
     if (m_clicksound.length()) {
         uii.Snd_PlaySound(m_clicksound.c_str());
     }

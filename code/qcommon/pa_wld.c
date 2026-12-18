@@ -799,6 +799,8 @@ static void PA_Walk( const paNode_t *node, paStats_t *stats ) {
 				pa_globalLight.insetExtents[0], 4 );
 			PA_ParseFloats( PA_PropText( node, "m_InsetExtents2" ),
 				pa_globalLight.insetExtents[1], 4 );
+			PA_ParseFloats( PA_PropText( node, "m_InsetExtents3" ),
+				pa_globalLight.insetExtents[2], 4 );
 		} else if ( !strcmp( cls, "PGlobalLight" ) ) {
 			PA_ParseGlobalLight( node, "AmbientColor", "Color",
 				"Direction" );

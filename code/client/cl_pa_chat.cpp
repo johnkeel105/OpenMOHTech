@@ -190,8 +190,10 @@ static pa_chat_socket_t g_socket = PA_CHAT_INVALID_SOCKET;
 
 static const char *PA_Chat_Channel(void)
 {
-    const char *channel = Cvar_VariableString("pa_chat_channel");
-    return channel && *channel ? channel : "#mohaacl";
+    // One room only (John, 2026-12-18): #mohaacl, the MOHAACL
+    // launcher channel. The picker shows it as the sole option
+    // and no cvar/config value can point chat elsewhere.
+    return "#mohaacl";
 }
 
 static void PA_Chat_Log(const char *line)
@@ -898,9 +900,10 @@ static void PA_Chat_Connect_f(void)
     if (Cmd_Argc() > 2) {
         Cvar_Set("pa_chat_port", Cmd_Argv(2));
     }
-    if (Cmd_Argc() > 3) {
-        Cvar_Set("pa_chat_channel", Cmd_Argv(3));
+    if (Cmd_Argc() > 3 && Q_stricmp(Cmd_Argv(3), "#mohaacl")) {
+        Com_Printf("pa_chat: only room is #mohaacl, ignoring channel %s\n", Cmd_Argv(3));
     }
+    Cvar_Set("pa_chat_channel", "#mohaacl");
     PA_Chat_Connect();
 }
 
@@ -1035,6 +1038,7 @@ void CL_PA_Chat_InitCommands(void)
     Cvar_Get("pa_chat_host", "irc.gamesurge.net", CVAR_ARCHIVE);
     Cvar_Get("pa_chat_port", "6667", CVAR_ARCHIVE);
     Cvar_Get("pa_chat_channel", "#mohaacl", CVAR_ARCHIVE);
+    Cvar_Set("pa_chat_channel", "#mohaacl"); // one room only, see PA_Chat_Channel
     Cmd_AddCommand("pa_chat_connect", PA_Chat_Connect_f);
     Cmd_AddCommand("pa_chat_disconnect", PA_Chat_Disconnect_f);
     Cmd_AddCommand("pa_chat_say", PA_Chat_Say_f);

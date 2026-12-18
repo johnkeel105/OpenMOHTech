@@ -1057,7 +1057,20 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
             CG_ScoresDown_f();
         } else if (cg.bIntermissionDisplay) {
             if (cg.nextSnap) {
-                if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
+                if (CG_PADataMounted()) {
+                    // Retail PA end-of-mission menus are per
+                    // mission; AA StatsScreen_* do not exist.
+                    int mission = cgi.Cvar_Get("g_mission", "1", CVAR_ARCHIVE)->integer;
+
+                    if (mission < 1) {
+                        mission = 1;
+                    }
+                    cgi.UI_ShowMenu(
+                        va("mission_%s_%i",
+                           cgi.Cvar_Get("g_success", "", 0)->integer ? "success" : "failed", mission),
+                        qfalse
+                    );
+                } else if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
                     cvar_t* pMission = cgi.Cvar_Get("g_mission", "", CVAR_ARCHIVE);
 
                     if (cgi.Cvar_Get("g_success", "", 0)->integer) {
@@ -1108,7 +1121,18 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
         if (cgs.gametype != GT_SINGLE_PLAYER) {
             CG_ScoresUp_f();
         } else {
-            if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
+            if (CG_PADataMounted()) {
+                int mission = cgi.Cvar_Get("g_mission", "1", CVAR_ARCHIVE)->integer;
+
+                if (mission < 1) {
+                    mission = 1;
+                }
+                cgi.UI_HideMenu(
+                    va("mission_%s_%i",
+                       cgi.Cvar_Get("g_success", "", 0)->integer ? "success" : "failed", mission),
+                    qtrue
+                );
+            } else if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
                 cvar_t* pMission = cgi.Cvar_Get("g_mission", "", CVAR_ARCHIVE);
 
                 if (cgi.Cvar_Get("g_success", "", 0)->integer) {

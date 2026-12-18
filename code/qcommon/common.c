@@ -1883,6 +1883,22 @@ void Com_Init( char *commandLine ) {
 
 	FS_InitFilesystem ();
 
+	// Pacific Assault identity: Com_InitTargetGame ran before
+	// the filesystem mounted, so it could only stamp the AA
+	// identity.  Now that PA data can be probed, re-point the
+	// extension/version/gamename at PA.  Protocol and target
+	// game stay TG_MOH (net compat is unchanged); AA/SH/BT
+	// data never mounts the PA probe file, so they are
+	// untouched.  Runs before default.cfg/config exec and
+	// before SV_Init/CL_Init read these.
+	if (com_target_game->integer == TG_MOH && !com_target_demo->integer && Com_PADataMounted()) {
+		Cvar_Set("com_target_shortversion", va("%s+%s", TARGET_GAME_VERSION_MOHPA, PRODUCT_VERSION));
+		Cvar_Set("com_target_extension", PRODUCT_EXTENSION_MOHPA);
+		Cvar_Set("com_target_version", va("Medal of Honor: %s %s", com_target_extension->string, com_target_shortversion->string));
+		Cvar_Set("com_gamename", TARGET_GAME_NAME_MOHPA);
+		Com_Printf("Pacific Assault data mounted: identity %s\n", com_target_version->string);
+	}
+
 	Com_InitJournaling();
 
 	TIKI_Begin();
@@ -1969,7 +1985,9 @@ void Com_Init( char *commandLine ) {
 		} else
 #endif
 		Cbuf_AddText( va( "exec configs/%s\n", configname ) );
-	} else if ( Com_ConfigExists( "unnamedsoldier.cfg" ) ) {
+	} else if ( !Com_PADataMounted() && Com_ConfigExists( "unnamedsoldier.cfg" ) ) {
+		// AA template config; PA has no unnamedsoldier.cfg and
+		// must not inherit AA binds/settings from a co-mount.
 		Com_Printf( "The config file '%s' doesn't exist, using unnamedsoldier.cfg as a template\n", configname );
 		// Grab the config file from the original game
 		Cbuf_AddText( "exec configs/unnamedsoldier.cfg\n" );
@@ -1989,7 +2007,9 @@ void Com_Init( char *commandLine ) {
 		cvar_modifiedFlags |= CVAR_ARCHIVE;
 	}
 
-	Cbuf_AddText( "exec localized.cfg\n" );
+	// Retail PA execs localize.cfg (pak6 localization pak);
+	// AA/SH/BT exec localized.cfg.
+	Cbuf_AddText( Com_PADataMounted() ? "exec localize.cfg\n" : "exec localized.cfg\n" );
 #ifdef __vita__
 	// The port's own start-up settings (pad, video mode, intro skip): always run,
 	// whatever autoexec.cfg the player's data folder has.

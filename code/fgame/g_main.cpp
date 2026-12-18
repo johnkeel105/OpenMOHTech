@@ -2258,11 +2258,43 @@ void G_ExitIntermission(void)
 
 /*
 ===============
+G_PADataMounted / G_IsShellMap
+
+Pacific Assault ships no target-game enum (TG_MOH + .rez data);
+probe a file only PA ships, mirroring Com_PADataMounted in the
+engine.  Cached: data mounts do not change mid-run.  The shell
+maps are the PA main menu, not a match: match rules, votes and
+inactivity must never run there.
+===============
+*/
+qboolean G_PADataMounted(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = gi.FS_ReadFile("ui/dm_mainmohpa.urc", NULL, qtrue) != -1;
+    }
+    return cached ? qtrue : qfalse;
+}
+
+qboolean G_IsShellMap(void)
+{
+    const char *base = strrchr(level.mapname.c_str(), '/');
+
+    base = base ? base + 1 : level.mapname.c_str();
+    return Q_stricmpn(base, "shell_", 6) == 0 ? qtrue : qfalse;
+}
+
+/*
+===============
 G_CheckStartRules
 ===============
 */
 void G_CheckStartRules(void)
 {
+    if (G_IsShellMap()) {
+        return;
+    }
     if ((!dmManager.IsGameActive()) && (!dmManager.WaitingForPlayers())) {
         dmManager.StartRound();
     }
@@ -2275,6 +2307,9 @@ G_CheckExitRules
 */
 void G_CheckExitRules(void)
 {
+    if (G_IsShellMap()) {
+        return;
+    }
     if (g_gametype->integer != GT_SINGLE_PLAYER) {
         if (level.intermissiontime == 0.0f) {
             dmManager.CheckEndMatch();

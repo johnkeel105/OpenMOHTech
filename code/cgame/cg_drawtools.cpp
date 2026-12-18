@@ -1121,11 +1121,12 @@ void CG_DrawStopwatch()
         cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_stopwatch\n");
         break;
     case SWT_FUSE:
-        cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_fuse\n");
+        // PA has no hud_fuse; the retail stopwatch covers it.
+        cgi.Cmd_Execute(EXEC_NOW, CG_PADataMounted() ? "ui_addhud hud_stopwatch\n" : "ui_addhud hud_fuse\n");
         break;
     case SWT_FUSE_WET:
         cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_fuse\n");
-        cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_fuse_wet\n");
+        cgi.Cmd_Execute(EXEC_NOW, CG_PADataMounted() ? "ui_addhud hud_stopwatch\n" : "ui_addhud hud_fuse_wet\n");
         break;
     }
 }

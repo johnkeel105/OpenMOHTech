@@ -44,6 +44,7 @@ typedef struct {
 } intro_stage_t;
 
 static qboolean             ui_hud;
+static qboolean             UI_PA_IsShellMap(void);
 static class UIFont        *globalFont;
 static UIFloatingConsole   *fakk_console;
 static UIFloatingDMConsole *dm_console;
@@ -1339,10 +1340,15 @@ void UI_PrintConsole(const char *msg)
 
         pszString++;
 
+        // Pacific shell is the main menu: no DM chat/death/game
+        // message boxes over it (messages still reach the
+        // developer console below).
+        const qboolean bShell = UI_PA_IsShellMap();
+
         //
         // print to the deathmatch console
         //
-        if (dm_console && !bNormalMessage) {
+        if (dm_console && !bNormalMessage && !bShell) {
             if (bDMMessage) {
                 dm_console->AddDMMessageText(pszString, pColor);
             } else {
@@ -1353,7 +1359,7 @@ void UI_PrintConsole(const char *msg)
         //
         // print to the deathmatch message box
         //
-        if (dmbox) {
+        if (dmbox && !bShell) {
             // Changed in OPM
             //  Avoid touching/copying buffers
             /*
@@ -1375,7 +1381,7 @@ void UI_PrintConsole(const char *msg)
         //
         // print to the game message box
         //
-        if (gmbox && !bPrintedDMBox) {
+        if (gmbox && !bPrintedDMBox && !bShell) {
             if (bBold) {
                 // Changed in OPM
                 //  Avoid touching/copying buffers
@@ -1901,6 +1907,54 @@ qboolean UI_PA_ShellDataPresent(void)
 
 /*
 ====================
+UI_PA_ApplyHudScale
+
+Pacific Assault HUD menus (hud_ammo_*, hud_health, hud_compass)
+are authored in 640x480 with no virtualres/virtualdim, so they
+rendered at 1:1 -- a 261x450 ammo panel in the corner of a
+1920x1080 screen instead of the retail proportion. Scale them
+by vidHeight/480 (2.25 at 1080p) via panelScale, which scales
+frame and font together; container alignment (ammo right/
+bottom, health left/bottom, compass top) then hugs the screen
+edges at the scaled size. Widgets declaring their own
+virtualdim (the compass damage indicator, 800x600) already
+scale in SetVirtualScale and are left alone. Above 1080p the
+high-res scaleRes factor already multiplies in AlignPosition,
+so divide it back out. AA HUD is untouched.
+====================
+*/
+static void UI_PA_ApplyHudScale(Menu *menu)
+{
+    UIWidget *container;
+    float     target;
+    int       i;
+
+    if (!menu || !Com_PADataMounted()) {
+        return;
+    }
+    container = menu->GetContainerWidget();
+    if (!container) {
+        return;
+    }
+    target = (float)uid.vidHeight / 480.0f;
+    if (uid.bHighResScaling && uid.scaleRes[1] > 0) {
+        target /= uid.scaleRes[1];
+    }
+    if (fabsf(container->getPanelScale() - target) < 0.001f) {
+        return;
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget *wid = menu->m_itemlist.ObjectAt(i);
+
+        if (!wid->hasVirtualDim()) {
+            wid->setPanelScale(target);
+        }
+    }
+    menu->RealignWidgets();
+}
+
+/*
+====================
 UI_PA_ApplyCompassPosition
 
 ui_compass_position: 0 top-left (retail authored align), 1
@@ -1915,9 +1969,10 @@ a 124-wide menu), so the face sits 10px from either edge.
 */
 static void UI_PA_ApplyCompassPosition(void)
 {
-    static UIWidget *appliedFor   = NULL;
-    static int       appliedPos   = -1;
-    static int       appliedWidth = -1;
+    static UIWidget *appliedFor        = NULL;
+    static int       appliedPos        = -1;
+    static int       appliedWidth      = -1;
+    static float     appliedFrameWidth = -1.0f;
     UIWidget        *container;
     int              pos;
 
@@ -1929,12 +1984,16 @@ static void UI_PA_ApplyCompassPosition(void)
         return;
     }
     pos = ui_compass_position->integer ? 1 : 0;
-    if (appliedFor == container && appliedPos == pos && appliedWidth == uid.vidWidth) {
+    // Frame width in the check: a HUD rescale (vidHeight change)
+    // realigns the container and would drop the right-edge shift.
+    if (appliedFor == container && appliedPos == pos && appliedWidth == uid.vidWidth
+        && appliedFrameWidth == container->getFrame().size.width) {
         return;
     }
-    appliedFor   = container;
-    appliedPos   = pos;
-    appliedWidth = uid.vidWidth;
+    appliedFor        = container;
+    appliedPos        = pos;
+    appliedWidth      = uid.vidWidth;
+    appliedFrameWidth = container->getFrame().size.width;
 
     container->setAlign(pos ? (WA_RIGHT | WA_TOP) : (WA_LEFT | WA_TOP));
     container->Realign();
@@ -1953,6 +2012,8 @@ void UI_Update(void)
     Menu    *currentMenu;
 
     UI_PA_PollShellCvars();
+    UI_PA_ApplyHudScale(hud_health);
+    UI_PA_ApplyHudScale(hud_compass);
     UI_PA_ApplyCompassPosition();
     UIRect2D frame;
 
@@ -1969,6 +2030,8 @@ void UI_Update(void)
         view3d->Display(frame, 1.0);
 
         if (ui_hud && !view3d->LetterboxActive() && !UI_PA_IsShellMap()) {
+            UI_PA_ApplyHudScale(hud_ammo);
+
             // draw the health hud
             if (hud_health) {
                 hud_health->ForceShow();
@@ -2006,11 +2069,11 @@ void UI_Update(void)
     }
 
     if (gmbox) {
-        gmbox->setRealShow(true);
+        gmbox->setRealShow(!UI_PA_IsShellMap());
     }
 
     if (dmbox) {
-        dmbox->setRealShow(true);
+        dmbox->setRealShow(!UI_PA_IsShellMap());
     }
 
     currentMenu = menuManager.CurrentMenu();
@@ -2043,7 +2106,7 @@ void UI_Update(void)
             if (currentMenu != ui_pConnectingMenu) {
                 UI_ForceMenuOff(true);
                 UI_DeactiveFloatingWindows();
-                UI_ForceMenu("connecting");
+                UI_ForceMenu(ui_pConnectingMenu->m_name);
                 uWinMan.showCursor(true);
             }
         } else {
@@ -2463,7 +2526,51 @@ void UI_Update(void)
         // show the ammo hud
         //
         str ammo = "hud_ammo_";
-        ammo += CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[ITEM_WEAPON]);
+        // Pacific Assault MP has no Weapon entity, so
+        // activeItems[ITEM_WEAPON] is -1 and the CS_WEAPONS name
+        // never matched a hud_ammo_* menu. The server carries
+        // the PA weapon index+1 in STAT_EQUIPPED_WEAPON
+        // (pa_weapons.h order); the suffix is the retail .hag
+        // "name" field, which is exactly the hud_ammo_<name>
+        // menu name in pak0/pak5. Axe/sword have no ammo menu:
+        // hud_ammo_none (empty). Out-of-range stat (spectator,
+        // campaign) keeps the AA path below.
+        static const char *paHudAmmoNames[] = {
+            "M1911A1 Colt .45",          // 0 US_Colt45
+            "US .45",                    // 1 US45
+            "Nambu Pistol",              // 2 nambu_pistol
+            "M1 Garand",                 // 3 US_Garand
+            "M1 Carbine",                // 4 m1_carbine
+            "M1903 Springfield Rifle",   // 5 US_Springfield
+            "Springfield M1903",         // 6 springfield_M1903_sniper
+            "G Model 38 Arisaka",        // 7 m38_arisaka
+            "Japan 44",                  // 8 JPN_44
+            "M97 Sniper Rifle",          // 9 model97_sniper
+            "M1928A1 Thompson SMG 50",   // 10 thompson
+            "M1928A1 Thompson SMG 30",   // 11 US_Thompson_30
+            "Reising",                   // 12 Reising
+            "Type 100 SMG",              // 13 type100_smg
+            "Johnson LMG",               // 14 johnson
+            "BAR",                       // 15 US_bar
+            "Model96 LMG",               // 16 JPN_Model96LMG
+            "Remington Riot",            // 17 US_Riot
+            "none",                      // 18 US_Axe
+            "none",                      // 19 sword
+            "Frag Grenade",              // 20 m2frag_grenade
+            "JPN Frag Grenade",          // 21 JPNfrag_grenade
+            "Training Grenade",          // 22 training_grenade
+            "Satchel Charge",            // 23 dm_satchel_charge_base
+            "landmine Allied",           // 24 landmine_allied
+            "landmine Axis",             // 25 landmine_axis
+        };
+        int paWeapon = cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] - 1;
+
+        if (Com_PADataMounted() && paWeapon >= 0
+            && paWeapon < (int)(sizeof(paHudAmmoNames) / sizeof(paHudAmmoNames[0]))) {
+            ammo += paHudAmmoNames[paWeapon];
+        } else {
+            ammo += CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[ITEM_WEAPON]);
+        }
 
         if (!hud_ammo || hud_ammo->m_name.icmp(ammo)) {
             Menu *ammoMenu = menuManager.FindMenu(ammo);
@@ -2487,6 +2594,7 @@ void UI_Update(void)
             }
         }
 
+        UI_PA_ApplyHudScale(hud_ammo);
         if (hud_ammo) {
             hud_ammo->ForceShow();
         }
@@ -2522,7 +2630,7 @@ void UI_Update(void)
     // show the scoreboard
     //
     if (scoreboard_menu) {
-        if (scoreboardlist && scoreboardlist->IsVisible()) {
+        if (!UI_PA_IsShellMap() && scoreboardlist && scoreboardlist->IsVisible()) {
             scoreboard_menu->ForceShow();
         } else {
             scoreboard_menu->ForceHide();
@@ -2793,6 +2901,39 @@ qboolean CL_VitaNetEnsure(void)
 
 /*
 ====================
+UI_PA_TranslateMenuName
+
+AA menu names the engine asks for that PA data does not ship:
+connecting -> mp_popup_connecting, and the error/disconnect
+family -> mp_popup_one_button (its label binds com_errorMessage,
+seeded here when the caller did not).  Only translates when the
+PA menu actually exists, so AA/SH/BT are unchanged.
+====================
+*/
+static const char *UI_PA_TranslateMenuName(const char *name)
+{
+    if (!name) {
+        return name;
+    }
+    if (!Q_stricmp(name, "connecting") && menuManager.FindMenu("mp_popup_connecting")) {
+        return "mp_popup_connecting";
+    }
+    if ((!Q_stricmp(name, "errormessage") || !Q_stricmp(name, "serverdisconnected")
+         || !Q_stricmp(name, "servertimeout") || !Q_stricmp(name, "badserveraddy"))
+        && menuManager.FindMenu("mp_popup_one_button")) {
+        if (!*Cvar_VariableString("com_errorMessage")) {
+            Cvar_Set("com_errorMessage",
+                     !Q_stricmp(name, "servertimeout")    ? "Server connection timed out"
+                     : !Q_stricmp(name, "badserveraddy")  ? "Bad server address"
+                                                          : "Server disconnected");
+        }
+        return "mp_popup_one_button";
+    }
+    return name;
+}
+
+/*
+====================
 UI_PushMenu
 ====================
 */
@@ -2811,6 +2952,7 @@ void UI_PushMenu(const char *name)
             name = paMenu;
         }
     }
+    name = UI_PA_TranslateMenuName(name);
 
 #if defined(__vita__)
     // Multiplayer: the sockets are off while the campaigns run (net_ip.c); opening the
@@ -2847,11 +2989,25 @@ void UI_PushMenu(const char *name)
         extern void CL_PA_MP_ApplySettings(void);
         CL_PA_MP_ApplySettings();
     }
+    if (!str::icmp(name, "mp_buddies")) {
+        // Community reshaped on show: no buddies section, chat
+        // window pulled over it, #mohaacl the only room in the
+        // picker (cl_pa_mp.cpp).
+        extern void CL_PA_MP_ApplyCommunity(void);
+        CL_PA_MP_ApplyCommunity();
+    }
     {
         // PA team/class/weapon select menus: seed the cvars
         // the retail .urc widgets bind (cl_pa_mp.cpp).
         extern void CL_PA_MP_ApplySelectMenu(const char *name);
         CL_PA_MP_ApplySelectMenu(name);
+    }
+    {
+        // PA Esc/Options panels centre on their 200x400 content
+        // (declared 150x300); exit dialog Confirm widened
+        // (cl_pa_mp.cpp).
+        extern void CL_PA_MP_ApplyEscMenu(const char *name);
+        CL_PA_MP_ApplyEscMenu(name);
     }
     if (!str::cmp(name, "main")) {
         UI_MainMenuWidgetsUpdate();
@@ -2871,6 +3027,8 @@ void UI_ForceMenu(const char *name)
 {
     Menu    *menu  = menuManager.CurrentMenu();
     qboolean bDiff = qfalse;
+
+    name = UI_PA_TranslateMenuName(name);
 
     if (menu) {
         bDiff = strcmp(menu->m_name, name) != 0;
@@ -3897,6 +4055,10 @@ void UI_MenuEscape(const char *name)
     } else if (!Q_stricmp(name, "main") && clc.state > CA_PRIMED && cg_gametype->integer > 0) {
         // multiplayer
         UI_PushMenu("dm_main");
+    } else if (!Q_stricmp(name, "main") && menuManager.FindMenu("mainmohpa")) {
+        // Pacific Assault single-player pause menu; AA "main"
+        // does not exist in PA data.
+        UI_PushMenu("mainmohpa");
     } else {
         // single-player
         UI_PushMenu(name);
@@ -5384,6 +5546,10 @@ UI_ShowScoreboard_f
 */
 void UI_ShowScoreboard_f(const char *pszMenuName)
 {
+    if (UI_PA_IsShellMap()) {
+        UI_HideScoreboard_f();
+        return;
+    }
     if (const char *paMenu = UI_PA_ScoreboardMenu()) {
         pszMenuName = paMenu;
     }
@@ -5730,7 +5896,9 @@ void UI_Hud_f(void)
     }
 
     ui_hud = atoi(Cmd_Argv(1));
-    hide   = !ui_hud;
+    // Manual ui_hud 1 must not resurrect gameplay HUD over
+    // the Pacific shell menu.
+    hide   = !ui_hud || UI_PA_IsShellMap();
 
     if (hud_weapons && hide) {
         hud_weapons->ForceHide();
@@ -5815,6 +5983,11 @@ CL_FinishedStartStage
 void CL_FinishedStartStage(void)
 {
     int wait;
+
+    if (Com_PADataMounted()) {
+        cls.startStage = 0;
+        return;
+    }
 
     switch (cls.startStage++) {
     case 1:
@@ -5942,6 +6115,12 @@ UI_StartIntro_f
 */
 void UI_StartIntro_f(void)
 {
+    // Pacific Assault has no AA RoQ/title/legal intro stages;
+    // retail goes straight to the shell.  Skip cleanly.
+    if (Com_PADataMounted()) {
+        cls.startStage = 0;
+        return;
+    }
     cls.startStage = 1;
     IN_MouseOff();
     CL_FinishedStartStage();
@@ -6027,7 +6206,13 @@ UI_AddHud_f
 */
 void UI_AddHud_f(void)
 {
-    Menu *hud = menuManager.FindMenu(Cmd_Argv(1));
+    Menu *hud;
+
+    if (UI_PA_IsShellMap()
+        && (!Q_stricmp(Cmd_Argv(1), "hud_objective") || !Q_stricmp(Cmd_Argv(1), "hud_timelimit"))) {
+        return;
+    }
+    hud = menuManager.FindMenu(Cmd_Argv(1));
 
     if (hud) {
         if (!hudList.ObjectInList(hud)) {
@@ -6214,7 +6399,10 @@ void CL_ShutdownUI(void)
     hud_health         = menuManager.FindMenu("hud_health");
     hud_compass        = menuManager.FindMenu("hud_compass");
     hud_boss           = menuManager.FindMenu("hud_boss");
-    ui_pConnectingMenu = menuManager.FindMenu("connecting");
+    ui_pConnectingMenu = menuManager.FindMenu("mp_popup_connecting");
+    if (!ui_pConnectingMenu) {
+        ui_pConnectingMenu = menuManager.FindMenu("connecting");
+    }
 
     // delete base hud
     if (view3d) {
@@ -6586,7 +6774,10 @@ void CL_InitializeUI(void)
     // find the stats screen
     missionLog = menuManager.FindMenu("StatsScreen");
     // find the connection menu
-    ui_pConnectingMenu = menuManager.FindMenu("connecting");
+    ui_pConnectingMenu = menuManager.FindMenu("mp_popup_connecting");
+    if (!ui_pConnectingMenu) {
+        ui_pConnectingMenu = menuManager.FindMenu("connecting");
+    }
 
     if (crosshairhud) {
         crosshairhud->ShowMenu(NULL);

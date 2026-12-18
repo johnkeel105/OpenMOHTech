@@ -1906,7 +1906,12 @@ void Level::InitVoteOptions()
         return;
     }
 
-    m_voteOptions.SetupVoteOptions("callvote.cfg");
+    // PA has no AA callvote.cfg vote tree; its vote options are
+    // the retail PA set, not yet modelled.  Skip rather than
+    // leak AA options into a PA server.
+    if (!G_PADataMounted()) {
+        m_voteOptions.SetupVoteOptions("callvote.cfg");
+    }
     // clear the vote time
     gi.setConfigstring(CS_VOTE_TIME, "");
 }
@@ -1992,6 +1997,10 @@ bool Level::GetVoteOptionSubName(int index, int listIndex, str *outName)
 void Level::CheckVote(void)
 {
     gentity_t *ent;
+
+    if (G_IsShellMap()) {
+        return;
+    }
     int        i;
     int        numVoters;
     int        oldVoteYes, oldVoteNo, oldNumVoters;
@@ -2001,12 +2010,16 @@ void Level::CheckVote(void)
 
         gi.SendConsoleCommand(va("%s\n", m_voteString.c_str()));
 
-        if (sv_sprinton->integer == 1) {
-            if (sv_runspeed->integer == 250) {
-                gi.cvar_set("sv_runspeed", "287");
+        // AA sprint runspeed dance; PA runspeed is its own
+        // default (230) and must not be stomped by a vote pass.
+        if (!G_PADataMounted()) {
+            if (sv_sprinton->integer == 1) {
+                if (sv_runspeed->integer == 250) {
+                    gi.cvar_set("sv_runspeed", "287");
+                }
+            } else if (sv_runspeed->integer == 287) {
+                gi.cvar_set("sv_runspeed", "250");
             }
-        } else if (sv_runspeed->integer == 287) {
-            gi.cvar_set("sv_runspeed", "250");
         }
 
         SetupMaplist();
@@ -2104,6 +2117,25 @@ void Level::SetupMaplist()
             gameTypeBuffer[1] = 0;
             gameTypeNum       = atoi(gameTypeBuffer);
         }
+    }
+
+    if (G_PADataMounted()) {
+        // PA rotation cvars only (ui_maplist_inv/team/ffa); the
+        // AA maplist_*.cfg files do not exist in PA data.
+        switch (gameTypeNum) {
+        case GT_TEAM:
+            maplistVar = gi.Cvar_Get("ui_maplist_team", "", 0);
+            break;
+        case GT_LIBERATION: // PA Invasion slot
+            maplistVar = gi.Cvar_Get("ui_maplist_inv", "", 0);
+            break;
+        case GT_FFA:
+        default:
+            maplistVar = gi.Cvar_Get("ui_maplist_ffa", "", 0);
+            break;
+        }
+        gi.cvar_set("sv_maplist", maplistVar->string);
+        return;
     }
 
     switch (gameTypeNum) {

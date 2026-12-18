@@ -200,6 +200,18 @@ static qboolean ParseVector( char **text, int count, float *v ) {
 	return qtrue;
 }
 
+/* Pacific Assault data probe for the renderer (mirrors
+   Com_PADataMounted; ri.FS_ReadFile is the import). */
+static qboolean R_PADataMounted(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		cached = ri.FS_ReadFile("ui/dm_mainmohpa.urc", NULL) != -1;
+	}
+	return cached ? qtrue : qfalse;
+}
+
 void InitStaticShaders()
 {
 	char* text;
@@ -207,6 +219,11 @@ void InitStaticShaders()
 	char* buf;
 	char shadername[64];
 
+    /* PA has no AA static shader list; enumerating a co-mounted
+       AA copy only registers wrong shaders. */
+    if (R_PADataMounted()) {
+        return;
+    }
     if (ri.FS_ReadFile("scripts/static_shaders.txt", (void**)&buf) == -1)
     {
         ri.Printf(3, "Couldn't find static shaders file: scripts/staticshaders.txt\n");
@@ -3508,6 +3525,7 @@ shader_t* R_FindShader(const char* name, int lightmapIndex, qboolean mipRawImage
 		   (92 unique missing images in the v.06 sweep). */
 		static const char *paDirs[] = {
 			"textures/effects/", "textures/sprites/",
+			"textures/shell/", "textures/hud/",
 			"textures/decals/", "textures/common/",
 			"textures/mohmenu/", "textures/shell/multiplayer/",
 			"textures/vfx/impacts/", "textures/vfx/explosion/",
@@ -3855,6 +3873,14 @@ static void ScanAndLoadShaderFiles( void )
     int i;
 
     long sum = 0;
+    /* PA materials are .xmat/Granny, not AA .shader scripts;
+       skip enumeration on PA data so a co-mounted AA install
+       cannot leak its shader set in.  PA shader names resolve
+       through the image fallback below. */
+    if (R_PADataMounted()) {
+        ri.Printf(PRINT_ALL, "Pacific Assault: skipping AA .shader enumeration\n");
+        return;
+    }
     // scan for shader files
     shaderFiles = ri.FS_ListFiles("scripts", ".shader", &numShaders);
 
@@ -4138,9 +4164,15 @@ shader_t *R_PA_CreateLayerShader( const char *name, image_t *image,
 		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
 			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA | GLS_DEPTHFUNC_EQUAL;
 	} else if ( mode == 4 ) {
-		/* terrain lightmap inset: multiply at equal depth */
+		/* terrain lightmap inset: multiply, LEQUAL (default
+		   depth func), no depth write.  Was GL_EQUAL with the
+		   inset verts lifted z+1: close up, the lift exceeds
+		   depth precision at grazing angles and the inset
+		   failed EQUAL in patches (black peaks / missing
+		   lightmap).  Coplanar + LEQUAL passes exactly on
+		   the terrain base and still loses to nearer props. */
 		unfoggedStages[0].stateBits = GLS_SRCBLEND_DST_COLOR |
-			GLS_DSTBLEND_ZERO | GLS_DEPTHFUNC_EQUAL;
+			GLS_DSTBLEND_ZERO;
 	} else if ( mode == 7 ) {
 		/* PA terrain hillshade: multiply blend, depth
 		   test, no depth write.  Vertex colour carries

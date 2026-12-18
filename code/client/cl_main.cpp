@@ -1284,7 +1284,12 @@ void CL_Disconnect_f( void ) {
 		CL_FlushMemory();
 		CL_StartHunkUsers(qfalse);
 		S_StopAllSounds2(1);
-		S_TriggeredMusic_PlayIntroMusic();
+		// Retail PA: PlayIntroMusic is dead code, CL_Disconnect
+		// never plays mus_MainTheme; shell music comes from
+		// the shell level.  AA/SH/BT keep the intro theme.
+		if (!Com_PADataMounted()) {
+			S_TriggeredMusic_PlayIntroMusic();
+		}
 	}
 
 	UI_FocusMenuIfExists();
@@ -3878,8 +3883,14 @@ void CL_Init( void ) {
 	cl_rate = Cvar_Get ("rate", "30000", CVAR_USERINFO | CVAR_ARCHIVE );
 	Cvar_Get ("snaps", "20", CVAR_USERINFO | CVAR_ARCHIVE );
 	Cvar_Get ("password", "", CVAR_USERINFO);
-	Cvar_Get ("dm_playermodel", "american_army", CVAR_USERINFO | CVAR_ARCHIVE );
-	Cvar_Get ("dm_playergermanmodel", "german_wehrmacht_soldier", CVAR_USERINFO | CVAR_ARCHIVE );
+	if (Com_PADataMounted()) {
+		Cvar_Get ("dm_playermodel", "", CVAR_USERINFO | CVAR_ARCHIVE );
+		Cvar_Get ("dm_playergermanmodel", "", CVAR_USERINFO | CVAR_ARCHIVE );
+		Cvar_Get ("ui_combatclass", "infantry", CVAR_USERINFO | CVAR_ARCHIVE );
+	} else {
+		Cvar_Get ("dm_playermodel", "american_army", CVAR_USERINFO | CVAR_ARCHIVE );
+		Cvar_Get ("dm_playergermanmodel", "german_wehrmacht_soldier", CVAR_USERINFO | CVAR_ARCHIVE );
+	}
 
 	//
 	// register our commands

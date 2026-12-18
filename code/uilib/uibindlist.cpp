@@ -109,10 +109,12 @@ UIFakkBindList::~UIFakkBindList()
 void UIFakkBindList::Filename(Event *ev)
 {
     // Bind children are parented to the list, not the menu container,
-    // so without this they miss the container's childVirtualDim
-    // (1024x768 on the PA shell panels) and fall back to the 640x480
-    // scale: frames get repositioned at the list scale but fonts
-    // render ~60% too large and clip in the 16px rows.
+    // so without this they miss the container's childVirtualDim and
+    // fall back to the 640x480 scale while the list itself scales
+    // with the container (AA menus). On PA data nothing inherits
+    // (SetVirtualScale) and list and children share the plain
+    // 640x480 scale the bindlist rect was authored in, so this is
+    // inert there.
     if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
         m_childVirtualDim[0] = m_virtualDim[0];
         m_childVirtualDim[1] = m_virtualDim[1];

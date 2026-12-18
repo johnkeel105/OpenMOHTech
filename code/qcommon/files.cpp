@@ -1957,7 +1957,13 @@ long FS_FOpenFileRead(const char *filename, fileHandle_t *file, qboolean uniqueF
 	for(search = fs_searchpaths; search; search = search->next)
 	{
 		// autoexec.cfg and q3config.cfg can only be loaded outside of pk3 files.
-		if (isLocalConfig && search->pack)
+		// Exception: retail PA ships autoexec.cfg inside its
+		// .rez paks and execs it; a .rez is first-party game
+		// data, not a downloadable pk3, so allow it there.
+		// q3config.cfg stays loose-only everywhere, and AA
+		// pk3 protection is unchanged.
+		if (isLocalConfig && search->pack
+			&& !(search->pack->isRez && !strcmp(filename, "autoexec.cfg")))
 			continue;
 
 		len = FS_FOpenFileReadDir(filename, search, file, uniqueFILE, qfalse);
