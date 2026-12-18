@@ -26,6 +26,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // stat tracking were EA/GameSpy account services. Those services
 // are gone and there is no login here. What replaces them is a
 // local backend, persisted in pa_social.cfg in the home config
+// (chat itself is real now: cl_pa_chat.cpp, the MOHAACL room)
 // dir (same place as pa_profile.cfg):
 //
 //   buddy "Call Sign" "host:port"   address optional, for Join
@@ -50,6 +51,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "cl_ui.h"
 #include "cl_pa_social.h"
+#include "cl_pa_chat.h"
 #include "../uilib/uilistbox.h"
 
 #include <vector>
@@ -71,7 +73,7 @@ static const char *paStatKeys[] = {
 };
 static const int paStatCount = sizeof(paStatKeys) / sizeof(paStatKeys[0]);
 
-static void PA_Social_Log(const char *line)
+void PA_Social_Log(const char *line)
 {
     g_chatLog.push_back(line);
     if (g_chatLog.size() > 200) {
@@ -92,7 +94,7 @@ static int PA_Social_FindBuddy(const char *name)
     return -1;
 }
 
-static bool PA_Social_IsIgnored(const char *name)
+bool PA_Social_IsIgnored(const char *name)
 {
     size_t i;
     for (i = 0; i < g_ignored.size(); i++) {
@@ -357,9 +359,9 @@ public:
         PA_Social_Load();
         DeleteAllItems();
         if (g_chatLog.empty()) {
-            AddItem("Local buddy list - no account, no chat service.", NULL);
-            AddItem("Add buddies with an address to Join their server.", NULL);
-            AddItem("Stats are kept locally in pa_social.cfg (pa_stats).", NULL);
+            AddItem("Community chat: #mohaacl on GameSurge - no login,", NULL);
+            AddItem("the same room as the MOHAACL launcher Chat tab.", NULL);
+            AddItem("Type below and send; pa_chat_users lists who is in.", NULL);
         }
         for (i = 0; i < g_chatLog.size(); i++) {
             AddItem(g_chatLog[i].c_str(), NULL);
@@ -546,8 +548,8 @@ static void PA_AddBuddyByHighlight_f(void)
     if (name && *name) {
         PA_Social_AddBuddy(name, "");
     } else {
-        // Retail added the highlighted chat user; there is no
-        // chat service, so open the add popup instead.
+        // Retail added the highlighted chat user; no highlight
+        // tracking yet, so open the add popup instead.
         Cbuf_AddText("pushmenu mp_popup_buddy_add\n");
         PA_Social_Log("Enter a call sign (and address via pa_buddy_add) to add a buddy.");
     }
@@ -593,13 +595,22 @@ static void PA_SendMessage_f(void)
     if (!message || !*message) {
         return;
     }
-    // No chat service exists; echo locally and say so rather
-    // than pretending anyone received it.
-    PA_Social_Log(
-        va("%s%s: %s", Cvar_VariableIntegerValue("moho_whisper") ? "(whisper) " : "",
-           name && *name ? name : "You", message)
-    );
-    PA_Social_Log("(local only - no chat service; message not sent)");
+    // MOHAACL chat room (cl_pa_chat.cpp): channel message, or a
+    // whisper to the selected buddy. Connects first if needed.
+    {
+        const PABuddy *buddy = PA_Social_Selected();
+        const char    *target = Cvar_VariableIntegerValue("moho_whisper") && buddy
+            ? buddy->name.c_str() : NULL;
+        if (!CL_PA_Chat_Send(message, target)) {
+            // Chat disabled/unavailable: echo locally and say so
+            // rather than pretending anyone received it.
+            PA_Social_Log(
+                va("%s%s: %s", target ? "(whisper) " : "",
+                   name && *name ? name : "You", message)
+            );
+            PA_Social_Log("(not sent - chat disabled or unavailable; pa_chat_enabled)");
+        }
+    }
     Cvar_Set("moho_chatroom_message", "");
 }
 
@@ -620,7 +631,8 @@ void CL_PA_Social_InitCommands(void)
     for (j = 0; j < paStatCount; j++) {
         Cvar_Get(va("pa_stat_%s", paStatKeys[j]), "0", 0);
     }
-    Cvar_Get("ui_chat_channel", "Local", CVAR_ARCHIVE);
+    Cvar_Get("ui_chat_channel", "#mohaacl", CVAR_ARCHIVE);
+    CL_PA_Chat_InitCommands();
     Cvar_Get("moho_name_to_find", "", 0);
     Cvar_Get("moho_email_to_find", "", 0);
     Cvar_Get("moho_add_buddy_reason", "", 0);

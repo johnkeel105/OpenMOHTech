@@ -133,6 +133,25 @@ void CG_ParseServerinfo(void)
 
     info           = CG_ConfigString(CS_SERVERINFO);
     cgs.gametype   = atoi(Info_ValueForKey(info, "g_gametype"));
+    if (!cgs.gametype) {
+        // Fallback: PA Invasion objective cvars overflow
+        // serverinfo (MAX_INFO_STRING), dropping g_gametype --
+        // which silently killed in-match chat (say/sayteam/
+        // messagemode gate on cgs.gametype) and team/weapon
+        // select. mapname survives (early key), so recover the
+        // gametype from it / the listen server's own cvar until
+        // the serverinfo ceiling itself is fixed; then this is
+        // a no-op. dm/*_inv is Invasion (6), other dm/ maps are
+        // at least multiplayer (1 = FFA when unknown).
+        const char *dmMap = Info_ValueForKey(info, "mapname");
+        if (!Q_stricmpn(dmMap, "dm/", 3)) {
+            cgs.gametype = strstr(dmMap, "_inv") ? 6 : 1;
+            cgi.Printf(
+                "CG_ParseServerinfo: g_gametype missing from serverinfo, "
+                "using %d for %s\n", cgs.gametype, dmMap
+            );
+        }
+    }
     cgs.dmflags    = atoi(Info_ValueForKey(info, "dmflags"));
     cgs.teamflags  = atoi(Info_ValueForKey(info, "teamflags"));
     cgs.fraglimit  = atoi(Info_ValueForKey(info, "fraglimit"));
@@ -146,7 +165,7 @@ void CG_ParseServerinfo(void)
         cgi.Cvar_Set("g_servertype", "2");
     }
 
-    cgi.Cvar_Set("cg_gametype", Info_ValueForKey(info, "g_gametype"));
+    cgi.Cvar_Set("cg_gametype", va("%d", cgs.gametype));
     cgi.Cvar_Set("cg_fraglimit", Info_ValueForKey(info, "fraglimit"));
     cgi.Cvar_Set("cg_timelimit", Info_ValueForKey(info, "timelimit"));
     cgi.Cvar_Set("cg_maxclients", Info_ValueForKey(info, "sv_gametype"));
@@ -168,16 +187,51 @@ void CG_ParseServerinfo(void)
     cgi.Cvar_Set("g_num_objectives", Info_ValueForKey(info, "g_num_objectives"));
     cgi.Cvar_Set("g_allied_side", Info_ValueForKey(info, "g_allied_side"));
     cgi.Cvar_Set("ui_hud_objective", Info_ValueForKey(info, "ui_hud_objective"));
-    cgi.Cvar_Set("ui_scoreboard_objective", Info_ValueForKey(info, "ui_scoreboard_objective"));
-    cgi.Cvar_Set("ui_scoreboard_team_icon", Info_ValueForKey(info, "ui_scoreboard_team_icon"));
+    // Server publishes the objective text once (serverinfo is
+    // 1350 bytes); mirror it to the scoreboard linkcvar here.
+    {
+        const char *objText = Info_ValueForKey(info, "ui_scoreboard_objective");
+        cgi.Cvar_Set(
+            "ui_scoreboard_objective",
+            *objText ? objText : Info_ValueForKey(info, "ui_hud_objective")
+        );
+    }
+    // One-char codes from pa_invasion.cpp, expanded to the retail
+    // texture paths the .urc linkcvars draw.
+    {
+        const char *icon = Info_ValueForKey(info, "ui_scoreboard_team_icon");
+        cgi.Cvar_Set(
+            "ui_scoreboard_team_icon",
+            !strcmp(icon, "a")   ? "textures/hud/scoreboard_allies"
+            : !strcmp(icon, "x") ? "textures/hud/scoreboard_axis"
+                                 : icon
+        );
+    }
     cgi.Cvar_Set("cg_show_dmobj1", Info_ValueForKey(info, "cg_show_dmobj1"));
     cgi.Cvar_Set("cg_show_dmobj2", Info_ValueForKey(info, "cg_show_dmobj2"));
     cgi.Cvar_Set("cg_show_dmobj3", Info_ValueForKey(info, "cg_show_dmobj3"));
     cgi.Cvar_Set("cg_show_dmobj4", Info_ValueForKey(info, "cg_show_dmobj4"));
-    cgi.Cvar_Set("invader_obj1_flag", Info_ValueForKey(info, "invader_obj1_flag"));
-    cgi.Cvar_Set("invader_obj2_flag", Info_ValueForKey(info, "invader_obj2_flag"));
-    cgi.Cvar_Set("invader_obj3_flag", Info_ValueForKey(info, "invader_obj3_flag"));
-    cgi.Cvar_Set("invader_obj4_flag", Info_ValueForKey(info, "invader_obj4_flag"));
+    {
+        int i;
+        for (i = 1; i <= 4; i++) {
+            char        key[32];
+            const char *code;
+            const char *path;
+
+            Com_sprintf(key, sizeof(key), "invader_obj%d_flag", i);
+            code = Info_ValueForKey(info, key);
+            path = !strcmp(code, "a")
+                       ? "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_allies1"
+                   : !strcmp(code, "A")
+                       ? "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_allies1_bam"
+                   : !strcmp(code, "x")
+                       ? "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_axis1"
+                   : !strcmp(code, "X")
+                       ? "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_axis1_bam"
+                       : code;
+            cgi.Cvar_Set(key, path);
+        }
+    }
     cgi.Cvar_Set("cg_scoreboardpic", Info_ValueForKey(info, "g_scoreboardpic"));
     cgi.Cvar_Set("cg_scoreboardpicover", Info_ValueForKey(info, "g_scoreboardpicover"));
     mapChecksumStr = Info_ValueForKey(info, "sv_mapChecksum");

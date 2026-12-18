@@ -1532,19 +1532,42 @@ char *Cvar_InfoString(int bit)
 {
 	static char	info[MAX_INFO_STRING];
 	cvar_t	*var;
+	int i;
+
+	// Essential keys first: MAX_INFO_STRING is a hard ceiling and
+	// Info_SetValueForKey drops whatever does not fit, in cvar
+	// list order.  Pacific Invasion publishes enough objective
+	// cvars to overflow it, which used to drop g_gametype itself
+	// (cg_gametype stayed empty and team/class select no-opped).
+	// Later passes skip keys already present: re-adding a key
+	// removes it first, so an overflow there would lose it.
+	static const char *priority[] = {
+		"g_gametype", "mapname", "sv_hostname", "sv_maxclients",
+		"protocol", "version", "com_gamename", "dmflags",
+		"fraglimit", "timelimit", "g_gametypestring", NULL
+	};
 
 	info[0] = 0;
+
+	for (i = 0; priority[i]; i++)
+	{
+		var = Cvar_FindVar(priority[i]);
+		if (var && (var->flags & bit))
+			Info_SetValueForKey(info, var->name, var->string);
+	}
 
 	// start with read-only variable so they appear first
 	for (var = cvar_vars; var; var = var->next)
 	{
-		if (var->name && (var->flags & bit) && (var->flags & CVAR_ROM))
+		if (var->name && (var->flags & bit) && (var->flags & CVAR_ROM)
+			&& !*Info_ValueForKey(info, var->name))
 			Info_SetValueForKey(info, var->name, var->string);
 	}
 
 	for(var = cvar_vars; var; var = var->next)
 	{
-		if (var->name && (var->flags & bit) && !(var->flags & CVAR_ROM))
+		if (var->name && (var->flags & bit) && !(var->flags & CVAR_ROM)
+			&& !*Info_ValueForKey(info, var->name))
 			Info_SetValueForKey (info, var->name, var->string);
 	}
 

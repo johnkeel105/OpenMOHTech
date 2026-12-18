@@ -109,6 +109,12 @@ const char *GS_GetGameName(unsigned int index)
 
 const char *GS_GetCurrentGameName()
 {
+    // Pacific Assault registers as retail "mohpa" (the client
+    // master query already asks for mohpa; heartbeat used to
+    // register mohaa, so PA servers could never list).
+    if (Com_PADataMounted()) {
+        return Com_MasterGameName();
+    }
     return GS_GetGameName(com_target_game->integer);
 }
 
@@ -353,6 +359,18 @@ qboolean SV_InitGamespy()
 
     strcpy(gamemode, "openplaying");
     strcpy(secret_key, secret_gs_key);
+    // mohpa's GameSpy secret is unknown/unregistered; a master
+    // that registers it can supply one via pa_master_secret
+    // (same cvar the client query uses).  Without it the AA key
+    // is sent and a strict master may reject the heartbeat --
+    // LAN/direct/bookmarks are unaffected.
+    {
+        const char *pa_secret = Cvar_VariableString("pa_master_secret");
+        if (Com_PADataMounted() && pa_secret && *pa_secret) {
+            Q_strncpyz(secret_key, pa_secret, sizeof(secret_key));
+        }
+    }
+    Com_Printf("Gamespy heartbeat gamename %s\n", gs_game_name);
 
     net_ip           = Cvar_Get("net_ip", "localhost", CVAR_LATCH);
     net_gamespy_port = Cvar_Get("net_gamespy_port", va("%i", GAMESPY_DEFAULT_PORT), CVAR_LATCH);

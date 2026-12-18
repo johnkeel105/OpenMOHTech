@@ -879,6 +879,38 @@ qboolean Player::CondCrouch(Conditional& condition)
     return (last_ucmd.upmove) < 0;
 }
 
+// Stance edges consume on first true: EvaluateState re-evaluates
+// within one Think, and an unconsumed edge would bounce
+// STAND<->PRONE_IDLE until the infinite-loop guard drops the
+// server.  (A transition then blocked by CHECK_HEIGHT loses the
+// edge, like retail +PRONE.)
+qboolean Player::CondCrouchToggle(Conditional& condition)
+{
+    if (m_iPAStancePending == 1) {
+        m_iPAStancePending = 0;
+        return true;
+    }
+    return false;
+}
+
+qboolean Player::CondProne(Conditional& condition)
+{
+    if (m_iPAStancePending == 2) {
+        m_iPAStancePending = 0;
+        return true;
+    }
+    return false;
+}
+
+qboolean Player::CondStand(Conditional& condition)
+{
+    if (m_iPAStancePending == 3) {
+        m_iPAStancePending = 0;
+        return true;
+    }
+    return false;
+}
+
 qboolean Player::CondJumpFlip(Conditional& condition)
 {
     return velocity.z < (sv_gravity->value * 0.5f);
@@ -1968,6 +2000,9 @@ Condition<Player> Player::m_conditions[] = {
     {"STRAFE_RIGHT",                    &Player::CondStrafeRight             },
     {"JUMP",                            &Player::CondJump                    },
     {"CROUCH",                          &Player::CondCrouch                  },
+    {"CROUCH_TOGGLE",                   &Player::CondCrouchToggle            },
+    {"PRONE",                           &Player::CondProne                   },
+    {"STAND",                           &Player::CondStand                   },
     {"DO_JUMP_FLIP",                    &Player::CondJumpFlip                },
     {"ANIMDONE_LEGS",                   &Player::CondAnimDoneLegs            },
     {"ANIMDONE_TORSO",                  &Player::CondAnimDoneTorso           },

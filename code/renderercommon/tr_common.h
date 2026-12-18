@@ -124,6 +124,7 @@ extern cvar_t *r_ext_texture_env_add;
 
 extern cvar_t *r_ext_texture_filter_anisotropic;
 extern cvar_t *r_ext_max_anisotropy;
+extern cvar_t *r_ext_max_anisotropy;
 
 extern cvar_t *r_stereoEnabled;
 

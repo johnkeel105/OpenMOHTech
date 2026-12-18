@@ -864,18 +864,35 @@ spawn_t	spawns[] = {
 const char *G_FixTIKIPath(const char *in) {
 	static char path[256];
 	void *buffer;
+	char *p;
 
 	if(in[0] == '*')
 		return in; // that's a bsp inline model
-	if(gi.FS_ReadFile( in, &buffer ) > 0) {
-		return in;
+	// PA entity models arrive as "models\\..." (backslashes):
+	// normalize and collapse a doubled "models/models/" prefix
+	// (the old code checked `in` twice and never the prefixed
+	// path, and leaked both read buffers).
+	Q_strncpyz(path, in, sizeof(path));
+	for(p = path; *p; p++) {
+		if(*p == '\\') *p = '/';
 	}
-	Q_strncpyz(path,"models/", sizeof(path));
-	Q_strcat(path,sizeof(path),in);
-	if( gi.FS_ReadFile( in, &buffer ) > 0 ) {
+	while(!Q_stricmpn("models/models/", path, 14)) {
+		memmove(path, path + 7, strlen(path + 7) + 1);
+	}
+	if(gi.FS_ReadFile( path, &buffer ) > 0) {
+		gi.FS_FreeFile( buffer );
 		return path;
 	}
-	return in;
+	if(Q_stricmpn("models/", path, 7)) {
+		char prefixed[256];
+		Com_sprintf(prefixed, sizeof(prefixed), "models/%s", path);
+		if(gi.FS_ReadFile( prefixed, &buffer ) > 0) {
+			gi.FS_FreeFile( buffer );
+			Q_strncpyz(path, prefixed, sizeof(path));
+			return path;
+		}
+	}
+	return path;
 }
 
 /*

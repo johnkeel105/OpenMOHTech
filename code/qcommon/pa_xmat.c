@@ -63,6 +63,14 @@ static int PA_XMatXmlInt( const char *begin, const char *end,
 	return fallback;
 }
 
+static float PA_XMatXmlFloat( const char *begin, const char *end,
+		const char *prop, float fallback ) {
+	char buf[32];
+	if ( PA_XMatXmlProp( begin, end, prop, buf, sizeof( buf ) ) )
+		return (float)atof( buf );
+	return fallback;
+}
+
 static void PA_XMatNormalize( char *path ) {
 	int i;
 	for ( i = 0; path[i]; i++ ) {
@@ -230,6 +238,7 @@ static qboolean PA_XMatParse( const char *path, const char *xml,
 	def->cullMode = PA_XMatXmlInt( xml, end, "cull_mode", -1 );
 	def->fogEnable = PA_XMatXmlInt( xml, end, "fog_enable", -1 );
 	def->sortKey = PA_XMatXmlInt( xml, end, "sortkey", 0 );
+	def->specular = PA_XMatXmlFloat( xml, end, "specular", 0.0f );
 	def->validStages = PA_XMatXmlInt( xml, end,
 		"valid_texture_stages", 0 );
 

@@ -32,6 +32,8 @@ typedef struct paWldInstance_s {
 	int		havoc;
 	int		shadowFlags;
 	int		uniqueId;
+	char	material[PA_WLD_MAX_MODEL];	// WaterObjectDesc material_name
+	int		waterType;		// WaterObjectDesc water_type (2 ocean, 16 river)
 	qboolean modelMissing;			// .gr2 not found in filesystem
 } paWldInstance_t;
 

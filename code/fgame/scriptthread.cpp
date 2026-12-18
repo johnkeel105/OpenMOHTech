@@ -163,6 +163,46 @@ Event EV_ScriptThread_GetToUpper
     EV_RETURN
 );
 // Pacific Assault dialect: DebugPrintLn(...) / debugprintln "..." arg
+// Pacific Assault shell stats: retail engine stats file behind
+// these commands ships nowhere in the paks; profile cvars
+// (cl_ui pa_profile.cfg) substitute.  They must exist as
+// commands or shell_global.scr threads stop at them.
+Event EV_ScriptThread_UpdatePlayerStats
+(
+    "updateplayerstats",
+    EV_DEFAULT,
+    "S",
+    "mission",
+    "Refresh shell stats UI from profile (Pacific Assault)",
+    EV_NORMAL
+);
+Event EV_ScriptThread_LoadStatsFromFile
+(
+    "loadstatsfromfile",
+    EV_DEFAULT,
+    "S",
+    "which",
+    "Load player stats file (Pacific Assault)",
+    EV_NORMAL
+);
+Event EV_ScriptThread_GetMedalNumber
+(
+    "getmedalnumber",
+    EV_DEFAULT,
+    "s",
+    "medal",
+    "Medal count (Pacific Assault)",
+    EV_RETURN
+);
+Event EV_ScriptThread_HasHeroMoment
+(
+    "hasheromoment",
+    EV_DEFAULT,
+    "i",
+    "moment",
+    "Hero moment earned (Pacific Assault)",
+    EV_RETURN
+);
 Event EV_ScriptThread_DebugPrintln
 (
     "debugprintln",
@@ -2195,6 +2235,10 @@ CLASS_DECLARATION(Listener, ScriptThread, NULL) {
     {&EV_ScriptThread_GetToLower,              &ScriptThread::GetToLower              },
     {&EV_ScriptThread_GetToUpper,              &ScriptThread::GetToUpper              },
     {&EV_ScriptThread_DebugPrintln,            &ScriptThread::DPrintln                },
+    {&EV_ScriptThread_UpdatePlayerStats,       &ScriptThread::UpdatePlayerStats       },
+    {&EV_ScriptThread_LoadStatsFromFile,       &ScriptThread::LoadStatsFromFile       },
+    {&EV_ScriptThread_GetMedalNumber,          &ScriptThread::GetMedalNumber          },
+    {&EV_ScriptThread_HasHeroMoment,           &ScriptThread::HasHeroMoment           },
     {&EV_ScriptThread_Vector_Length,           &ScriptThread::Vector_Length           },
     {&EV_ScriptThread_Vector_Normalize,        &ScriptThread::Vector_Normalize        },
     {&EV_ScriptThread_Vector_Add,              &ScriptThread::Vector_Add              },
@@ -2722,6 +2766,33 @@ void ScriptThread::GetAbs(Event *ev)
         }
         ev->AddFloat(fabs(ev->GetFloat(1)));
     }
+}
+
+void ScriptThread::UpdatePlayerStats(Event *ev)
+{
+    // Shell stats UI refresh: profile cvars already carry the
+    // values the menus link to; nothing to recompute, and the
+    // thread must continue past this command.
+    (void)ev;
+}
+
+void ScriptThread::LoadStatsFromFile(Event *ev)
+{
+    (void)ev;
+}
+
+void ScriptThread::GetMedalNumber(Event *ev)
+{
+    char cvar[128];
+    Com_sprintf(cvar, sizeof(cvar), "pa_medal_%s", ev->GetString(1));
+    ev->AddInteger(gi.Cvar_Get(cvar, "0", 0)->integer);
+}
+
+void ScriptThread::HasHeroMoment(Event *ev)
+{
+    char cvar[128];
+    Com_sprintf(cvar, sizeof(cvar), "pa_hero%i", ev->GetInteger(1));
+    ev->AddInteger(gi.Cvar_Get(cvar, "0", 0)->integer);
 }
 
 void ScriptThread::GetToLower(Event *ev)

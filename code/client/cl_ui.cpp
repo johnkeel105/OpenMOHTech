@@ -29,6 +29,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../qcommon/q_version.h"
 
 #include "cl_ui.h"
+#include "../uilib/uiwidget.h"
 #include "cl_uigamespy.h"
 
 #include <chrono>
@@ -111,6 +112,7 @@ cvar_t        *ui_console;
 cvar_t        *ui_newvidmode;
 cvar_t        *ui_crosshair;
 cvar_t        *ui_compass;
+cvar_t        *ui_compass_position;
 cvar_t        *ui_weaponsbar;
 cvar_t        *ui_weaponsbartime;
 cvar_t        *ui_itemsbar;
@@ -1881,11 +1883,77 @@ static qboolean UI_PA_IsShellMap(void)
     return Q_stricmpn(base, "shell_", 6) == 0 ? qtrue : qfalse;
 }
 
+/*
+====================
+UI_PA_ShellDataPresent
+
+Pacific Assault data mounted: the shell root menu only exists in
+the .rez UI set. Allied Assault data has "main" instead. Used by
+CL_Frame to boot straight into the shell on a bare exe launch
+(and to return there after an MP disconnect) instead of pushing
+the nonexistent AA "main" menu every frame.
+====================
+*/
+qboolean UI_PA_ShellDataPresent(void)
+{
+    return menuManager.FindMenu("shell_mainmenu") ? qtrue : qfalse;
+}
+
+/*
+====================
+UI_PA_ApplyCompassPosition
+
+ui_compass_position: 0 top-left (retail authored align), 1
+top-right. Applied live whenever the cvar, the video size, or
+the compass container (menu reload / vid_restart) changes.
+Right side hugs the screen's right edge, mirroring the left
+panel hug, not the pillarboxed 4:3 canvas edge (which would
+leave it ~240px in at 1920x1080); the 20-authored-px shift
+mirrors the face's 10px left inset (face rect 10,10,124,124 in
+a 124-wide menu), so the face sits 10px from either edge.
+====================
+*/
+static void UI_PA_ApplyCompassPosition(void)
+{
+    static UIWidget *appliedFor   = NULL;
+    static int       appliedPos   = -1;
+    static int       appliedWidth = -1;
+    UIWidget        *container;
+    int              pos;
+
+    if (!hud_compass || !ui_compass_position) {
+        return;
+    }
+    container = hud_compass->GetContainerWidget();
+    if (!container) {
+        return;
+    }
+    pos = ui_compass_position->integer ? 1 : 0;
+    if (appliedFor == container && appliedPos == pos && appliedWidth == uid.vidWidth) {
+        return;
+    }
+    appliedFor   = container;
+    appliedPos   = pos;
+    appliedWidth = uid.vidWidth;
+
+    container->setAlign(pos ? (WA_RIGHT | WA_TOP) : (WA_LEFT | WA_TOP));
+    container->Realign();
+    if (pos) {
+        UIRect2D frame = container->getFrame();
+        float    scale = container->getVirtualScale()[0];
+
+        frame.pos.x = uid.vidWidth - frame.size.width - 20.0f * scale;
+        container->setFrame(frame);
+    }
+    Com_Printf("UI: compass position %s\n", pos ? "top-right" : "top-left");
+}
+
 void UI_Update(void)
 {
     Menu    *currentMenu;
 
     UI_PA_PollShellCvars();
+    UI_PA_ApplyCompassPosition();
     UIRect2D frame;
 
     re.SetRenderTime(cls.realtime);
@@ -3816,6 +3884,16 @@ void UI_MenuEscape(const char *name)
 
     if (menuManager.CurrentMenu()) {
         menuManager.PopMenu(qtrue);
+    } else if (!Q_stricmp(name, "main") && clc.state > CA_PRIMED && cg_gametype->integer > 0
+               && menuManager.FindMenu("dm_mainmohpa")) {
+        // Pacific Assault multiplayer: retail Esc menu (Options /
+        // Bookmark / Select Team / loadout / Player Setup / Quit).
+        // The loadout button label is a linkcvar retail's engine
+        // maintained; seed it or the button is blank.
+        if (!*Cvar_VariableString("ui_escapeMenuLoadoutString")) {
+            Cvar_Set("ui_escapeMenuLoadoutString", "Change Loadout");
+        }
+        UI_PushMenu("dm_mainmohpa");
     } else if (!Q_stricmp(name, "main") && clc.state > CA_PRIMED && cg_gametype->integer > 0) {
         // multiplayer
         UI_PushMenu("dm_main");
@@ -6283,6 +6361,9 @@ void CL_InitializeUI(void)
     ui_debugload       = Cvar_Get("ui_debugload", "0", 0);
     Cvar_Get("ui_signshader", "", 0);
     ui_compass             = Cvar_Get("ui_compass", "1", 0);
+    // Compass corner (John, 2026-12-17): 0 = top-left (retail),
+    // 1 = top-right. Archived, applied live in UI_Update.
+    ui_compass_position    = Cvar_Get("ui_compass_position", "0", CVAR_ARCHIVE);
     ui_newvidmode          = Cvar_Get("ui_newvidmode", "-1", 0);
     ui_inventoryfile       = Cvar_Get("ui_inventoryfile", "global/inventory.txt", 0);
     ui_drawcoords          = Cvar_Get("ui_drawcoords", "0", 0);

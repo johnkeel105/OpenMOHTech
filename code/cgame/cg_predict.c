@@ -529,6 +529,16 @@ void CG_PredictPlayerState(void)
 
     cg_pmove.protocol = cg_protocol;
 
+    // Pacific Assault MP maps (_inv) predict with the same
+    // relaxed walk-normal/step the server uses (player.cpp
+    // SetMoveInfo, PA-gated by .wld there); AA keeps 0.7/18.
+    cg_pmove.walkNormal = 0;
+    cg_pmove.stepSize   = 0;
+    if (strstr(cgs.mapname, "_inv") || strstr(cgs.mapname, "_INV")) {
+        cg_pmove.walkNormal = cgi.Cvar_Get("pa_walk_normal", "0.45", 0)->value;
+        cg_pmove.stepSize   = cgi.Cvar_Get("pa_step_size", "32", 0)->value;
+    }
+
     // save the state before the pmove so we can detect transitions
     oldPlayerState = cg.predicted_player_state;
 

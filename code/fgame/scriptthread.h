@@ -142,6 +142,10 @@ protected:
     //////////
     // Pacific Assault dialect
     void GetToLower(Event *ev);
+    void UpdatePlayerStats(Event *ev);
+    void LoadStatsFromFile(Event *ev);
+    void GetMedalNumber(Event *ev);
+    void HasHeroMoment(Event *ev);
     void GetToUpper(Event *ev);
     void GetSelf(Event *ev);
     void Vector_Length(Event *ev);
