@@ -57,6 +57,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../uilib/uilabel.h"
 #include "../uilib/uilistbox.h"
 #include "../uilib/uiwinman.h"
+#include "../qcommon/localization.h"
 
 // Defined in cl_ui.cpp; not declared in cl_ui.h.
 void UI_PopMenu(qboolean restore_cvars);
@@ -331,8 +332,9 @@ Find Another / PLAY buttons, the InstantAction widget behind
 them). The upper Welcome box expands down to where the lower
 box ended (authored y 121+166 -> bottom 396 = 323+73) and the
 NewsBuffer area inside it expands with it, leaving one big
-panel with a placeholder info line; real information goes
-there later. Retail .urc untouched, reshaped in place on
+panel. The four found-game labels are repurposed as the
+info text (version / state / goal, below). Retail .urc
+untouched, reshaped in place on
 every show. Disable, not just hide: ShowMenu re-shows enabled
 widgets. Rect targets keep authored widths so
 PA_MP_SetWidgetRect stays idempotent across re-shows.
@@ -341,13 +343,24 @@ PA_MP_SetWidgetRect stays idempotent across re-shows.
 static void PA_MP_ApplyWelcomePanel(void)
 {
     Menu *menu = menuManager.FindMenu("mp_Welcome_vet");
-    int   i, hidden = 0;
-    bool  placeholderDone = false;
+    int   i, hidden = 0, infoLine = 0;
+    static const char *infoText[] = {
+        "OpenMOHTech Pacific Assault v.09",
+        "Goal: playable online - host or join, no account needed.",
+        "Community chat is back: #mohaacl on the Community tab.",
+        "Find Game lists LAN + internet servers. Create Game hosts.",
+    };
 
     if (!menu) {
         return;
     }
-    Cvar_Get("ui_welcome_info", "Multiplayer information will appear here.", 0);
+    for (i = 0; i < 4; i++) {
+        Cvar_Set(va("ui_welcome_info%d", i + 1), infoText[i]);
+    }
+    if (!Q_stricmp(Cvar_VariableString("ui_name"), "UnnamedSoldier")
+        || !*Cvar_VariableString("ui_name")) {
+        Cvar_Set("ui_welcome_info4", "Set your call sign in Player Setup (MP Settings).");
+    }
     for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
         UIWidget   *wid   = menu->m_itemlist.ObjectAt(i);
         const char *title = wid->getTitle();
@@ -363,17 +376,15 @@ static void PA_MP_ApplyWelcomePanel(void)
             wid->Enable();
             wid->setShow(true);
             PA_MP_SetWidgetRect(wid, 558.0f, 48.0f, 157.0f, 558.0f, 231.0f);
-        } else if (!placeholderDone
-                   && (!Q_stricmp(cvar, "ui_welcome_info") || !Q_stricmp(cvar, "ia_found_game"))
+        } else if (infoLine < 4 && !strnicmp(cvar, "ia_", 3)
                    && wid->isSubclassOf(UILabel)) {
-            // First found-game label repurposed as the placeholder
-            // info line inside the expanded panel.
+            // Found-game labels repurposed as info lines inside
+            // the expanded panel, in authored order.
             UILabel *label = static_cast<UILabel *>(wid);
             Event   *fg    = new Event("fgcolor");
 
-            placeholderDone = true;
             label->ClearLinkStrings();
-            label->LinkCvar("ui_welcome_info");
+            label->LinkCvar(va("ui_welcome_info%d", infoLine + 1));
             fg->AddFloat(0.85f);
             fg->AddFloat(0.85f);
             fg->AddFloat(0.85f);
@@ -381,7 +392,8 @@ static void PA_MP_ApplyWelcomePanel(void)
             wid->ProcessEvent(fg);
             wid->Enable();
             wid->setShow(true);
-            PA_MP_SetWidgetRect(wid, 360.0f, 48.0f, 184.0f, 360.0f, 16.0f);
+            PA_MP_SetWidgetRect(wid, 360.0f, 48.0f, 184.0f + 28.0f * infoLine, 360.0f, 16.0f);
+            infoLine++;
         } else if (!Q_stricmp(title, "SHELL:IPLabel") || !Q_stricmp(title, "SHELL:IPFind")
                    || !Q_stricmp(title, "SHELL:IPPlay")
                    || !Q_stricmp(wid->getName(), "vetWelcomeIA")
@@ -613,6 +625,11 @@ static void PA_MP_SwapMenu(const char *name)
 {
     // The stat-tracking/enlist screens never show, however a
     // stuffed command names them.
+    if (!Q_stricmp(name, "mp_setup_instantplay")) {
+        // Instant Play is off; no stuffed command resurrects it.
+        Com_Printf("swapmenu: mp_setup_instantplay removed (Instant Play off)\n");
+        name = "mp_setup_Settings";
+    }
     if (!Q_stricmp(name, "mp_create_wizard_6_login")
         || !Q_stricmp(name, "mp_create_wizard_6_nologin")) {
         Cvar_SetValue("ui_stat_tracking", 0);
@@ -640,6 +657,10 @@ static void PA_MP_SwapMenu(const char *name)
     }
     if (!Q_stricmp(name, "mp_setup_Settings")) {
         CL_PA_MP_ApplySettings();
+    }
+    if (!Q_stricmp(name, "mp_medals")) {
+        extern void CL_PA_MP_ApplyMedals(void);
+        CL_PA_MP_ApplyMedals();
     }
     PA_MP_AlignSelectedTab(name);
     PA_MP_HidePunkBuster(name);
@@ -685,11 +706,15 @@ static void PA_MP_ShowWelcome(const char *why)
     const char *name = PA_MP_SyncCallSign();
 
     Cvar_Set("ui_Welcome_message", va("Welcome, %s", name));
-    if (!Q_stricmp(name, "UnnamedSoldier")) {
-        Cvar_Set("ui_welcome_info",
-                 "Set your call sign in Player Setup.");
-    }
     PA_MP_SwapMenu("mp_Welcome_vet");
+    // Community chat connects as soon as the MP Welcome tab is
+    // reached, not only when the Community tab is opened, so
+    // rooms/announcements are live while browsing servers.
+    // PA_Chat_Connect is phase-guarded; re-shows are no-ops.
+    {
+        extern void CL_PA_Chat_AutoConnect(void);
+        CL_PA_Chat_AutoConnect();
+    }
     Com_Printf("%s: no login required, welcome '%s'\n", why, name);
 }
 
@@ -721,6 +746,12 @@ void CL_PA_MP_ApplySettings(void)
         const char *cvar     = wid->getCvarName();
         str         material = wid->getMaterialName();
 
+        if (strstr(wid->getCommand().c_str(), "mp_setup_instantplay")) {
+            // Instant Play is off (user decision): its settings
+            // tab is gone; Find Game / Create Game replace it.
+            wid->Disable();
+            wid->setShow(false);
+        }
         if (!Q_stricmp(wid->getName(), "settingsEnlist")) {
             wid->setTitle("Save");
             wid->LinkCommand("applySettings");
@@ -1796,6 +1827,139 @@ static void PA_MP_UiDescSelect_f(void)
     }
 }
 
+
+/*
+====================
+Medals tab: Allied/Axis rank & medals, local only
+
+Retail commands the .urc stuffs but nothing implemented:
+showmedals <0/1> (Allied/Axis radio buttons), describemedal
+<0-9> (medal hover: 0-4 Allied, 5-9 Axis), and the medal
+click stuffcommand (altmenuwidgetcommand + pushmenu
+mp_medals_viewer). User decision: medal clicks do not open
+the viewer submenu -- a click just describes the medal, same
+as hover. The Allied/Axis buttons toggle which side's five
+medals show and which local rank is listed.
+
+Rank is local storage only (pa_rank_allied / pa_rank_axis,
+archived, 0-16 into the retail MOHO:AlliedRankN /
+MOHO:AxisRankN names in the CSF). Retail rank/medal earning
+was EA stat tracking; no earning thresholds ship in the held
+data (CSF medal text is historical description only), so
+nothing here invents criteria or grants medals/rank -- the
+stored rank is displayed, and ui_medals_message says the
+medals are not earned yet rather than faking a collection.
+====================
+*/
+static const char *paAlliedRanks[] = {
+    "Private", "Private 1st Class", "Corporal", "Sergeant",
+    "Platoon Sergeant", "Gunnery Sergeant", "Sergeant Major",
+    "2nd Lieutenant", "1st Lieutenant", "Captain", "Major",
+    "Lieutenant Colonel", "Colonel", "Brigadier General",
+    "Major General", "Lieutenant General", "General",
+};
+static const char *paAxisRanks[] = {
+    "Nito-Hei", "Itto-Hei", "Joto-Hei", "Heicho", "Gocho",
+    "Gunso", "Socho", "Juni", "Shoi", "Chui", "Taii",
+    "Shosa", "Chusa", "Taisa", "Shosho", "Chujo", "Taisho",
+};
+
+static void PA_MP_DescribeMedal(int which)
+{
+    const char *nameKey, *descKey;
+
+    if (which < 0 || which > 9) {
+        Com_Printf("Usage: describemedal <which>\n");
+        return;
+    }
+    if (which < 5) {
+        // Retail key really is MedalNameAllisdN (sic).
+        nameKey = va("SHELL:MedalNameAllisd%d", which + 1);
+        descKey = va("SHELL:MedalDescAllied%d", which + 1);
+    } else {
+        nameKey = va("SHELL:MedalNameAxis%d", which - 4);
+        descKey = va("SHELL:MedalDescAxis%d", which - 4);
+    }
+    Cvar_Set("ui_medal_name", Sys_LV_CL_ConvertString(nameKey));
+    Cvar_Set("ui_medal_desc", Sys_LV_CL_ConvertString(descKey));
+}
+
+static void PA_MP_DescribeMedal_f(void)
+{
+    if (Cmd_Argc() <= 1) {
+        Com_Printf("Usage: describemedal <which>\n");
+        return;
+    }
+    PA_MP_DescribeMedal(atoi(Cmd_Argv(1)));
+}
+
+void CL_PA_MP_ApplyMedals(void)
+{
+    Menu *menu = menuManager.FindMenu("mp_medals");
+    int   i, axis, rank;
+
+    Cvar_Get("ui_showmedals", "0", CVAR_ARCHIVE);
+    Cvar_Get("pa_rank_allied", "0", CVAR_ARCHIVE);
+    Cvar_Get("pa_rank_axis", "0", CVAR_ARCHIVE);
+    axis = Cvar_VariableIntegerValue("ui_showmedals") ? 1 : 0;
+    rank = Cvar_VariableIntegerValue(axis ? "pa_rank_axis" : "pa_rank_allied");
+    if (rank < 0) {
+        rank = 0;
+    } else if (rank > 16) {
+        rank = 16;
+    }
+    Cvar_Set("ui_player_rank", axis ? paAxisRanks[rank] : paAlliedRanks[rank]);
+    Cvar_Set("ui_medals_message", Sys_LV_CL_ConvertString("SHELL:NoMedalsMessage"));
+    if (!menu) {
+        return;
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid  = menu->m_itemlist.ObjectAt(i);
+        const char *name = wid->getName();
+        bool        isAxisMedal = !strnicmp(name, "axis", 4);
+        bool        isAlliedMedal = !strnicmp(name, "allied", 6);
+
+        if (!isAxisMedal && !isAlliedMedal) {
+            continue;
+        }
+        // Click describes, never opens the viewer submenu.
+        {
+            static const char *medalNames[] = {
+                "alliedExpertRifle", "alliedUnitCitation", "alliedSilverStar",
+                "alliedMarineCorps", "alliedNavyService", "axisSharpShooter",
+                "axisRisingSun", "axisSacredTreasure", "axisRibbon", "axisKite",
+            };
+            int m;
+            for (m = 0; m < 10; m++) {
+                if (!Q_stricmp(name, medalNames[m])) {
+                    wid->LinkCommand(va("describemedal %d", m));
+                    break;
+                }
+            }
+        }
+        if (isAxisMedal == (axis != 0)) {
+            wid->Enable();
+            wid->setShow(true);
+        } else {
+            wid->Disable();
+            wid->setShow(false);
+        }
+    }
+    PA_MP_DescribeMedal(axis ? 5 : 0);
+    Com_Printf("pa_mp: medals %s, rank %s (local)\n",
+               axis ? "Axis" : "Allied", Cvar_VariableString("ui_player_rank"));
+}
+
+static void PA_MP_ShowMedals_f(void)
+{
+    if (Cmd_Argc() <= 1) {
+        Com_Printf("Usage: showmedals <0/1>\n");
+        return;
+    }
+    Cvar_SetValue("ui_showmedals", atoi(Cmd_Argv(1)) ? 1 : 0);
+    CL_PA_MP_ApplyMedals();
+}
+
 void CL_PA_MP_InitCommands(void)
 {
     // Name-only login page by default; 0 = retail EA login page.
@@ -1850,6 +2014,8 @@ void CL_PA_MP_InitCommands(void)
     // deliberately stay unregistered here so they forward to
     // the server, like join_team).
     Cmd_AddCommand("uidescselect", PA_MP_UiDescSelect_f);
+    Cmd_AddCommand("showmedals", PA_MP_ShowMedals_f);
+    Cmd_AddCommand("describemedal", PA_MP_DescribeMedal_f);
 
     // Find Game server browser: LAN + direct IP/bookmarks, master
     // placeholder, no login (cl_pa_browser.cpp).

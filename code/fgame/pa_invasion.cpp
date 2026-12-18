@@ -455,6 +455,26 @@ bool PA_Invasion_Active(void)
     return pa_active && !pa_finished;
 }
 
+bool PA_Invasion_ObjectivePos(int i, float *x, float *y)
+{
+    static char parsedMap[MAX_QPATH];
+    const char *mapname = level.mapname.c_str();
+    if (!pa_active && Q_stricmp(parsedMap, mapname)) {
+        Q_strncpyz(parsedMap, mapname, sizeof(parsedMap));
+        if ((strstr(mapname, "_inv") || strstr(mapname, "_INV"))
+            && gi.FS_ReadFile(va("maps/%s.wld", mapname), NULL, qtrue) != -1) {
+            PA_ParseMapScript(mapname);
+            PA_ResolveObjectivePositions();
+        }
+    }
+    if (i < 0 || i >= pa_numObjectives || !pa_objectives[i].hasPos) {
+        return false;
+    }
+    *x = pa_objectives[i].pos[0];
+    *y = pa_objectives[i].pos[1];
+    return true;
+}
+
 static void PA_Finish(int winningTeam, const char *why)
 {
     if (pa_finished) {

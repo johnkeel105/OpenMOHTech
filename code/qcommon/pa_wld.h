@@ -15,6 +15,7 @@ ship with havoc=0).
 #define PA_WLD_H
 
 #include "q_shared.h"
+#include "surfaceflags.h"
 
 #define PA_WLD_MAX_MODEL 256
 #define PA_WLD_MAX_CLASS 64
@@ -81,7 +82,13 @@ qboolean PA_Terrain_HasHeightfield( void );
 qboolean PA_Terrain_HeightAt( float x, float y, float *height );
 qboolean PA_Terrain_Trace( const float start[3], const float end[3],
 	const float mins[3], const float maxs[3], float *fraction,
-	float normal[3], qboolean *startsolid, qboolean *allsolid );
+	float normal[3], qboolean *startsolid, qboolean *allsolid,
+	int *surf );
+/* Bullet-impact surface class from a retail model/material
+   name (COL props carry no authored surface type; retail
+   metamaterials do, but collision tris are not tagged with
+   them).  Keyword census over Wake/Bataan instance names. */
+int PA_SurfFromName( const char *name, int fallback );
 
 /* ConvexBrush volumes (.wld ConvexBrushList, 2026-12-15 census:
    every .wld carries the list; shell_start ships one +/-16
@@ -122,7 +129,8 @@ int PA_Water_NumVolumes( void );
 int PA_PointContents( const float point[3] );
 qboolean PA_Convex_Trace( const float start[3], const float end[3],
 	const float mins[3], const float maxs[3], float *fraction,
-	float normal[3], qboolean *startsolid, qboolean *allsolid );
+	float normal[3], qboolean *startsolid, qboolean *allsolid,
+	int *surf );
 
 /* .wdb culling tree (2026-12-15): PERSISTENT DBRecord tree, each
    record carrying GeomAabb bounding_volumes, antiportals list,

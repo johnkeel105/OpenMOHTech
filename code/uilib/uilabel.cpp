@@ -253,6 +253,11 @@ void UILabel::Draw(void)
 
     m_iLastDrawTime = uii.Sys_Milliseconds();
 
+    if (m_flags & WF_WORDWRAP) {
+        DrawWrapped();
+        return;
+    }
+
     if (m_cvarname.length()) {
         string = uii.Cvar_GetString(m_cvarname, "");
 
@@ -458,6 +463,11 @@ CLASS_DECLARATION(UILabel, UILabelWordWrap, NULL) {
 UILabelWordWrap::UILabelWordWrap() {}
 
 void UILabelWordWrap::Draw(void)
+{
+    DrawWrapped();
+}
+
+void UILabel::DrawWrapped(void)
 {
     const char *string;
 

@@ -3540,18 +3540,48 @@ shader_t* R_FindShader(const char* name, int lightmapIndex, qboolean mipRawImage
 		Q_strncpyz( stem, base, sizeof( stem ) );
 		{ char *dot = strrchr( stem, '.' );
 		  if ( dot ) *dot = '\0'; }
+		/* PA aliases: AA tracer/bhole shader names map to
+		   retail PA textures (anim_tracer1/tracer_hot xmat,
+		   textures/decals/bhole_*.dds) */
+		{
+			static const struct { const char *from, *to; }
+			paAlias[] = {
+				{ "tracer", "anim_tracer1" },
+				{ "tracereffect", "tracer_hot" },
+				{ "bhole_wood", "bhole_wood1" },
+				{ "bhole_metal", "bhole_metal1" },
+				{ "bhole_dirt", "bhole_mud" },
+				{ "bhole_grass", "bhole_mud" },
+				{ "bhole_foliage", "bhole_mud" },
+				{ "bhole_grill", "bhole_metal1" },
+				{ "bhole_paper", "bhole_carpet" },
+				{ "bhole_snow", "bhole_sand" },
+				{ NULL, NULL }
+			};
+			int a;
+			for ( a = 0; paAlias[a].from; a++ ) {
+				if ( !Q_stricmp( stem, paAlias[a].from ) ) {
+					Q_strncpyz( stem, paAlias[a].to,
+						sizeof( stem ) );
+					break;
+				}
+			}
+		}
 		for ( d = 0; paDirs[d] && !image; d++ ) {
 			char cand[MAX_QPATH];
-			Com_sprintf( cand, sizeof( cand ), "%s%s.tga",
-				paDirs[d], stem );
-			image = R_FindImageFileOld( cand, mipRawImage,
-				picmip, qfalse,
-				wrapx ? GL_REPEAT : GL_CLAMP,
-				wrapy ? GL_REPEAT : GL_CLAMP );
-			if ( image ) {
-				ri.Printf( PRINT_DEVELOPER,
-					"PA shader image %s -> %s\n",
-					name, cand );
+			int ext;
+			for ( ext = 0; ext < 2 && !image; ext++ ) {
+				Com_sprintf( cand, sizeof( cand ), "%s%s.%s",
+					paDirs[d], stem, ext ? "dds" : "tga" );
+				image = R_FindImageFileOld( cand, mipRawImage,
+					picmip, qfalse,
+					wrapx ? GL_REPEAT : GL_CLAMP,
+					wrapy ? GL_REPEAT : GL_CLAMP );
+				if ( image ) {
+					ri.Printf( PRINT_DEVELOPER,
+						"PA shader image %s -> %s\n",
+						name, cand );
+				}
 			}
 		}
 	}
@@ -4021,7 +4051,7 @@ static void CreateInternalShaders( void ) {
 // the authored stop; two-sided here filled the default menu frame
 // with shaded exterior canvas (near-black, 2026-12-14).
 shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
-		image_t *lightmap, image_t *env, qboolean blend, qboolean alphaTest,
+		image_t *lightmap, image_t *env, int blendMode, qboolean alphaTest,
 		qboolean nofog, int cullMode, float specular,
 		float uvScrollS, float uvScrollT, float uvRotateSpeed,
 		qboolean throb ) {
@@ -4034,7 +4064,7 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 	Com_Memset( &shader, 0, sizeof( shader ) );
 	Com_Memset( &unfoggedStages, 0, sizeof( unfoggedStages ) );
 	Q_strncpyz( shader.name, name, sizeof( shader.name ) );
-	shader.sort = blend ? SS_BLEND0 : SS_OPAQUE;
+	shader.sort = blendMode ? SS_BLEND0 : SS_OPAQUE;
 	shader.lightmapIndex = LIGHTMAP_NONE;
 	/* PA winding (Max/Maya art axes, det+1 conversion) is opposite
 	   AA BSP winding: CT_FRONT_SIDED culled the tent's exterior
@@ -4055,9 +4085,16 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 		   farplane colour without this. */
 		unfoggedStages[0].stateBits = GLS_DEFAULT | GLS_FOG;
 	}
-	if ( blend ) {
+	if ( blendMode == 1 ) {
 		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
-			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA |
+			( nofog ? GLS_FOG : 0 );
+	} else if ( blendMode > 1 ) {
+		/* alpha_blend_func 2/3 = additive (fire/tracer/
+		   sunflare census); treating only 1 as blend left
+		   those cards as opaque boxes. */
+		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
+			GLS_DSTBLEND_ONE | ( nofog ? GLS_FOG : 0 );
 	}
 	if ( alphaTest ) {
 		/* PA alpha_ref is 128 on foliage: GE 0.5 (GLS_ATEST_GE_80) */
@@ -4087,7 +4124,7 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 		paMatTexModCount += nMods;
 		shader.flags |= 2;	/* time-dependent */
 	}
-	if ( throb && blend ) {
+	if ( throb && blendMode ) {
 		/* throbbing template: authored colour const + time
 		   register; GL1 approximation is an alpha pulse over
 		   the vertex-lit diffuse (rgbGen waveform would drop
@@ -4203,22 +4240,23 @@ shader_t *R_PA_CreateLayerShader( const char *name, image_t *image,
 			GLS_DSTBLEND_ONE;
 		Com_Memset( &paTexMod, 0, sizeof( paTexMod ) );
 		paTexMod.type = TMOD_SCROLL;
-		paTexMod.scroll[0] = -0.021f;
-		paTexMod.scroll[1] = 0.013f;
+		paTexMod.scroll[0] = 0.021f;
+		paTexMod.scroll[1] = -0.013f;
 		unfoggedStages[0].bundle[0].numTexMods = 1;
 		unfoggedStages[0].bundle[0].texMods = &paTexMod;
 		shader.flags |= 2;
 		shader.sort = SS_BLEND1;
 	} else if ( mode == 5 ) {
 		/* surf foam (ocean_shore): alpha blend, no depth write,
-		   tcMod scroll along authored Direction (-0.25, 0) --
-		   scaled to UV/sec so foam drifts shoreward slowly;
-		   offset 0.5 is phase, not speed. */
+		   tcMod scroll along authored Direction (-0.25, 0):
+		   pattern velocity is -scroll, so scroll +0.025
+		   moves foam along -u as authored (v.09: foam
+		   drift was flipped); offset 0.5 is phase. */
 		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
 			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
 		Com_Memset( &paTexMod, 0, sizeof( paTexMod ) );
 		paTexMod.type = TMOD_SCROLL;
-		paTexMod.scroll[0] = -0.025f;
+		paTexMod.scroll[0] = 0.025f;
 		paTexMod.scroll[1] = 0.0f;
 		unfoggedStages[0].bundle[0].numTexMods = 1;
 		unfoggedStages[0].bundle[0].texMods = &paTexMod;
@@ -4229,8 +4267,8 @@ shader_t *R_PA_CreateLayerShader( const char *name, image_t *image,
 			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
 		Com_Memset( &paTexMod, 0, sizeof( paTexMod ) );
 		paTexMod.type = TMOD_SCROLL;
-		paTexMod.scroll[0] = 0.01f;
-		paTexMod.scroll[1] = 0.02f;
+		paTexMod.scroll[0] = -0.01f;
+		paTexMod.scroll[1] = -0.02f;
 		unfoggedStages[0].bundle[0].numTexMods = 1;
 		unfoggedStages[0].bundle[0].texMods = &paTexMod;
 		shader.flags |= 2;

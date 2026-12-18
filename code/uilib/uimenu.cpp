@@ -692,24 +692,24 @@ Menu *MenuManager::CurrentMenu(void)
 bool MenuManager::ClearMenus(bool force)
 {
     int   i, num;
-    Menu *top;
+
     Menu *menu;
     float maxtime;
     float newmaxtime;
 
     maxtime = 0.0;
-    if (m_lock) {
+    if (m_lock && !force) {
         return false;
     }
+    // A forced clear (disconnect / map load) must not be dropped
+    // because a menu motion lock is still pending: the Esc/exit
+    // dialogs stayed on the stack and the shell was never entered.
+    m_lock = false;
 
-    if (!m_showmenustack.Head() && !m_menustack.Head()) {
-        return true;
-    }
 
-    top = m_showmenustack.Head();
     while (!m_showmenustack.Empty()) {
         menu       = m_showmenustack.Pop();
-        newmaxtime = top->GetMaxMotionTime();
+        newmaxtime = menu->GetMaxMotionTime();
         if (maxtime < newmaxtime) {
             maxtime = newmaxtime;
         }
@@ -725,10 +725,10 @@ bool MenuManager::ClearMenus(bool force)
         menu->ProcessEvent(new Event("hidemenu"));
     }
 
-    top = m_menustack.Head();
+
     while (!m_menustack.Empty()) {
         menu       = m_menustack.Pop();
-        newmaxtime = top->GetMaxMotionTime();
+        newmaxtime = menu->GetMaxMotionTime();
         if (maxtime < newmaxtime) {
             maxtime = newmaxtime;
         }
@@ -751,7 +751,7 @@ bool MenuManager::ClearMenus(bool force)
             continue;
         }
 
-        newmaxtime = top->GetMaxMotionTime();
+        newmaxtime = menu->GetMaxMotionTime();
         if (maxtime < newmaxtime) {
             maxtime = newmaxtime;
         }

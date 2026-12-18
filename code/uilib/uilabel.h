@@ -62,6 +62,7 @@ private:
 
 protected:
     qboolean m_bOutlinedText;
+    void     DrawWrapped(void);
 
 public:
     CLASS_PROTOTYPE(UILabel);

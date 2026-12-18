@@ -123,6 +123,8 @@ struct PAWeaponDef {
     float fireAdd, fireFalloff, fireCap, fireTimeCap;
     int   clipsize, startammo, semiauto, bulletcount;
     int   cantpartial, tracerfreq;
+    int   addGrenade, addSmoke; /* dm additionalstartammo */
+    int   ammoClips;    /* turret ammoclips (mortar shells) */
     /* projectile/landmine firetypes (grenade/satchel/mine) */
     float minCharge, maxCharge, cookTime, maxRange;
     PAProjDef proj;  /* primary (arcing throw / placed mine) */
@@ -146,7 +148,7 @@ static void PA_ParseHagFile(const char *path, PAWeaponDef *d, int depth)
 struct PAFieldRank {
     int damage, delay, range, spread, crouch, prone, fire, startammo,
         bulletcount, clipsize, projectile, explDamage, explRadius,
-        bashDamage, bashRange;
+        bashDamage, bashRange, tracer;
 };
 static PAFieldRank pa_rank;
 /* When non-NULL, PA_ParseHagText also fills this projectile def
@@ -295,6 +297,7 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
         else if (!mode && !Q_stricmp(key, "cooktime")) d->cookTime = atof(val);
         else if (!mode && !Q_stricmp(key, "maxrange")) d->maxRange = atof(val);
         else if (!mode && !Q_stricmp(key, "semiauto")) d->semiauto = atoi(val) ? 1 : 0;
+        else if (!mode && !Q_stricmp(key, "ammoclips")) d->ammoClips = atoi(val);
         else if (!mode && !Q_stricmp(key, "cantpartialreload")) d->cantpartial = atoi(val) ? 1 : 0;
         else if (!mode && !Q_stricmp(key, "noammosound")) Q_strncpyz(d->noAmmoSound, val, sizeof(d->noAmmoSound));
         else if (!Q_stricmp(key, "bulletdamage") && rank >= pa_rank.damage) { pa_rank.damage = rank; d->damage = atof(val); }
@@ -325,7 +328,15 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
         else if (!Q_stricmp(key, "startammo") && rank >= pa_rank.startammo) { pa_rank.startammo = rank; d->startammo = atoi(val); }
         else if (!Q_stricmp(key, "bulletcount") && rank >= pa_rank.bulletcount) { pa_rank.bulletcount = rank; d->bulletcount = atoi(val); }
         else if (!Q_stricmp(key, "bulletknockback")) d->knockback = atof(val);
-        else if (!Q_stricmp(key, "tracerfrequency")) d->tracerfreq = atoi(val);
+        else if (!Q_stricmp(key, "tracerfrequency") && rank >= pa_rank.tracer) {
+            pa_rank.tracer = rank; d->tracerfreq = atoi(val);
+        }
+        else if (!Q_stricmp(key, "additionalstartammo") && rank >= 3
+                 && base + 2 < nt) {
+            /* dm loadout extras: "grenade" N / "smokegrenade" N */
+            if (!Q_stricmp(val, "grenade")) d->addGrenade = atoi(tok[base + 2]);
+            else if (!Q_stricmp(val, "smokegrenade")) d->addSmoke = atoi(tok[base + 2]);
+        }
         else if (!mode && !Q_stricmp(key, "aimedfov")) d->aimedFov = atof(val);
         else if (!mode && !Q_stricmp(key, "zoom")) d->zoomFov = atof(val);
         else if (!Q_stricmp(key, "zoomspreadmult")) d->zoomSpreadMult = atof(val);
@@ -510,6 +521,8 @@ struct PAWeaponState {
     float respawnAt;      /* PA auto-respawn time, 0 none */
     int   respawnShown;   /* last countdown second shown */
     char  lastPaWeapon[64]; /* pa_weapon cvar value already applied */
+    unsigned owned;     /* kit bitmask over pa_weapons[] (16) */
+    int   carryMortar;  /* PAMg carryable index carried, -1 none */
 };
 static PAWeaponState pa_weap[64];
 static bool PA_IsPacificMap()
@@ -556,6 +569,8 @@ static PAWeaponState &PA_WeapState(int entnum)
         st.bashUntil = 0;
         st.respawnAt = 0;
         st.respawnShown = -1;
+        st.owned = 0;
+        st.carryMortar = -1;
     }
     return st;
 }
@@ -742,9 +757,19 @@ static void PA_BumpLocalSeq(Entity *owner, const char *name)
     seq->integer = (int)seq->value;
 }
 
+static bool PA_Owned(const PAWeaponState &st, int idx)
+{
+    return idx >= 0 && idx < PA_NUM_WEAPONS
+           && (st.owned & (1u << idx)) != 0;
+}
 static void PA_SelectWeapon(PAWeaponState &st, int idx, const char *why)
 {
     if (idx < 0 || idx >= PA_NUM_WEAPONS || !pa_defs[idx].ok) return;
+    if (!PA_Owned(st, idx)) {
+        gi.Printf("PA_Kit: select [%i] %s denied, not in kit (%s)\n",
+                  idx, pa_defs[idx].name, why);
+        return;
+    }
     PA_CancelReload(st, "switch");
     st.cur          = idx;
     st.fireMult     = 0;
@@ -758,7 +783,7 @@ static void PA_CycleWeapon(PAWeaponState &st, const char *type, int dir)
     for (int step = 1; step <= PA_NUM_WEAPONS; step++) {
         int idx = (st.cur + dir * step) % PA_NUM_WEAPONS;
         if (idx < 0) idx += PA_NUM_WEAPONS;
-        if (!pa_defs[idx].ok) continue;
+        if (!pa_defs[idx].ok || !PA_Owned(st, idx)) continue;
         if (type && Q_stricmp(pa_defs[idx].type, type)
             && !(type[0] == 'h' && !Q_stricmp(pa_defs[idx].type, "shotgun"))
             && !(!Q_stricmp(type, "grenade")
@@ -924,8 +949,12 @@ bool PA_RequestReload(Player *player)
    is static; renderer draws a dynamic turret at the
    clamped aim for the mounted gun (pa_mg_* bridge) and
    suppresses nothing yet, so rotation reads on the
-   dynamic copy.  Heavy firetype (mortar/AA/howitzer) is
-   out of scope here: bullet MGs only. */
+   dynamic copy.  Mortars (bug 21, retail): fixed
+   TurretMortarBase + carryable Packed mortar (pickup on
+   +use, secondary fire places the PortableTurret, +use
+   mounts, projectile shells clip 1 / ammoclips 30) share
+   this registry as kind 1/2.  Gun aim lags the view at
+   authored turnspeed/pitchspeed (bug 22 manoeuvre). */
 struct PAMg {
     Vector       origin;
     float        yaw;
@@ -938,6 +967,14 @@ struct PAMg {
     int          stance;     /* 0 stand 1 crouch 2 prone */
     int          userEnt;    /* entnum or -1 */
     int          clip;
+    int          kind;      /* 0 bullet MG, 1 mortar, 2 carryable */
+    int          reserve;   /* mortar shells in reserve */
+    float        turnSpeed; /* authored turnspeed deg/s */
+    float        pitchSpeed;
+    float        gunYaw;    /* actual gun aim (lags view) */
+    float        gunPitch;
+    float        lastTick;
+    bool         placed;    /* player-placed (carryable) mortar */
     char         base[96];
     char         turret[96];
 };
@@ -975,8 +1012,13 @@ static void PA_ScanMachineGuns()
         gentity_t *e = &g_entities[i];
         if (!e->inuse || !e->entity) continue;
         const char *model = e->entity->model.c_str();
-        if (!model || !strstr(model, "statweapons/")
-            || !strstr(model, "_base")) {
+        if (!model || !strstr(model, "statweapons/")) {
+            continue;
+        }
+        bool isCarry = strstr(model, "_carryable") != NULL;
+        bool isPlaced = strstr(model, "_placed.hag") != NULL
+                        || strstr(model, "_single_placed.hag") != NULL;
+        if (!isCarry && !isPlaced && !strstr(model, "_base")) {
             continue;
         }
         char *buf = NULL;
@@ -1005,6 +1047,19 @@ static void PA_ScanMachineGuns()
                 Q_strncpyz(stance, tok[3], sizeof(stance));
             }
         }
+        if (isPlaced) {
+            Q_strncpyz(turret, model, sizeof(turret));
+        } else if (isCarry) {
+            const char *tt = strstr(buf, "turrettik");
+            if (tt) {
+                const char *q1 = strchr(tt, '"');
+                const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+                if (q1 && q2 && q2 - q1 < 96) {
+                    memcpy(turret, q1 + 1, q2 - q1 - 1);
+                    turret[q2 - q1 - 1] = 0;
+                }
+            }
+        }
         gi.FS_FreeFile(buf);
         if (!turret[0]) continue;
         PAMg &mg = pa_mgs[pa_mgCount];
@@ -1013,9 +1068,29 @@ static void PA_ScanMachineGuns()
         mg.def.bulletcount = 1;
         mg.def.knockback   = 25.0f;
         PA_ParseHagFile(turret, &mg.def, 0);
-        if (Q_stricmp(mg.def.firetype, "bullet")
-            || mg.def.damage <= 0 || mg.def.delay <= 0) {
-            continue; /* mortar/AA/heavy: not an MG */
+        bool isMortar = !Q_stricmp(mg.def.firetype, "projectile")
+                        && mg.def.proj.path[0];
+        if ((!isMortar && Q_stricmp(mg.def.firetype, "bullet"))
+            || mg.def.delay <= 0
+            || (!isMortar && mg.def.damage <= 0)) {
+            continue; /* AA/howitzer/heavy: not modelled */
+        }
+        mg.kind = isCarry ? 2 : isMortar ? 1 : 0;
+        if (isMortar) {
+            /* mortarprojectile.tik + mortar_pop explosion */
+            pa_projTarget = &mg.def.proj;
+            PA_ParseHagFile(mg.def.proj.path, &mg.def, 0);
+            if (mg.def.proj.explosionModel[0]) {
+                pa_rank.explDamage = 0;
+                pa_rank.explRadius = 0;
+                pa_parseInitOnly = true;
+                PA_ParseHagFile(mg.def.proj.explosionModel,
+                                &mg.def, 0);
+                pa_parseInitOnly = false;
+            }
+            pa_projTarget = NULL;
+            mg.def.proj.ok = mg.def.proj.speed > 0;
+            mg.reserve = mg.def.ammoClips > 0 ? mg.def.ammoClips : 30;
         }
         char *tbuf = NULL;
         mg.yawCap    = 135.0f;
@@ -1030,9 +1105,14 @@ static void PA_ScanMachineGuns()
             mg.pitchDown = PA_HagKeyFloat(tbuf, "pitchcaps", 30, 1);
             mg.userDist  = PA_HagKeyFloat(tbuf, "userdistance", 55, 0);
             if (mg.userDist <= 0) mg.userDist = 55.0f;
-            const char *vo = strstr(tbuf, "viewoffset");
+            mg.turnSpeed = PA_HagKeyFloat(tbuf, "turnspeed", 200, 0);
+            mg.pitchSpeed = PA_HagKeyFloat(tbuf, "pitchspeed",
+                                           mg.turnSpeed, 0);
+            const char *vo = Q_stristr(tbuf, "viewoffset");
             if (vo) {
-                sscanf(vo, "viewoffset \"%f %f %f\"",
+                vo += strlen("viewoffset");
+                while (*vo == ' ' || *vo == '\t') vo++;
+                sscanf(vo, "\"%f %f %f\"",
                        &mg.viewOff[0], &mg.viewOff[1], &mg.viewOff[2]);
             }
             gi.FS_FreeFile(tbuf);
@@ -1043,16 +1123,22 @@ static void PA_ScanMachineGuns()
                      : !Q_stricmp(stance, "prone") ? 2 : 0;
         mg.userEnt = -1;
         mg.clip    = mg.def.clipsize > 0 ? mg.def.clipsize : 200;
+        mg.gunYaw  = mg.yaw;
+        mg.gunPitch = mg.kind == 1 ? -54.5f : 0.0f;
         Q_strncpyz(mg.base, model, sizeof(mg.base));
         Q_strncpyz(mg.turret, turret, sizeof(mg.turret));
-        gi.Printf("PA_MG[%i] %s base=%s turret=%s at (%.0f %.0f %.0f) "
-                  "yaw=%.0f stance=%i dmg=%.0f delay=%.3f clip=%i "
-                  "yawCap=%.0f pitch=%.0f..%.0f userDist=%.0f snd=%s\n",
-                  pa_mgCount, mg.def.name, mg.base, mg.turret,
-                  mg.origin.x, mg.origin.y, mg.origin.z, mg.yaw,
-                  mg.stance, mg.def.damage, mg.def.delay, mg.clip,
-                  mg.yawCap, mg.pitchUp, mg.pitchDown, mg.userDist,
-                  mg.def.sound);
+        gi.Printf("PA_MG[%i] kind=%i %s base=%s turret=%s at "
+                  "(%.0f %.0f %.0f) yaw=%.0f stance=%i dmg=%.0f "
+                  "delay=%.3f clip=%i reserve=%i yawCap=%.0f "
+                  "pitch=%.0f..%.0f turn=%.0f/%.0f userDist=%.0f "
+                  "viewOff=%.0f %.0f %.0f snd=%s proj=%s\n",
+                  pa_mgCount, mg.kind, mg.def.name, mg.base,
+                  mg.turret, mg.origin.x, mg.origin.y, mg.origin.z,
+                  mg.yaw, mg.stance, mg.def.damage, mg.def.delay,
+                  mg.clip, mg.reserve, mg.yawCap, mg.pitchUp,
+                  mg.pitchDown, mg.turnSpeed, mg.pitchSpeed,
+                  mg.userDist, mg.viewOff[0], mg.viewOff[1],
+                  mg.viewOff[2], mg.def.sound, mg.def.proj.path);
         pa_mgCount++;
     }
     gi.Printf("PA_MG: %i usable machine guns on %s\n",
@@ -1064,6 +1150,10 @@ static float PA_WrapAngle(float a)
     while (a < -180.0f) a += 360.0f;
     return a;
 }
+struct PAExplosive;
+static PAExplosive *PA_SpawnExplosive(Entity *owner, int weaponIdx,
+    const PAProjDef &pr, Vector pos, Vector vel, float fuse,
+    bool mine, bool touchExplode = false, const char *label = NULL);
 /* Returns true while mounted (gun fire suppressed). */
 static float pa_mgTestFireUntil;
 static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
@@ -1107,7 +1197,7 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
             player->client->ps.stats[STAT_CLIPAMMO] = mg.clip;
             player->client->ps.stats[STAT_MAXCLIPAMMO] =
                 mg.def.clipsize > 0 ? mg.def.clipsize : 200;
-            player->client->ps.stats[STAT_AMMO] = 0;
+            player->client->ps.stats[STAT_AMMO] = mg.reserve;
         }
         /* clamp aim to authored caps */
         {
@@ -1116,18 +1206,60 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
             if (rel > mg.yawCap) rel = mg.yawCap;
             if (rel < -mg.yawCap) rel = -mg.yawCap;
             va[1] = mg.yaw + rel;
-            if (va[0] < mg.pitchUp) va[0] = mg.pitchUp;
-            if (va[0] > mg.pitchDown) va[0] = mg.pitchDown;
+            if (mg.kind == 1) {
+                /* pitchcaps -64..-45 are barrel elevation;
+                   the gunner looks forward (viewOffset) and
+                   view pitch trims elevation around the
+                   authored barrelpitchoffset -54.5 */
+                if (va[0] < -20.0f) va[0] = -20.0f;
+                if (va[0] > 20.0f) va[0] = 20.0f;
+            } else {
+                if (va[0] < mg.pitchUp) va[0] = mg.pitchUp;
+                if (va[0] > mg.pitchDown) va[0] = mg.pitchDown;
+            }
             if (va[0] != player->GetVAngles()[0]
                 || PA_WrapAngle(va[1] - player->GetVAngles()[1]) != 0) {
                 player->SetViewAngles(va);
             }
         }
+        /* gun manoeuvre: actual aim lags the view at the
+           authored turnspeed/pitchspeed (retail laggedmotion);
+           fire + renderer use gun aim, not view aim */
+        {
+            float dt = mg.lastTick > 0
+                           ? level.time - mg.lastTick : 0.0f;
+            Vector va = player->GetVAngles();
+            float dy = PA_WrapAngle(va[1] - mg.gunYaw);
+            float targetPitch = va[0];
+            if (mg.kind == 1) {
+                targetPitch = -54.5f + va[0];
+                if (targetPitch < mg.pitchUp) {
+                    targetPitch = mg.pitchUp;
+                }
+                if (targetPitch > mg.pitchDown) {
+                    targetPitch = mg.pitchDown;
+                }
+            }
+            float dp = targetPitch - mg.gunPitch;
+            float maxY = (mg.turnSpeed > 0 ? mg.turnSpeed : 200.0f) * dt;
+            float maxP = (mg.pitchSpeed > 0 ? mg.pitchSpeed : 100.0f) * dt;
+            if (dy > maxY) dy = maxY;
+            if (dy < -maxY) dy = -maxY;
+            if (dp > maxP) dp = maxP;
+            if (dp < -maxP) dp = -maxP;
+            mg.gunYaw = PA_WrapAngle(mg.gunYaw + dy);
+            mg.gunPitch += dp;
+            mg.lastTick = level.time;
+        }
         if (pw.mgReloadDone && level.time >= pw.mgReloadDone) {
             pw.mgReloadDone = 0;
-            mg.clip = mg.def.clipsize > 0 ? mg.def.clipsize : 200;
-            gi.Printf("PA_MG: %s reloaded clip=%i\n",
-                      mg.def.name, mg.clip);
+            if (mg.kind == 1) {
+                if (mg.reserve > 0) { mg.reserve--; mg.clip = 1; }
+            } else {
+                mg.clip = mg.def.clipsize > 0 ? mg.def.clipsize : 200;
+            }
+            gi.Printf("PA_MG: %s reloaded clip=%i reserve=%i\n",
+                      mg.def.name, mg.clip, mg.reserve);
         }
         bool wantFire = (buttons & BUTTON_ATTACKLEFT) != 0
                         && !pw.mgReloadDone;
@@ -1151,9 +1283,48 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
                 Vector f, r, u;
                 pw.nextFire = level.time + mg.def.delay;
                 mg.clip--;
-                { Vector va2 = player->GetVAngles(); va2.AngleVectors(&f, &r, &u); }
+                { Vector va2(mg.gunPitch, mg.gunYaw, 0);
+                  va2.AngleVectors(&f, &r, &u); }
                 Vector barrel = mg.origin + f * 36.0f
                                 + Vector(0, 0, 48.0f + mg.viewOff[2]);
+                if (mg.kind == 1) {
+                    /* mortar shell: chargespeed auto-manipulates
+                       minspeed..speed with elevation (steeper =
+                       slower/shorter); explodeontouch, life 20 */
+                    float frac = mg.pitchUp != mg.pitchDown
+                        ? (mg.gunPitch - mg.pitchDown)
+                              / (mg.pitchUp - mg.pitchDown) : 0.5f;
+                    if (frac < 0) frac = 0;
+                    if (frac > 1) frac = 1;
+                    float speed = mg.def.proj.speed
+                        - (mg.def.proj.speed - mg.def.proj.minspeed)
+                              * frac;
+                    PAExplosive *ex = PA_SpawnExplosive(
+                        player, 23, mg.def.proj,
+                        barrel + f * 12.0f, f * speed,
+                        mg.def.proj.life > 0 ? mg.def.proj.life : 20.0f,
+                        false, true, mg.def.name);
+                    pw.fireUntil = level.time + 0.367f;
+                    pw.lastShotTime = level.time;
+                    if (mg.def.sound[0]) {
+                        player->Sound(mg.def.sound, CHAN_WEAPON,
+                                      1.0f, 900.0f);
+                    }
+                    gi.Printf("PA_Mortar: %s fire %s pitch=%.0f "
+                              "yaw=%.0f speed=%.0f clip=%i "
+                              "reserve=%i shell=%p\n",
+                              player->client
+                                  ? player->client->pers.netname : "?",
+                              mg.def.name, mg.gunPitch, mg.gunYaw,
+                              speed, mg.clip, mg.reserve, (void *)ex);
+                    if (mg.clip == 0 && mg.reserve > 0) {
+                        pw.mgReloadDone = level.time + mg.def.delay;
+                        if (mg.def.reloadSound[0]) {
+                            player->Sound(mg.def.reloadSound,
+                                          CHAN_WEAPON, 1.0f, 300.0f);
+                        }
+                    }
+                } else {
                 float spread = mg.def.spreadMax > 0
                                    ? mg.def.spreadMax : mg.def.spread;
                 float dealt = BulletAttack(
@@ -1190,6 +1361,7 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
                     gi.Printf("PA_MG: %s empty, reloading\n",
                               mg.def.name);
                 }
+                } /* bullet MG */
             } else if (!pw.mgReloadDone) {
                 pw.mgReloadDone = level.time + 3.0f;
                 pw.nextFire = level.time + 0.3f;
@@ -1199,8 +1371,10 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
         if (PA_IsLocalClient(player)) {
             struct { const char *name; float v; } mv[] = {
                 {"pa_mg_on", 1.0f},
-                {"pa_mg_yaw", player->GetVAngles()[1]},
-                {"pa_mg_pitch", player->GetVAngles()[0]},
+                {"pa_mg_show", 1.0f},
+                {"pa_mg_yaw", mg.gunYaw},
+                {"pa_mg_pitch", mg.gunPitch},
+                {"pa_mg_kind", (float)mg.kind},
                 {"pa_mg_x", mg.origin.x},
                 {"pa_mg_y", mg.origin.y},
                 {"pa_mg_z", mg.origin.z},
@@ -1213,7 +1387,7 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
             }
             cvar_t *tc = gi.Cvar_Get("pa_mg_turret", "", 0);
             if (Q_stricmp(tc->string, mg.turret)) {
-                gi.SendConsoleCommand(va("set pa_mg_turret %s\n", mg.turret));
+                gi.cvar_set("pa_mg_turret", mg.turret);
             }
         }
         if (level.time < pw.fireUntil) {
@@ -1226,6 +1400,34 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
     if (PA_IsLocalClient(player)) {
         cvar_t *c = gi.Cvar_Get("pa_mg_on", "0", 0);
         if (c->integer) { c->value = 0; c->integer = 0; }
+        /* player-placed mortar has no baked instance:
+           keep its dynamic mesh drawn while unmounted */
+        for (int mi = 0; mi < pa_mgCount; mi++) {
+            PAMg &pm = pa_mgs[mi];
+            if (pm.kind == 1 && pm.placed && pm.userEnt == -1) {
+                struct { const char *name; float v; } mv[] = {
+                    {"pa_mg_show", 1.0f},
+                    {"pa_mg_yaw", pm.gunYaw},
+                    {"pa_mg_pitch", pm.gunPitch},
+                    {"pa_mg_kind", (float)pm.kind},
+                    {"pa_mg_x", pm.origin.x},
+                    {"pa_mg_y", pm.origin.y},
+                    {"pa_mg_z", pm.origin.z},
+                    {"pa_mg_firing", 0.0f},
+                };
+                for (size_t vi = 0;
+                     vi < sizeof(mv) / sizeof(mv[0]); vi++) {
+                    cvar_t *cc = gi.Cvar_Get(mv[vi].name, "0", 0);
+                    cc->value = mv[vi].v;
+                    cc->integer = (int)mv[vi].v;
+                }
+                cvar_t *tc = gi.Cvar_Get("pa_mg_turret", "", 0);
+                if (Q_stricmp(tc->string, pm.turret)) {
+                    gi.cvar_set("pa_mg_turret", pm.turret);
+                }
+                break;
+            }
+        }
     }
     /* dev hook (pa_weapon precedent): pa_mg_test teleports
        the local player behind MG[0] and mounts it, for
@@ -1235,7 +1437,11 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
         if (tc->integer) {
             tc->value = 0;
             tc->integer = 0;
-            PAMg &mg0 = pa_mgs[0];
+            int mi = 0;
+            for (int i = 0; i < pa_mgCount; i++) {
+                if (pa_mgs[i].kind == 0) { mi = i; break; }
+            }
+            PAMg &mg0 = pa_mgs[mi];
             float yr = mg0.yaw * (float)M_PI / 180.0f;
             Vector behind = mg0.origin
                 - Vector(cosf(yr), sinf(yr), 0) * 30.0f;
@@ -1245,6 +1451,63 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
                       "(%.0f %.0f %.0f)\n", mg0.def.name,
                       behind.x, behind.y, behind.z);
             newButtons |= BUTTON_USE;
+        }
+    }
+    /* carried packed mortar: secondary fire places it
+       (retail CarryableTurret secondary placeturret) */
+    if (pw.carryMortar >= 0 && pw.carryMortar < pa_mgCount
+        && (newButtons & BUTTON_ATTACKRIGHT)) {
+        PAMg &mg = pa_mgs[pw.carryMortar];
+        Vector va = player->GetVAngles();
+        float yr = va[1] * (float)M_PI / 180.0f;
+        Vector at = player->origin
+                    + Vector(cosf(yr), sinf(yr), 0) * 48.0f;
+        trace_t dn = G_Trace(at + Vector(0, 0, 64), vec_zero,
+                             vec_zero, at - Vector(0, 0, 256),
+                             player, MASK_PLAYERSOLID, false,
+                             "PA mortar place");
+        if (dn.fraction < 1.0f) at = dn.endpos;
+        mg.origin = at;
+        mg.yaw = mg.gunYaw = va[1];
+        mg.gunPitch = -54.5f;
+        mg.kind = 1;
+        mg.placed = true;
+        mg.userEnt = -1;
+        pw.carryMortar = -1;
+        player->Sound("30cal_setup", CHAN_WEAPON, 1.0f, 300.0f);
+        gi.Printf("PA_Mortar: %s placed %s at (%.0f %.0f %.0f) "
+                  "yaw=%.0f clip=%i reserve=%i (+use to mount)\n",
+                  player->client ? player->client->pers.netname : "?",
+                  mg.def.name, at.x, at.y, at.z, mg.yaw, mg.clip,
+                  mg.reserve);
+        return true; /* consume the bash frame */
+    }
+    if (PA_IsLocalClient(player) && pa_mgCount > 0) {
+        cvar_t *tc = gi.Cvar_Get("pa_mortar_test", "0", 0);
+        if (tc->integer) {
+            tc->value = 0;
+            tc->integer = 0;
+            int mi = -1;
+            for (int i = 0; i < pa_mgCount; i++) {
+                if (pa_mgs[i].kind == 2) { mi = i; break; }
+            }
+            if (mi < 0) {
+                for (int i = 0; i < pa_mgCount; i++) {
+                    if (pa_mgs[i].kind == 1) { mi = i; break; }
+                }
+            }
+            if (mi >= 0) {
+                PAMg &mm = pa_mgs[mi];
+                float yr = mm.yaw * (float)M_PI / 180.0f;
+                player->setOrigin(mm.origin
+                    - Vector(cosf(yr), sinf(yr), 0) * 30.0f);
+                pa_mgTestFireUntil = level.time + 8.0f;
+                gi.Printf("PA_Mortar: test teleport to kind=%i %s\n",
+                          mm.kind, mm.def.name);
+                newButtons |= BUTTON_USE;
+            } else {
+                gi.Printf("PA_Mortar: test, no mortar on map\n");
+            }
         }
     }
     if (!(newButtons & BUTTON_USE)) {
@@ -1265,15 +1528,36 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
         return false;
     }
     PAMg &mg = pa_mgs[best];
+    if (mg.kind == 2) {
+        if (pw.carryMortar >= 0) {
+            gi.Printf("PA_Mortar: %s already carrying a mortar\n",
+                      player->client ? player->client->pers.netname
+                                     : "?");
+            return false;
+        }
+        pw.carryMortar = best;
+        mg.userEnt = -2; /* taken; baked mesh remains (known) */
+        player->Sound("bazooka_snd_pickup", CHAN_WEAPON, 1.0f,
+                      300.0f);
+        gi.Printf("PA_Mortar: %s picked up packed %s "
+                  "(secondary fire places it)\n",
+                  player->client ? player->client->pers.netname : "?",
+                  mg.def.name);
+        return true;
+    }
     mg.userEnt = player->entnum;
+    mg.lastTick = level.time;
     pw.mgIndex = best;
     pw.mgReloadDone = 0;
     PA_StopFireLoop(pw, player, "mount MG");
     PA_CancelReload(pw, "mount MG");
-    player->SetViewAngles(Vector(0, mg.yaw, 0));
-    gi.Printf("PA_MG: %s mount %s dist=%.0f clip=%i stance=%i\n",
+    player->SetViewAngles(Vector(
+        mg.kind == 1 ? 0.0f : mg.gunPitch, mg.gunYaw, 0));
+    gi.Printf("PA_MG: %s mount kind=%i %s dist=%.0f clip=%i "
+              "reserve=%i stance=%i gunYaw=%.0f gunPitch=%.0f\n",
               player->client ? player->client->pers.netname : "?",
-              mg.def.name, bestDist, mg.clip, mg.stance);
+              mg.kind, mg.def.name, bestDist, mg.clip, mg.reserve,
+              mg.stance, mg.gunYaw, mg.gunPitch);
     return true;
 }
 
@@ -1306,6 +1590,8 @@ struct PAExplosive {
     float       born;
     float       peakZ;
     Vector      startPos;
+    PAProjDef   proj;   /* own copy (mortar shell) */
+    char        label[64];
 };
 static PAExplosive pa_explosives[64];
 static float       pa_explosivesTicked = -1;
@@ -1328,15 +1614,14 @@ static void PA_Detonate(PAExplosive *ex, const char *why)
 {
     if (!ex || !ex->ent) return;
     Projectile        *ent   = ex->ent;
-    const PAWeaponDef &def   = pa_defs[ex->weaponIdx];
-    const PAProjDef   &pr    = def.proj;
+    const PAProjDef   &pr    = ex->proj;
     Vector             pos   = ent->origin;
     Entity            *owner = G_GetEntity(ex->ownerNum);
     if (!owner) owner = world;
     ex->ent = NULL;
     gi.Printf("PA_Explosive: %s detonate (%s) at (%.0f %.0f %.0f) "
               "age=%.2f peakZ=%.0f owner=%i\n",
-              def.name, why, pos.x, pos.y, pos.z, level.time - ex->born,
+              ex->label, why, pos.x, pos.y, pos.z, level.time - ex->born,
               ex->peakZ, ex->ownerNum);
     if (ex->mine) {
         /* global/landmine.scr: landminedamage self 100 150 */
@@ -1350,7 +1635,7 @@ static void PA_Detonate(PAExplosive *ex, const char *why)
                         NULL, 1.0f, NULL, false);
         if (pr.explDamage <= 0) {
             gi.Printf("PA_Explosive: %s explosion has no radiusdamage "
-                       "(authored harmless)\n", def.name);
+                       "(authored harmless)\n", ex->label);
         }
     }
     for (int i = 0; i < game.maxclients; i++) {
@@ -1373,13 +1658,23 @@ static void PA_TickExplosives()
     for (int i = 0; i < 64; i++) {
         PAExplosive *ex = &pa_explosives[i];
         if (!ex->ent) continue;
+        if (ex->ent->deadflag != DEAD_NO) {
+            /* touch-exploded itself (mortar shell) */
+            gi.Printf("PA_Explosive: %s touch detonation at "
+                      "(%.0f %.0f %.0f) age=%.2f peakZ=%.0f\n",
+                      ex->label, ex->ent->origin.x,
+                      ex->ent->origin.y, ex->ent->origin.z,
+                      level.time - ex->born, ex->peakZ);
+            ex->ent = NULL;
+            continue;
+        }
         if (ex->ent->origin.z > ex->peakZ) ex->peakZ = ex->ent->origin.z;
         if (ex->mine) {
             if (level.time < ex->armTime) continue;
             if (!ex->armLogged) {
                 ex->armLogged = true;
                 gi.Printf("PA_Explosive: %s armed at (%.0f %.0f %.0f)\n",
-                          pa_defs[ex->weaponIdx].name, ex->ent->origin.x,
+                          ex->label, ex->ent->origin.x,
                           ex->ent->origin.y, ex->ent->origin.z);
                 ex->ent->Sound("landmine_primed", CHAN_WEAPON, 1.0f, 300.0f);
             }
@@ -1408,19 +1703,28 @@ static void PA_TickExplosives()
 /* Spawn the thrown/placed body.  Returns NULL if no slot. */
 static PAExplosive *PA_SpawnExplosive(
     Entity *owner, int weaponIdx, const PAProjDef &pr, Vector pos,
-    Vector vel, float fuse, bool mine)
+    Vector vel, float fuse, bool mine, bool touchExplode,
+    const char *label)
 {
     PAExplosive *ex = PA_NewExplosiveSlot();
     if (!ex) return NULL;
     Projectile *proj = new Projectile;
-    proj->setMoveType(mine ? MOVETYPE_NONE : MOVETYPE_BOUNCE);
+    proj->setMoveType(mine ? MOVETYPE_NONE
+                           : touchExplode ? MOVETYPE_TOSS
+                                          : MOVETYPE_BOUNCE);
     proj->SetOwner(owner);
     proj->velocity     = vel;
     proj->gravity      = pr.gravity > 0 ? pr.gravity : 1.0f;
     proj->damage       = mine ? 0 : pr.hitdamage;
     proj->knockback    = 25.0f;
     proj->meansofdeath = (meansOfDeath_t)PA_MeansOfDeath(pr.meansOfDeath);
-    proj->projFlags   |= P_BOUNCE_TOUCH;
+    if (!touchExplode) proj->projFlags |= P_BOUNCE_TOUCH;
+    proj->m_bExplodeOnTouch = touchExplode;
+    if (touchExplode) {
+        proj->impactmarkshader = "blastmark";
+        proj->impactmarkradius = 50.0f;
+        proj->impactmarkorientation = "random";
+    }
     proj->bouncesound        = pr.bounce;
     proj->bouncesound_metal  = pr.bounceMetal;
     proj->bouncesound_hard   = pr.bounceHard;
@@ -1447,6 +1751,10 @@ static PAExplosive *PA_SpawnExplosive(
     ex->born        = level.time;
     ex->peakZ       = pos.z;
     ex->startPos    = pos;
+    ex->proj        = pr;
+    Q_strncpyz(ex->label,
+               label ? label : pa_defs[weaponIdx].name,
+               sizeof(ex->label));
     ex->explodeTime = mine ? 0 : level.time + fuse;
     ex->armTime     = mine ? level.time + 1.2f : 0;
     return ex;
@@ -1522,16 +1830,71 @@ static bool PA_SelectFlow(void)
            && (g_gametype->integer == GT_TEAM || g_gametype->integer == GT_LIBERATION);
 }
 
-/* Make the pending selection the held gun, with fresh
-   clip/reserve (spawn loadout, not whatever was left). */
-static void PA_ApplySelection(int entnum, const char *why)
+/* Spawn kit only (bug 16: every weapon was reachable by
+   cycling, ammo lazily granted).  Retail MP kit = chosen
+   primary + sidearm (Colt/Nambu, SP loadout slot 0/1) +
+   frag grenades from the primary .hag dm
+   additionalstartammo (2, axis rifles 4; smokegrenade has
+   no pa_weapons entry yet, count parsed/logged only) +
+   class item (engineer landmines x4, ammotech satchels
+   x2 -- the .hag sp startammo, dm is 0 because the class
+   grants them).  Everything else is denied by
+   PA_SelectWeapon/PA_CycleWeapon until a pickup grants it
+   (pa_weapon dev cvar grants explicitly). */
+static void PA_GrantKit(PAWeaponState &st, int team, int cls,
+                        int primary, const char *why)
+{
+    bool axis = team == TEAM_AXIS;
+    int sidearm = axis ? 2 : 0;
+    int grenade = axis ? 21 : 20;
+    int classItem = cls == 2 ? (axis ? 25 : 24)
+                    : cls == 3 ? 23 : -1;
+    int grenades = pa_defs[primary].addGrenade > 0
+                       ? pa_defs[primary].addGrenade : 2;
+    PA_CancelReload(st, "kit");
+    st.chargeStart = 0;
+    st.carryMortar = -1;
+    st.owned = 0;
+    for (int i = 0; i < PA_NUM_WEAPONS; i++) {
+        st.init[i] = false;
+        st.clip[i] = st.reserve[i] = 0;
+    }
+    st.owned |= (1u << primary) | (1u << sidearm) | (1u << grenade);
+    if (classItem >= 0) st.owned |= (1u << classItem);
+    PA_InitWeaponAmmo(st, primary);
+    PA_InitWeaponAmmo(st, sidearm);
+    st.init[grenade] = true;
+    st.clip[grenade] = 1;
+    st.reserve[grenade] = grenades > 1 ? grenades - 1 : 0;
+    if (classItem >= 0) {
+        int n = cls == 2 ? 4 : 2;
+        st.init[classItem] = true;
+        st.clip[classItem] = 1;
+        st.reserve[classItem] = n - 1;
+    }
+    st.cur = primary;
+    gi.Printf("PA_Kit: %s team=%s class=%s primary=[%i]%s "
+              "sidearm=%s grenade=%s x%i%s%s smoke=%i owned=%08x\n",
+              why, axis ? "axis" : "allies",
+              cls >= 0 && cls < PA_NUM_CLASSES ? pa_classNames[cls]
+                                               : "infantry",
+              primary, pa_defs[primary].name, pa_defs[sidearm].name,
+              pa_defs[grenade].name, grenades,
+              classItem >= 0 ? " classitem=" : "",
+              classItem >= 0 ? pa_defs[classItem].name : "",
+              pa_defs[primary].addSmoke, st.owned);
+}
+
+/* Make the pending selection the spawn kit, fresh
+   clip/reserve (not whatever was left). */
+static void PA_ApplySelection(int entnum, const char *why, int team)
 {
     PAWeaponState &st = PA_WeapState(entnum);
     if (st.selWeapon < 0) {
         return;
     }
-    st.init[st.selWeapon] = false;
-    PA_SelectWeapon(st, st.selWeapon, why);
+    PA_GrantKit(st, team, st.selClass >= 0 ? st.selClass : 0,
+                st.selWeapon, why);
 }
 
 /* Current authored spread (world units at bulletrange), mirroring
@@ -6675,6 +7038,7 @@ void Player::Think(void)
                 for (int i = 0; i < PA_NUM_WEAPONS; i++) {
                     if (strstr(pa_defs[i].name, sel->string)
                         || strstr(pa_weapons[i].hag, sel->string)) {
+                        pw.owned |= (1u << i); /* dev grant */
                         PA_SelectWeapon(pw, i, "pa_weapon cvar");
                         break;
                     }
@@ -11265,11 +11629,17 @@ void Player::EquipWeapons()
         PA_CancelReload(st, "spawn");
         st.chargeStart = 0;
         if (st.selDone && st.selWeapon >= 0) {
-            PA_ApplySelection(entnum, "spawn");
+            PA_ApplySelection(entnum, "spawn", (int)GetTeam());
             gi.Printf("PA_Select: %s spawn class=%s weapon=%s team=%i\n",
                       client->pers.netname,
                       st.selClass >= 0 ? pa_classNames[st.selClass] : "infantry",
                       pa_defs[st.selWeapon].name, (int)GetTeam());
+        } else {
+            /* FFA / no select flow: default side kit */
+            PA_GrantKit(st, (int)GetTeam(),
+                        st.selClass >= 0 ? st.selClass : 0,
+                        GetTeam() == TEAM_AXIS ? 8 : PA_DEFAULT_WEAPON,
+                        "spawn-default");
         }
         // PA loadout done (or default Garand state stands): the
         // AA .tik giveItem table below has no PA weapons and
@@ -12017,7 +12387,7 @@ void Player::Auto_Join_DM_Team(Event *ev)
         st.selClass       = 0;
         st.selWeapon      = autoTeam == TEAM_AXIS ? 8 : PA_DEFAULT_WEAPON;
         st.selDone        = true;
-        PA_ApplySelection(entnum, "bot auto-join");
+        PA_ApplySelection(entnum, "bot auto-join", autoTeam);
     }
     if (autoTeam == TEAM_AXIS) {
         event.AddString("axis");
@@ -12743,7 +13113,7 @@ void Player::EventPAClassSelectionDone(Event *ev)
     /* dm_primary is the generic "has a primary / may spawn"
        marker; the actual PA gun is selWeapon. */
     Q_strncpyz(client->pers.dm_primary, "rifle", sizeof(client->pers.dm_primary));
-    PA_ApplySelection(entnum, "classselectiondone");
+    PA_ApplySelection(entnum, "classselectiondone", (int)GetTeam());
     gi.Printf("PA_Select: %s done class=%s weapon=%s team=%i spectator=%i\n",
               client->pers.netname, pa_classNames[st.selClass],
               pa_defs[st.selWeapon].name, (int)GetTeam(), (int)IsSpectator());

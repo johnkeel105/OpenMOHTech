@@ -1472,20 +1472,21 @@ void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 		for( layer = 0; layer < 3; layer++ ) {
 			float frac = tw.trace.fraction;
 			vec3_t normal;
+			int surf = 0;
 			qboolean startsolid = qfalse, allsolid = qfalse;
 			qboolean hit;
 			if( layer == 0 ) {
 				hit = PA_Terrain_Trace( start, end, mins,
 					maxs, &frac, normal, &startsolid,
-					&allsolid );
+					&allsolid, &surf );
 			} else if( layer == 1 ) {
 				hit = PA_Col_Trace( start, end, mins,
 					maxs, &frac, normal, &startsolid,
-					&allsolid );
+					&allsolid, &surf );
 			} else {
 				hit = PA_Convex_Trace( start, end, mins,
 					maxs, &frac, normal, &startsolid,
-					&allsolid );
+					&allsolid, &surf );
 			}
 			if( hit && ( frac < tw.trace.fraction ||
 					allsolid ) ) {
@@ -1505,7 +1506,7 @@ void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 					  ( end[2] - start[2] ) ) *
 					  normal[2];
 				tw.trace.contents = CONTENTS_SOLID;
-				tw.trace.surfaceFlags = 0;
+				tw.trace.surfaceFlags = surf;
 				tw.trace.entityNum = ENTITYNUM_WORLD;
 			}
 			/* Only a layer that actually blocks may flag

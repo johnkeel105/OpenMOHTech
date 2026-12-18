@@ -70,6 +70,7 @@ extern Menu *ui_pLoadingMenu;
 void     UI_ShowMenu(const char *name, qboolean bForce);
 void     UI_HideMenu(const char *name, qboolean bForce);
 void     UI_ForceMenuOff(bool force);
+void     UI_ClearLoadingState(void);
 void     UI_PushMenu(const char *name);
 void     UI_ForceMenu(const char *name);
 qboolean UI_BindActive(void);

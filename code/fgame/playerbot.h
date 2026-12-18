@@ -106,6 +106,9 @@ private:
     int    m_iPALastLog;
     Vector m_vSmoothDir;  // PA: low-passed wish direction (no snap turns)
     bool   m_bSmoothDirValid;
+    Vector m_vRoute[64];  // PA route-graph waypoints to m_vTargetPos
+    int    m_iRouteCount;
+    int    m_iRouteIdx;
 
     ///
     /// Collision detection

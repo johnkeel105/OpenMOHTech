@@ -59,6 +59,12 @@ bool PA_Invasion_Tick(void);
 
 bool PA_Invasion_Active(void);
 
+// Objective i (0-based) authored XY for bot route-graph nodes.
+// Parses the retail map script on _inv maps even outside Invasion
+// gametype (positions only; does not activate objectives).
+// Returns false past the last positioned objective.
+bool PA_Invasion_ObjectivePos(int i, float *x, float *y);
+
 // Complete the current objective (capture zone, console, script).
 // Returns false when invasion is not active or already finished.
 bool PA_Invasion_CompleteCurrent(const char *why);

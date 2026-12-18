@@ -475,6 +475,17 @@ Event EV_Layout_DontLinkCvar2LocalizedString
     "Do not localize the linkcvar value"
 );
 
+// Pacific Assault: wraptext labels (medal description) word-wrap
+// inside their rect instead of clipping at the right edge.
+Event EV_Layout_WrapText
+(
+    "wraptext",
+    EV_DEFAULT,
+    NULL,
+    NULL,
+    "Word-wrap label text inside its rect"
+);
+
 // Added in 2.0
 Event EV_Layout_SetAlpha
 (
@@ -572,6 +583,7 @@ CLASS_DECLARATION(USignal, UIWidget, NULL) {
 
     {&EV_Layout_DontLocalize,       &UIWidget::SetDontLocalize         },
     {&EV_Layout_DontLinkCvar2LocalizedString, &UIWidget::SetDontLocalize},
+    {&EV_Layout_WrapText,           &UIWidget::SetWordWrap            },
     {&EV_Layout_FadeSequence,       &UIWidget::EventFadeSequence       },
 
     {NULL,                          NULL                               }
@@ -2852,6 +2864,11 @@ void UIWidget::EventFadeSequence(Event *ev)
 void UIWidget::SetDontLocalize()
 {
     m_flags |= WF_DONTLOCALIZE;
+}
+
+void UIWidget::SetWordWrap(Event *ev)
+{
+    m_flags |= WF_WORDWRAP;
 }
 
 CLASS_DECLARATION(UIWidget, UIWidgetContainer, NULL) {
