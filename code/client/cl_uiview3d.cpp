@@ -2270,11 +2270,11 @@ void View3D::Draw2D(void)
     }
 
     {
-        // Show FPS (Options > Settings, default On). Legacy
+        // Show FPS (Options > Settings, default Off (stock shell has no FPS overlay)). Legacy
         // `fps 1/2/3` also enables it (2/3 = tris/prof modes).
         static cvar_t *cg_drawFPS = NULL;
         if (!cg_drawFPS) {
-            cg_drawFPS = Cvar_Get("cg_drawFPS", "1", CVAR_ARCHIVE);
+            cg_drawFPS = Cvar_Get("cg_drawFPS", "0", CVAR_ARCHIVE);
         }
         if ((cg_drawFPS->integer || fps->integer) && !cls.no_menus) {
             DrawFPS();

@@ -1054,7 +1054,13 @@ void SV_ServerLoaded( void ) {
 
 	if( svs.autosave )
 	{
-		if(Q_stricmp( svs.rawServerName, "credits" ) ) {
+		/* Pacific Assault shell maps are the main menu, not a
+		   saveable level: no level-start autosave (it printed
+		   a stray "Game Saved" over the shell). */
+		const char *base = strrchr( svs.mapName, '/' );
+		base = base ? base + 1 : svs.mapName;
+		if(Q_stricmp( svs.rawServerName, "credits" ) &&
+		   Q_stricmpn( base, "shell_", 6 ) ) {
 			SV_Autosavegame_f();
 		}
 		svs.autosave = qfalse;

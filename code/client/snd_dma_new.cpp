@@ -351,7 +351,13 @@ sfxHandle_t S_RegisterSound(const char *name, int streamed, qboolean force_load)
     int    i;
 
     if (!s_bSoundStarted) {
-        Com_Printf("ERROR:  Trying to register sound %s when soundsystem hasn't started.\n", name);
+        static qboolean warned = qfalse;
+
+        if (!warned) {
+            warned = qtrue;
+            Com_Printf("Sound not started yet; deferring registration (first: %s).\n", name);
+        }
+
         return 0;
     }
 

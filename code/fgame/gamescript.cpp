@@ -781,6 +781,11 @@ void GameScript::Close(void)
     m_CatchBlocks.FreeObjectList();
     m_StateScripts.FreeObjectList();
 
+    // Labels hold codepos pointers into m_ProgBuffer, which is freed
+    // below. Drop them so a script that failed to compile (Close() from
+    // Load()) can never be entered at a stale label into freed memory.
+    m_State.label_list.clear();
+
     if (m_ProgToSource) {
         delete m_ProgToSource;
         m_ProgToSource = NULL;

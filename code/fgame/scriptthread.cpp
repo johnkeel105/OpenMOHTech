@@ -140,6 +140,38 @@ Event EV_ScriptThread_GetSqrt
     EV_RETURN
 );
 //////////
+// Pacific Assault dialect: string case conversion, used as
+// "tolower level.script" / "tolower( self.team )" throughout PA scripts
+// (global/ambience.scr, gameflow, loadout, savenames, ...). Without it
+// those scripts fail to compile at all.
+Event EV_ScriptThread_GetToLower
+(
+    "tolower",
+    EV_DEFAULT,
+    "s",
+    "string",
+    "Returns the string converted to lower case (Pacific Assault)",
+    EV_RETURN
+);
+Event EV_ScriptThread_GetToUpper
+(
+    "toupper",
+    EV_DEFAULT,
+    "s",
+    "string",
+    "Returns the string converted to upper case (Pacific Assault)",
+    EV_RETURN
+);
+// Pacific Assault dialect: DebugPrintLn(...) / debugprintln "..." arg
+Event EV_ScriptThread_DebugPrintln
+(
+    "debugprintln",
+    EV_DEFAULT,
+    "s",
+    "string",
+    "Prints a debug string followed by a newline (Pacific Assault)",
+    EV_NORMAL
+);
 Event EV_ScriptThread_GetSelf
 (
     "self",
@@ -2160,6 +2192,9 @@ CLASS_DECLARATION(Listener, ScriptThread, NULL) {
     {&EV_ScriptThread_GetTan,                  &ScriptThread::EventTan                },
     {&EV_ScriptThread_GetATan,                 &ScriptThread::EventATan               },
     {&EV_ScriptThread_GetSqrt,                 &ScriptThread::EventSqrt               },
+    {&EV_ScriptThread_GetToLower,              &ScriptThread::GetToLower              },
+    {&EV_ScriptThread_GetToUpper,              &ScriptThread::GetToUpper              },
+    {&EV_ScriptThread_DebugPrintln,            &ScriptThread::DPrintln                },
     {&EV_ScriptThread_Vector_Length,           &ScriptThread::Vector_Length           },
     {&EV_ScriptThread_Vector_Normalize,        &ScriptThread::Vector_Normalize        },
     {&EV_ScriptThread_Vector_Add,              &ScriptThread::Vector_Add              },
@@ -2687,6 +2722,22 @@ void ScriptThread::GetAbs(Event *ev)
         }
         ev->AddFloat(fabs(ev->GetFloat(1)));
     }
+}
+
+void ScriptThread::GetToLower(Event *ev)
+{
+    str s = ev->GetString(1);
+
+    s.tolower();
+    ev->AddString(s);
+}
+
+void ScriptThread::GetToUpper(Event *ev)
+{
+    str s = ev->GetString(1);
+
+    s.toupper();
+    ev->AddString(s);
 }
 
 void ScriptThread::EventCos(Event *ev)

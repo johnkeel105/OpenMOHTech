@@ -185,6 +185,10 @@ OpcodeName
 */
 const char *OpcodeName(int opcode)
 {
+    if (opcode < 0 || opcode >= (int)ARRAY_LEN(OpcodeInfo)) {
+        return "OPCODE_INVALID";
+    }
+
     return OpcodeInfo[opcode].opcodename;
 }
 
@@ -195,6 +199,10 @@ OpcodeLength
 */
 int OpcodeLength(int opcode)
 {
+    if (opcode < 0 || opcode >= (int)ARRAY_LEN(OpcodeInfo)) {
+        return 1;
+    }
+
     return OpcodeInfo[opcode].opcodelength;
 }
 
@@ -205,6 +213,10 @@ OpcodeVarStackOffset
 */
 int OpcodeVarStackOffset(int opcode)
 {
+    if (opcode < 0 || opcode >= (int)ARRAY_LEN(OpcodeInfo)) {
+        return 0;
+    }
+
     return OpcodeInfo[opcode].opcodestackoffset;
 }
 
