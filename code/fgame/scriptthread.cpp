@@ -2784,7 +2784,7 @@ void ScriptThread::LoadStatsFromFile(Event *ev)
 void ScriptThread::GetMedalNumber(Event *ev)
 {
     char cvar[128];
-    Com_sprintf(cvar, sizeof(cvar), "pa_medal_%s", ev->GetString(1));
+    Com_sprintf(cvar, sizeof(cvar), "pa_medal_%s", ev->GetString(1).c_str());
     ev->AddInteger(gi.Cvar_Get(cvar, "0", 0)->integer);
 }
 
