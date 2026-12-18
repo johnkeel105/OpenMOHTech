@@ -2708,7 +2708,7 @@ void CL_Frame ( int msec ) {
 	{
 		static cvar_t *paBodies;
 		if ( !paBodies ) {
-			paBodies = Cvar_Get( "r_pa_bodies", "0", CVAR_ARCHIVE );
+			paBodies = Cvar_Get( "r_pa_bodies", "1", CVAR_ARCHIVE );
 		}
 		if ( paBodies->flags & CVAR_CHEAT ) {
 			paBodies->flags &= ~CVAR_CHEAT;
@@ -3823,11 +3823,11 @@ void CL_Init( void ) {
 	// (Settings panel row injected in uilayout.cpp), archived.
 	// The renderer bake still registers it CVAR_CHEAT in
 	// tr_pa_world.c; CL_Frame clears that flag (see there).
-	Cvar_Get( "r_pa_bodies", "0", CVAR_ARCHIVE );
+	Cvar_Get( "r_pa_bodies", "1", CVAR_ARCHIVE );
 	// Show FPS toggle (Options > Video row in uilayout.cpp),
-	// default On. View3D::DrawFPS gate in cl_uiview3d.cpp;
+	// default Off (stock shell has no FPS overlay). View3D::DrawFPS gate in cl_uiview3d.cpp;
 	// legacy `fps 1/2/3` still forces counter/prof modes on.
-	Cvar_Get( "cg_drawFPS", "1", CVAR_ARCHIVE );
+	Cvar_Get( "cg_drawFPS", "0", CVAR_ARCHIVE );
 
 	// ~ and `, as keys and characters
 	cl_consoleKeys = Cvar_Get( "cl_consoleKeys", "~ ` 0x7e 0x60", CVAR_ARCHIVE );

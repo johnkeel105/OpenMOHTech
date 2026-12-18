@@ -25,12 +25,12 @@ unused here.
 cvar_t *r_drawpaworld;
 cvar_t *r_pa_debugground;
 cvar_t *r_pa_cam;
-/* NPC bodies off until the character system lands (user decision
-   2026-12-14, characters last): bind-pose T-pose ghosts block the
-   shell camera.  Registered lazily here to avoid tr_init/tr_local
-   churn; set before map load, takes effect at bake. */
+/* Menu Models (shell guys): ON by default like retail, archived
+   user setting in the Settings panel.  Registered lazily here to
+   avoid tr_init/tr_local churn. */
 static cvar_t *r_pa_bodies;
-static cvar_t *r_pa_shadows; /* GL1 projected shadows, default 1 */
+static cvar_t *r_pa_shadows;
+static cvar_t *r_drawshadows; /* retail master shadow toggle (settings.ini default 1) */ /* GL1 projected shadows, default 1 */
 static cvar_t *r_pa_trigroups; /* per-group materials, default 1 */
 static cvar_t *r_pa_initialplacement; /* Model IP in bake, default 1 */
 /* DUKW by the pier bobbing (user memory 2026-12-14, authored):
@@ -53,40 +53,11 @@ static paDukwSurf_t pa_dukwSurfs[PA_MAX_DUKW_SURFS];
 static int pa_numDukwSurfs;
 static qboolean pa_dukwPosed;
 
-/* Shell NPC ambient (2026-12-15): retail threads runWilly
-   (laydownreadingcycle), runJimmy (writinglettercycle), runFrank
-   (situpcycle), RunMP1/RunMP2 (lookingAtCards idles/reactions),
-   with InitNPCs attachmodel props (Willy magazine JO_gun, Jimmy
-   paperpad JO_gun + pen JO_prop, MPs playing cards JO_prop).
-   Full skinned playback of those cycles is character-system work;
-   this partial registers the baked body surfaces (only present
-   when r_pa_bodies 1) and applies a subtle per-NPC breathing
-   sway so the tent is not frozen bind-pose, logging the thread/
-   anim/attach table once as the stub contract.  Dialogue/lip:
-   driver say shell_dia_01..04 + facial_idle_* in the jeep script
-   and radio threads remain stubs (fgame say/saydone/facial exist;
-   no shell dialogue runs until Morpheus shell scripts do). */
-#define PA_MAX_NPC_SURFS 128
-typedef struct {
-	srfTriangles_t *surf;
-	float *orig;		/* numVerts * 3 xyz snapshot */
-	float phase;
-	const char *who;
-} paNpcSurf_t;
-static paNpcSurf_t pa_npcSurfs[PA_MAX_NPC_SURFS];
-static int pa_numNpcSurfs;
-static qboolean pa_npcLogged;
-static const char *PA_NpcWho( const char *model ) {
-	if ( Q_stristr( model, "willy" ) ) return "willy";
-	if ( Q_stristr( model, "jimmy" ) ) return "jimmy";
-	if ( Q_stristr( model, "frank" ) ) return "frank";
-	if ( Q_stristr( model, "marinenormal_cinematic" ) ) return "mp";
-	/* shell .wld prefabs use generic body models at the NPC
-	   entity positions (allied_body_mediumhbt.gr2 x5 =
-	   willy/jimmy/frank/mp1/mp2), names only in BSP entities */
-	if ( Q_stristr( model, "models/bodies/" ) ) return "npc";
-	return NULL;
-}
+/* Shell guys are drawn dynamically from the BSP character
+   entities (PA_ShellGuysFrame below); .wld body prefabs are the
+   editor representation of those entities and are never baked.
+   pa_guyMap is the current map basename for the script table. */
+static char pa_guyMap[MAX_QPATH];
 
 typedef struct paBakedSurf_s {
 	srfTriangles_t *surf;
@@ -172,6 +143,36 @@ static byte PA_Graded( float v, int channel ) {
 	if ( g < 0.0f ) g = 0.0f;
 	if ( g > 1.0f ) g = 1.0f;
 	return (byte)( g * 255.0f + 0.5f );
+}
+
+/* Shared object lighting for baked props and dynamic models
+   (shell guys/props, MP bodies/weapons): hemisphere ambient
+   (sky above, warm ground bounce below, both scaled from the
+   authored PGlobalLight ambient) + wrap diffuse sun.  Retail
+   bump/metallic/character templates carry normal-mapped
+   diffuse + specular + shadowmaps we discard, and its HDR
+   postfx lifts shadows; plain ambient+clamped-sun left shaded
+   sides at ambient only (~half retail luminance, measured
+   2026-12-14).  sunScale is the shadowmap stand-in: 1 = full
+   sun, ~0.1 = occluded (tent interior), from the per-guy
+   sun-visibility raycast below.  ambScale lets occluded
+   interiors sit a little below the outdoor hemisphere. */
+static void PA_ObjectLight( const float nrm[3], float sunScale,
+		float ambScale, float lit[3] ) {
+	static const float skyAmb[3] = { 1.25f, 1.35f, 1.55f };
+	static const float gndAmb[3] = { 1.20f, 1.00f, 0.70f };
+	float d = nrm[0] * pa_toSun[0] + nrm[1] * pa_toSun[1] +
+		nrm[2] * pa_toSun[2];
+	float hemi = nrm[2] * 0.5f + 0.5f;
+	float wrap = ( d + 0.40f ) / 1.40f;
+	int ch;
+	if ( wrap < 0.0f ) wrap = 0.0f;
+	if ( wrap > 1.0f ) wrap = 1.0f;
+	for ( ch = 0; ch < 3; ch++ ) {
+		float amb = pa_ambient[ch] * ambScale *
+			( gndAmb[ch] + ( skyAmb[ch] - gndAmb[ch] ) * hemi );
+		lit[ch] = amb + pa_sunColor[ch] * 0.92f * wrap * sunScale;
+	}
 }
 
 /* Generated material shaders, cached by diffuse|lightmap|blend. */
@@ -1438,30 +1439,19 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 					   meshes keep near-neutral (lightmap
 					   carries sun+ambient) with a small
 					   lift for the same shadow lift. */
-					float d = nrm[0] * pa_toSun[0] +
-							  nrm[1] * pa_toSun[1] +
-							  nrm[2] * pa_toSun[2];
 					float lit[3];
 					int ch;
-					static const float skyAmb[3] =
-						{ 1.25f, 1.35f, 1.55f };
-					static const float gndAmb[3] =
-						{ 1.20f, 1.00f, 0.70f };
-					float hemi = nrm[2] * 0.5f + 0.5f;
-					float wrap = ( d + 0.40f ) / 1.40f;
-					if ( wrap < 0.0f ) wrap = 0.0f;
-					if ( wrap > 1.0f ) wrap = 1.0f;
 					if ( !Q_stricmp( mesh->metamaterial,
 							"default_uniform_lit" ) ) {
-						wrap = 0.55f;
-						hemi = 0.5f;
-					}
-					for ( ch = 0; ch < 3; ch++ ) {
-						float amb = pa_ambient[ch] *
-							( gndAmb[ch] + ( skyAmb[ch] -
-							  gndAmb[ch] ) * hemi );
-						lit[ch] = amb + pa_sunColor[ch] *
-							0.92f * wrap;
+						/* normal-independent: flat
+						   hemisphere midpoint + fixed
+						   wrap, as before */
+						float flatNrm[3] = { 0, 0, 0 };
+						PA_ObjectLight( flatNrm, 1.93f,
+							1.0f, lit );
+					} else {
+						PA_ObjectLight( nrm, 1.0f, 1.0f,
+							lit );
 					}
 					if ( !Q_stricmp( mesh->metamaterial,
 							"default_2x" ) ) {
@@ -1749,8 +1739,49 @@ static qboolean PA_BakeTerrain( void ) {
 		{ char *dot = strrchr( base, '.' ); if ( dot ) *dot = '\0'; }
 		for ( k = 0; k < 2; k++ ) {
 			char sname[64];
-			Com_sprintf( ref, sizeof( ref ), "terrain/%s_i%i.dds",
-				base, k + 1 );
+			/* worldspawn names the insets (shell_tara_i1,
+			   shell_guad_i2 -- not derivable from the
+			   terrain file name); .tga in BSP, .dds on disk */
+			ref[0] = '\0';
+			{
+				const char *es = ri.CM_EntityString();
+				char key[32];
+				Com_sprintf( key, sizeof( key ),
+					"\"terrain_lightmap_%i\"", k + 1 );
+				if ( es ) {
+					const char *hit = strstr( es, key );
+					if ( hit ) {
+						hit = strchr( hit + strlen( key ), '"' );
+						if ( hit ) {
+							const char *end =
+								strchr( hit + 1, '"' );
+							if ( end && end - hit > 1 &&
+							     end - hit < MAX_QPATH - 8 ) {
+								char val[MAX_QPATH];
+								char *dot;
+								memcpy( val, hit + 1,
+									end - hit - 1 );
+								val[end - hit - 1] = '\0';
+								dot = strrchr( val, '.' );
+								if ( dot ) *dot = '\0';
+								if ( strchr( val, '/' ) ) {
+									Com_sprintf( ref,
+										sizeof( ref ),
+										"%s.dds", val );
+								} else {
+									Com_sprintf( ref,
+										sizeof( ref ),
+										"terrain/%s.dds", val );
+								}
+							}
+						}
+					}
+				}
+			}
+			if ( !ref[0] ) {
+				Com_sprintf( ref, sizeof( ref ),
+					"terrain/%s_i%i.dds", base, k + 1 );
+			}
 			pa_insetImg[k] = PA_FindTex( ref );
 			Com_sprintf( sname, sizeof( sname ), "<pa_ter_inset%i>", k + 1 );
 			pa_insetShader[k] = pa_insetImg[k] ?
@@ -1781,8 +1812,18 @@ static qboolean PA_BakeTerrain( void ) {
 		int w = 0, h = 0;
 		Q_strncpyz( base, terName, sizeof( base ) );
 		{ char *dot = strrchr( base, '.' ); if ( dot ) *dot = '\0'; }
-		Com_sprintf( ref, sizeof( ref ), "terrain/%s.dds", base );
-		if ( R_LoadRawImage( ref, &pic, &w, &h ) && pic && w > 0 ) {
+		/* macro/hillshade is named for the map, not the
+		   terrain file (guadalcanal reuses Shell_Tarawa.ter
+		   but has its own shell_guadalcanal.dds) */
+		Com_sprintf( ref, sizeof( ref ), "terrain/%s.dds",
+			pa_guyMap );
+		if ( !( R_LoadRawImage( ref, &pic, &w, &h ) && pic &&
+			w > 0 ) ) {
+			Com_sprintf( ref, sizeof( ref ),
+				"terrain/%s.dds", base );
+			R_LoadRawImage( ref, &pic, &w, &h );
+		}
+		if ( pic && w > 0 ) {
 			int hist[256] = { 0 };
 			int px, med = 104, acc = 0;
 			float scale;
@@ -1797,6 +1838,10 @@ static qboolean PA_BakeTerrain( void ) {
 			}
 			if ( med < 16 ) med = 16;
 			scale = 255.0f / med;
+			/* night maps (makin median 16) would amplify
+			   16x and erase self-shadow; authored flat
+			   reference is 104 -> cap near it */
+			if ( scale > 2.7f ) scale = 2.7f;
 			for ( px = 0; px < w * h; px++ ) {
 				int ch;
 				for ( ch = 0; ch < 3; ch++ ) {
@@ -2896,11 +2941,20 @@ void R_InitPAWorld( const char *mapName ) {
 	int boundsOutside = 0;
 	int boundsChecked = 0;
 
+	{
+		const char *slash = strrchr( mapName, '/' );
+		char *dot;
+		Q_strncpyz( pa_guyMap, slash ? slash + 1 : mapName,
+			sizeof( pa_guyMap ) );
+		dot = strrchr( pa_guyMap, '.' );
+		if ( dot ) *dot = '\0';
+	}
 	if ( !r_pa_bodies ) {
-		r_pa_bodies = ri.Cvar_Get( "r_pa_bodies", "0", CVAR_CHEAT );
+		r_pa_bodies = ri.Cvar_Get( "r_pa_bodies", "1", CVAR_CHEAT );
 	}
 	if ( !r_pa_shadows ) {
 		r_pa_shadows = ri.Cvar_Get( "r_pa_shadows", "1", 0 );
+		r_drawshadows = ri.Cvar_Get( "r_drawshadows", "1", CVAR_ARCHIVE );
 	}
 	if ( !r_pa_trigroups ) {
 		r_pa_trigroups = ri.Cvar_Get( "r_pa_trigroups", "1", 0 );
@@ -2928,14 +2982,6 @@ void R_InitPAWorld( const char *mapName ) {
 			}
 		}
 		pa_numDukwSurfs = 0;
-		for ( ds = 0; ds < pa_numNpcSurfs; ds++ ) {
-			if ( pa_npcSurfs[ds].orig ) {
-				ri.Free( pa_npcSurfs[ds].orig );
-				pa_npcSurfs[ds].orig = NULL;
-			}
-		}
-		pa_numNpcSurfs = 0;
-		pa_npcLogged = qfalse;
 		pa_dukwPosed = qfalse;
 	}
 	pa_numSurfs = 0;
@@ -2954,6 +3000,13 @@ void R_InitPAWorld( const char *mapName ) {
 	PA_Gr2_ClearCache();
 
 	pa_grade[0] = pa_grade[1] = pa_grade[2] = 1.0f;
+	/* retail defaults; a map without PGlobalLight must not
+	   inherit the previous map's sun */
+	pa_ambient[0] = pa_ambient[1] = pa_ambient[2] = 0.294f;
+	pa_sunColor[0] = 1.0f; pa_sunColor[1] = 1.0f;
+	pa_sunColor[2] = 0.941f;
+	pa_toSun[0] = -0.557f; pa_toSun[1] = 0.321f;
+	pa_toSun[2] = 0.766f;
 	pa_insetPatches = 0;
 	pa_insetImg[0] = pa_insetImg[1] = NULL;
 	pa_insetShader[0] = pa_insetShader[1] = NULL;
@@ -3065,8 +3118,6 @@ void R_InitPAWorld( const char *mapName ) {
 		vec3_t instMin, instMax;
 		int meshIdx, chunks = 0;
 		int dukwSurfStart = -1;
-		int npcSurfStart = -1;
-		const char *npcWho = NULL;
 
 		if ( !inst->model[0] ||
 		     !strcmp( inst->className, "WaterObjectDesc" ) ) {
@@ -3081,27 +3132,33 @@ void R_InitPAWorld( const char *mapName ) {
 		   large skeleton.  Measured shell_start: body 13/13 meshes
 		   skinned, 120 bones; wind-sway bamboo 1/2, 23 bones;
 		   beige rocks 2/33, 21 bones; tent/props/vehicles
-		   unskinned.  Data-driven, no name list.
-		   r_pa_bodies 1 restores bind-pose bake. */
-		if ( !r_pa_bodies->integer &&
-		     model->numSkinnedMeshes * 2 >= model->numMeshes &&
+		   unskinned.  Data-driven, no name list.  These .wld
+		   prefabs are the editor representation of character
+		   entities (uniqueid matches the BSP animate/actor);
+		   retail draws the .hag character, never the prefab, so
+		   never bake them (shell guys: PA_ShellGuysFrame). */
+		if ( model->numSkinnedMeshes * 2 >= model->numMeshes &&
 		     model->totalBones >= 40 ) {
 			hiddenBodies++;
 			ri.Printf( PRINT_ALL,
-				"PA_World: body hidden %s skinnedMeshes=%i/%i "
-				"skeletons=%i bones=%i (r_pa_bodies 0)\n",
+				"PA_World: body prefab skipped %s "
+				"skinnedMeshes=%i/%i skeletons=%i bones=%i "
+				"uniqueid=%i origin=(%.1f %.1f %.1f) "
+				"worldBounds=(%.1f %.1f %.1f)-(%.1f %.1f %.1f) "
+				"(character entity drawn dynamically)\n",
 				inst->model, model->numSkinnedMeshes,
 				model->numMeshes, model->numSkeletons,
-				model->totalBones );
+				model->totalBones, inst->uniqueId,
+				inst->origin[0], inst->origin[1],
+				inst->origin[2],
+				inst->worldMin[0], inst->worldMin[1],
+				inst->worldMin[2], inst->worldMax[0],
+				inst->worldMax[1], inst->worldMax[2] );
 			continue;
 		}
 		PA_InstanceMatrix( inst, m );
 		if ( Q_stristr( inst->model, "dukw_shell_water" ) ) {
 			dukwSurfStart = pa_numSurfs;
-		}
-		if ( r_pa_bodies->integer ) {
-			npcWho = PA_NpcWho( inst->model );
-			if ( npcWho ) npcSurfStart = pa_numSurfs;
 		}
 		PA_ModelTint( inst->model, color );
 		if ( Q_stristr( inst->model, "_surf" ) ) {
@@ -3181,32 +3238,6 @@ void R_InitPAWorld( const char *mapName ) {
 		if ( dukwSurfStart >= 0 && pa_numSurfs > dukwSurfStart ) {
 			PA_DukwRegister( model, m, dukwSurfStart,
 				pa_numSurfs );
-		}
-		if ( npcSurfStart >= 0 ) {
-			int s2;
-			for ( s2 = npcSurfStart; s2 < pa_numSurfs &&
-			      pa_numNpcSurfs < PA_MAX_NPC_SURFS; s2++ ) {
-				paNpcSurf_t *ns =
-					&pa_npcSurfs[pa_numNpcSurfs++];
-				int v;
-				ns->surf = pa_surfs[s2].surf;
-				ns->who = npcWho;
-				ns->phase = (float)( pa_numNpcSurfs % 7 );
-				ns->orig = (float *)ri.Malloc(
-					sizeof( float ) * 3 *
-					ns->surf->numVerts );
-				for ( v = 0; v < ns->surf->numVerts; v++ ) {
-					memcpy( &ns->orig[v * 3],
-						ns->surf->verts[v].xyz,
-						3 * sizeof( float ) );
-				}
-			}
-			ri.Printf( PRINT_ALL,
-				"PA_Npc: %s body registered %i surf(s) "
-				"model %s (ambient sway; cycle anim + "
-				"attach props stubbed, see WORLD_SCRIPT.md)\n",
-				npcWho, pa_numSurfs - npcSurfStart,
-				inst->model );
 		}
 	}
 
@@ -3500,7 +3531,9 @@ static void PA_ShellFlyTo( const char *name, int now ) {
 		           "PA_ShellCam: unknown hovertarget '%s', staying\n", name );
 		return;
 	}
-	if ( !Q_stricmp( name, pa_camTargetName ) && !pa_camFlying ) {
+	if ( !Q_stricmp( name, pa_camTargetName ) ) {
+		/* already there or already flying there: a re-click
+		   must not restart the flight and stall arrival */
 		return;
 	}
 	VectorCopy( pa_camPos, pa_camFromPos );
@@ -3634,6 +3667,10 @@ static qboolean PA_ShellCamera( void ) {
 		pa_camFlying = qfalse;
 		pa_camHoverCooldown = 0;
 		pa_shellCamInit = qtrue;
+		/* a hovertarget set on a previous map (or while the
+		   shellcam was disabled) must not fire into this
+		   map's intro fly */
+		ri.Cvar_Set( "ui_hovertarget", "" );
 		if ( r_pa_jeepride && r_pa_jeepride->integer ) {
 			/* ride in from south of camp to the script's
 			   off_jeep_walkto, looking forward (+y) */
@@ -3803,8 +3840,8 @@ until Morpheus shell scripts execute; remove then to avoid doubles:
 Gate: func_shellcamera + PA world, so Allied Assault is untouched.
 r_pa_shellambient 0 disables.  r_pa_plane_route 1/2/3 forces a
 route (screenshot harness), r_pa_plane_wait overrides the
-25-35 s retail gap.  Characters/NPC threads are NOT here
-(user sequencing: characters last).
+25-35 s retail gap.  Character/NPC threads are PA_ShellGuysFrame
+below, driven from the same ambient frame.
 ===========================================================================
 */
 
@@ -3828,6 +3865,7 @@ typedef struct {
 	int cullMode;		/* embedded cull_mode of source mesh */
 	float orient;		/* sum dot(faceN, vertN): winding sign */
 	qboolean isProp;
+	qboolean windingFixed;
 	vec3_t propCenter;
 	char meshName[64];
 	const paGr2Model_t *skinModel;	/* for Granny skinning */
@@ -4019,8 +4057,14 @@ static int PA_AmbBuildModel( const paGr2Model_t *model,
 						dv->st[0] = mesh->uvs[vi * 2];
 						dv->st[1] = mesh->uvs[vi * 2 + 1];
 					}
-					dv->lightmap[0] = dv->st[0];
-					dv->lightmap[1] = dv->st[1];
+					if ( mesh->uv1s ) {
+						dv->lightmap[0] = mesh->uv1s[vi * 2];
+						dv->lightmap[1] =
+							mesh->uv1s[vi * 2 + 1];
+					} else {
+						dv->lightmap[0] = dv->st[0];
+						dv->lightmap[1] = dv->st[1];
+					}
 					as->surf->indexes[t * 3 + k] = t * 3 + k;
 					VectorAdd( as->propCenter,
 						&as->srcPos[o], as->propCenter );
@@ -4375,7 +4419,6 @@ static void PA_AmbPlaneFrame( float dt, int now ) {
 			drawVert_t *dv = &as->surf->verts[v];
 			float lx = sp[0], ly = sp[1], lz = sp[2];
 			float nx = sn[0], ny = sn[1], nz = sn[2];
-			float d;
 			int ch;
 			if ( as->isProp ) {
 				/* spin around fuselage X through prop centre */
@@ -4397,14 +4440,12 @@ static void PA_AmbPlaneFrame( float dt, int now ) {
 			dv->normal[0] = fwd[0]*nx - right[0]*ny + up[0]*nz;
 			dv->normal[1] = fwd[1]*nx - right[1]*ny + up[1]*nz;
 			dv->normal[2] = fwd[2]*nx - right[2]*ny + up[2]*nz;
-			d = dv->normal[0] * pa_toSun[0] +
-				dv->normal[1] * pa_toSun[1] +
-				dv->normal[2] * pa_toSun[2];
-			if ( d < 0.0f ) d = 0.0f;
-			for ( ch = 0; ch < 3; ch++ ) {
-				dv->color[ch] = PA_Graded(
-					pa_ambient[ch] + pa_sunColor[ch] * d,
-					ch );
+			{
+				float lit[3];
+				PA_ObjectLight( dv->normal, 1.0f, 1.0f, lit );
+				for ( ch = 0; ch < 3; ch++ ) {
+					dv->color[ch] = PA_Graded( lit[ch], ch );
+				}
 			}
 			dv->color[3] = 255;
 		}
@@ -4586,30 +4627,7 @@ static void PA_ShellFadeFrame( int now ) {
 	R_AddDrawSurf( (surfaceType_t *)pa_fadeSurf, pa_fadeShader, 0 );
 }
 
-static void PA_NpcAmbientFrame( int now ) {
-	float t = now * 0.001f;
-	int i, v;
-	if ( !pa_numNpcSurfs ) return;
-	if ( !pa_npcLogged ) {
-		pa_npcLogged = qtrue;
-		ri.Printf( PRINT_ALL,
-			"PA_Npc: threads willy=laydownreadingcycle "
-			"jimmy=writinglettercycle frank=situpcycle "
-			"mp=lookingAtCards; attach magazine/paperpad/"
-			"pen/cards stubbed; dialogue/lip stubbed\n" );
-	}
-	for ( i = 0; i < pa_numNpcSurfs; i++ ) {
-		paNpcSurf_t *ns = &pa_npcSurfs[i];
-		float ph = ns->phase;
-		float ox = sinf( t * 0.9f + ph ) * 0.8f;
-		float oz = sinf( t * 1.7f + ph * 1.3f ) * 0.5f;
-		for ( v = 0; v < ns->surf->numVerts; v++ ) {
-			ns->surf->verts[v].xyz[0] = ns->orig[v * 3 + 0] + ox;
-			ns->surf->verts[v].xyz[1] = ns->orig[v * 3 + 1];
-			ns->surf->verts[v].xyz[2] = ns->orig[v * 3 + 2] + oz;
-		}
-	}
-}
+static void PA_ShellGuysFrame( int now, float dt );
 
 static void PA_ShellAmbient( void ) {
 	int now;
@@ -4640,8 +4658,1641 @@ static void PA_ShellAmbient( void ) {
 	if ( dt > 0.25f ) dt = 0.25f;	/* hitches: don't teleport */
 	PA_AmbPlaneFrame( dt, now );
 	PA_AmbSteamFrame( dt );
-	PA_NpcAmbientFrame( now );
+	PA_ShellGuysFrame( now, dt );
 	PA_ShellFadeFrame( now );
+}
+
+
+/*
+===========================================================================
+Pacific shell guys (menu NPCs), retail-matched from data.
+
+Clean-room reimplementation of the shell NPC threads in the retail
+maps/shell_*.scr scripts, mirroring PA_ShellCamera/PA_ShellAmbient
+until Morpheus shell scripts execute; remove then to avoid doubles.
+Stock truth is derived from the patched-retail data (no retail
+reference frames in the sandbox):
+
+- Who/where/facing: BSP animate/actor entities ($willy/$jimmy/
+  $frank/$mp1..$mp4) with their .hag model, origin and angles.  The
+  .wld GrannyPrefab body instances at the same spots (uniqueid ==
+  entity uniqueid) are the editor representation of those entities;
+  the bake skips them and the guys are drawn here, skinned.
+- Model/textures: the entity .hag resolved through its $include
+  chain and $defines (allied_cases.hi defaults: MediumHBT body,
+  $character$ head, M1 helmet submodel, material diffuse overrides
+  LOD0_body/arm/head/eye/gear).  initShellCharacter (shell_global
+  .scr) hidejoint JO_helmet + every prop joint, so most guys draw
+  body+head only; the makin guards and tarawa frank are not
+  initShellCharacter'd in their scripts and keep helmet/gear.
+- Animation: the script thread per guy (laydownreadingcycle,
+  writinglettercycle, situpcycle, lookingAtCards idles/reactions/
+  transitions, scrubbinghelmetcycle, polishriflecycle, guard
+  cycles, praycycle, sadguycycle, sippingcoffeecycle,
+  pickingfeetcycle, cleanglassescycle, sleepcycles, card thrower,
+  guadalcanal walker) resolved through the retail action tree
+  models/characters/animation/shell_animations.hat (random weighted
+  / sequence groups, rate), played full-body with a short crossfade
+  between leaves (retail transitions are pop/smooth per .hat; the
+  0.25 s blend is ours).
+- Props: InitNPCs attachmodel lines (magazine/paperpad JO_gun,
+  pen/cards/coffee cup JO_prop, helmet-for-polishing JO_prop,
+  carbine/glasses JO_gun, card deck JO_gun + single card JO_prop
+  during throws), attached at the posed joint like the third-person
+  weapon.  Makin guards carry their actor gun (M1 Carbine).
+- r_pa_bodies (Menu Models, archived) defaults ON like retail;
+  0 hides the guys.  Dialogue/lip/facial and table-knock sounds
+  remain stubs (no shell dialogue runs until Morpheus does).
+===========================================================================
+*/
+
+#define PA_GUY_MAX 8
+#define PA_GUY_MAX_PARTS 4
+#define PA_GUY_PART_SURFS 64
+#define PA_GUY_MAX_PROPS 3
+#define PA_GUY_PROP_SURFS 32
+#define PA_GUY_QUEUE 24
+
+enum { PA_GUY_CYCLE = 0, PA_GUY_CARD, PA_GUY_THROW, PA_GUY_WALKER };
+
+typedef struct {
+	const char *map, *name, *alias;
+	int kind, card;
+	qboolean hideGear;	/* initShellCharacter in the script */
+	const char *prop[PA_GUY_MAX_PROPS];
+	const char *bone[PA_GUY_MAX_PROPS];
+} paGuyDef_t;
+
+static const paGuyDef_t pa_guyDefs[] = {
+	/* maps/shell_start.scr InitNPCs + runWilly/runJimmy/runFrank/
+	   RunMP1/RunMP2 */
+	{ "shell_start", "willy", "laydownreadingcycle", PA_GUY_CYCLE, 0,
+	  qtrue, { "models/Shell/Common/Shell_Magazine.gr2" },
+	  { "JO_gun" } },
+	{ "shell_start", "jimmy", "writinglettercycle", PA_GUY_CYCLE, 0,
+	  qtrue, { "models/Shell/Common/Shell_PaperPad.gr2",
+		   "models/Shell/Common/Shell_Pen.gr2" },
+	  { "JO_gun", "JO_prop" } },
+	{ "shell_start", "frank", "situpcycle", PA_GUY_CYCLE, 0,
+	  qtrue, { NULL }, { NULL } },
+	{ "shell_start", "mp1", NULL, PA_GUY_CARD, 1,
+	  qtrue, { "models/Shell/Common/Shell_PlayingCards.gr2" },
+	  { "JO_prop" } },
+	{ "shell_start", "mp2", NULL, PA_GUY_CARD, 2,
+	  qtrue, { "models/Shell/Common/Shell_PlayingCards.gr2" },
+	  { "JO_prop" } },
+	/* maps/shell_makin.scr: guards keep props (initShellCharacter
+	   commented out, "we want these guys to have props") */
+	{ "shell_makin", "willy", "sitandreadCenterfoldcycle",
+	  PA_GUY_CYCLE, 0, qtrue,
+	  { "models/Shell/Common/Shell_Magazine.gr2" }, { "JO_gun" } },
+	{ "shell_makin", "jimmy", "scrubbinghelmetcycle", PA_GUY_CYCLE,
+	  0, qtrue,
+	  { "models/shell/common/Shell_helmet_for_polishing.gr2" },
+	  { "JO_prop" } },
+	{ "shell_makin", "frank", "polishriflecycle", PA_GUY_CYCLE, 0,
+	  qtrue, { "models/weapons/m1_carbine/m1_carbine.gr2" },
+	  { "JO_gun" } },
+	{ "shell_makin", "mp1", "shell_guard_cycle1", PA_GUY_CYCLE, 0,
+	  qfalse, { "models/weapons/m1_carbine/m1_carbine.gr2" },
+	  { "JO_gun" } },
+	{ "shell_makin", "mp2", "shell_guard_cycle2", PA_GUY_CYCLE, 0,
+	  qfalse, { "models/weapons/m1_carbine/m1_carbine.gr2" },
+	  { "JO_gun" } },
+	/* maps/shell_guadalcanal.scr (no frank entity/thread) */
+	{ "shell_guadalcanal", "willy", "pickingfeetcycle",
+	  PA_GUY_CYCLE, 0, qtrue, { NULL }, { NULL } },
+	{ "shell_guadalcanal", "jimmy", "cleanglassescycle",
+	  PA_GUY_CYCLE, 0, qtrue,
+	  { "models/props/glasses/Glasses.gr2" }, { "JO_gun" } },
+	{ "shell_guadalcanal", "mp1", NULL, PA_GUY_CARD, 1, qtrue,
+	  { "models/mission1/manmade/shell/Shell_PlayingCards.gr2" },
+	  { "JO_prop" } },
+	{ "shell_guadalcanal", "mp2", NULL, PA_GUY_CARD, 2, qtrue,
+	  { "models/mission1/manmade/shell/Shell_PlayingCards.gr2" },
+	  { "JO_prop" } },
+	{ "shell_guadalcanal", "mp3", NULL, PA_GUY_CARD, 3, qtrue,
+	  { "models/mission1/manmade/shell/Shell_PlayingCards.gr2" },
+	  { "JO_prop" } },
+	{ "shell_guadalcanal", "mp4", "shell_slow_walkF", PA_GUY_WALKER,
+	  0, qtrue, { NULL }, { NULL } },
+	/* maps/shell_tarawa.scr: frank not initShellCharacter'd */
+	{ "shell_tarawa", "willy", "praycycle", PA_GUY_CYCLE, 0,
+	  qtrue, { NULL }, { NULL } },
+	{ "shell_tarawa", "jimmy", "sadguycycle", PA_GUY_CYCLE, 0,
+	  qtrue, { NULL }, { NULL } },
+	{ "shell_tarawa", "frank", "sippingcoffeecycle", PA_GUY_CYCLE,
+	  0, qfalse, { "models/props/coffee_cup/Coffee_Cup.gr2" },
+	  { "JO_prop" } },
+	{ "shell_tarawa", "mp1", NULL, PA_GUY_CARD, 1, qtrue,
+	  { "models/Shell/Common/Shell_PlayingCards.gr2" },
+	  { "JO_prop" } },
+	{ "shell_tarawa", "mp2", NULL, PA_GUY_CARD, 2, qtrue,
+	  { "models/Shell/Common/Shell_PlayingCards.gr2" },
+	  { "JO_prop" } },
+	/* maps/shell_pearl.scr: willy=Jimmy hag sleeping, mp3 throws
+	   cards at the hat (deck JO_gun, single card JO_prop while
+	   throwing per shell_animations.hat server events) */
+	{ "shell_pearl", "willy", "sleepcycle01", PA_GUY_CYCLE, 0,
+	  qtrue, { NULL }, { NULL } },
+	{ "shell_pearl", "frank", "sleepcycle03", PA_GUY_CYCLE, 0,
+	  qtrue, { NULL }, { NULL } },
+	{ "shell_pearl", "mp1",
+	  "Shell_0_30_sleepingAtTableHeadInArms_idle_01", PA_GUY_CYCLE,
+	  0, qtrue, { NULL }, { NULL } },
+	{ "shell_pearl", "mp2",
+	  "Shell_0_32_sleepingAtTableHeadBack_idle", PA_GUY_CYCLE, 0,
+	  qtrue, { NULL }, { NULL } },
+	{ "shell_pearl", "mp3", NULL, PA_GUY_THROW, 0, qtrue,
+	  { "models/Shell/Common/Shell_CardToss_Deck.gr2",
+	    "models/Shell/Common/Shell_CardToss_Single.gr2" },
+	  { "JO_gun", "JO_prop" } },
+};
+
+/* ---- retail .hat action tree (shell_animations.hat) ---- */
+#define PA_HAT_MAX 192
+#define PA_HAT_CHILDREN 32
+typedef struct {
+	char name[96];
+	char file[MAX_QPATH];	/* leaf only */
+	float rate;
+	qboolean loop;
+	int kind;		/* 0 leaf, 1 random, 2 sequence */
+	char child[PA_HAT_CHILDREN][96];
+	float weight[PA_HAT_CHILDREN];
+	int numChild;
+	const paGr2Anim_t *anim;
+} paHatAnim_t;
+static paHatAnim_t pa_hat[PA_HAT_MAX];
+static int pa_numHat;
+static qboolean pa_hatInit;
+
+static paHatAnim_t *PA_HatFind( const char *name ) {
+	int i;
+	for ( i = 0; i < pa_numHat; i++ ) {
+		if ( !Q_stricmp( pa_hat[i].name, name ) ) {
+			return &pa_hat[i];
+		}
+	}
+	return NULL;
+}
+
+static char *PA_GuyTrim( char *s ) {
+	char *e;
+	while ( *s == ' ' || *s == '\t' || *s == '\r' ) s++;
+	e = s + strlen( s );
+	while ( e > s && ( e[-1] == ' ' || e[-1] == '\t' ||
+			e[-1] == '\r' || e[-1] == '\n' ) ) {
+		*--e = '\0';
+	}
+	return s;
+}
+
+static void PA_HatParse( void ) {
+	char *buf = NULL, *text, *line, *save = NULL;
+	int len, depth = 0, skipDepth = -1;
+	qboolean inAnims = qfalse;
+	char path[MAX_QPATH] = "";
+	paHatAnim_t *group = NULL;
+	pa_hatInit = qtrue;
+	len = ri.FS_ReadFile(
+		"models/characters/animation/shell_animations.hat",
+		(void **)&buf );
+	if ( len <= 0 || !buf ) {
+		ri.Printf( PRINT_WARNING,
+			"PA_Guys: shell_animations.hat missing\n" );
+		return;
+	}
+	text = (char *)ri.Malloc( len + 1 );
+	memcpy( text, buf, len );
+	text[len] = '\0';
+	ri.FS_FreeFile( buf );
+	for ( line = strtok_r( text, "\n", &save ); line;
+	      line = strtok_r( NULL, "\n", &save ) ) {
+		char *comment = strstr( line, "//" );
+		char *s, tok[8][MAX_QPATH];
+		int nt = 0;
+		char *p;
+		if ( comment ) *comment = '\0';
+		s = PA_GuyTrim( line );
+		if ( !s[0] ) continue;
+		/* tokenise (max 8, enough for headers/children) */
+		p = s;
+		while ( *p && nt < 8 ) {
+			int n = 0;
+			while ( *p == ' ' || *p == '\t' ) p++;
+			if ( !*p ) break;
+			while ( *p && *p != ' ' && *p != '\t' &&
+				n < MAX_QPATH - 1 ) {
+				tok[nt][n++] = *p++;
+			}
+			tok[nt][n] = '\0';
+			while ( *p && *p != ' ' && *p != '\t' ) p++;
+			nt++;
+		}
+		if ( !nt ) continue;
+		if ( !Q_stricmp( tok[0], "{" ) ) {
+			depth++;
+			continue;
+		}
+		if ( !Q_stricmp( tok[0], "}" ) ) {
+			depth--;
+			if ( skipDepth >= 0 && depth < skipDepth ) {
+				skipDepth = -1;
+			}
+			if ( depth < 1 ) {
+				inAnims = qfalse;
+				group = NULL;
+			} else if ( depth == 1 ) {
+				group = NULL;
+			}
+			continue;
+		}
+		if ( skipDepth >= 0 ) continue;
+		if ( !Q_stricmp( tok[0], "animations" ) ) {
+			inAnims = qtrue;
+			continue;
+		}
+		if ( !Q_stricmp( tok[0], "transitions" ) ) {
+			skipDepth = depth + 1;
+			continue;
+		}
+		if ( !inAnims ) continue;
+		if ( depth == 1 && !Q_stricmp( tok[0], "$path" ) &&
+		     nt >= 2 ) {
+			Q_strncpyz( path, tok[1], sizeof( path ) );
+			/* retail omits the trailing slash once
+			   (5_3_Gag_Assets, the walker cycle) */
+			if ( path[0] &&
+			     path[strlen( path ) - 1] != '/' ) {
+				Q_strcat( path, sizeof( path ), "/" );
+			}
+			continue;
+		}
+		if ( depth == 2 && group ) {
+			/* group child: name [weight w] */
+			if ( group->numChild < PA_HAT_CHILDREN ) {
+				int ci = group->numChild++;
+				Q_strncpyz( group->child[ci], tok[0],
+					sizeof( group->child[ci] ) );
+				group->weight[ci] = 1.0f;
+				if ( nt >= 3 &&
+				     !Q_stricmp( tok[1], "weight" ) ) {
+					group->weight[ci] = atof( tok[2] );
+				}
+			}
+			continue;
+		}
+		if ( depth != 1 || nt < 2 ) continue;
+		if ( Q_stristr( tok[1], ".gr2" ) ) {
+			paHatAnim_t *a;
+			int i;
+			if ( pa_numHat >= PA_HAT_MAX ) continue;
+			a = &pa_hat[pa_numHat++];
+			memset( a, 0, sizeof( *a ) );
+			Q_strncpyz( a->name, tok[0], sizeof( a->name ) );
+			if ( strchr( tok[1], '/' ) ) {
+				Q_strncpyz( a->file, tok[1],
+					sizeof( a->file ) );
+			} else {
+				Com_sprintf( a->file, sizeof( a->file ),
+					"%s%s", path, tok[1] );
+			}
+			a->rate = 1.0f;
+			for ( i = 2; i < nt; i++ ) {
+				if ( !Q_stricmp( tok[i], "loop" ) ) {
+					a->loop = qtrue;
+				} else if ( !Q_stricmp( tok[i], "rate" ) &&
+					    i + 1 < nt ) {
+					a->rate = atof( tok[++i] );
+				}
+			}
+			if ( a->rate <= 0.0f ) a->rate = 1.0f;
+			group = NULL;
+		} else if ( !Q_stricmp( tok[1], "random" ) ||
+			    !Q_stricmp( tok[1], "sequence" ) ) {
+			paHatAnim_t *a;
+			int i;
+			if ( pa_numHat >= PA_HAT_MAX ) continue;
+			a = &pa_hat[pa_numHat++];
+			memset( a, 0, sizeof( *a ) );
+			Q_strncpyz( a->name, tok[0], sizeof( a->name ) );
+			a->kind = !Q_stricmp( tok[1], "random" ) ? 1 : 2;
+			a->rate = 1.0f;
+			for ( i = 2; i < nt; i++ ) {
+				if ( !Q_stricmp( tok[i], "loop" ) ) {
+					a->loop = qtrue;
+				} else if ( !Q_stricmp( tok[i], "rate" ) &&
+					    i + 1 < nt ) {
+					a->rate = atof( tok[++i] );
+				}
+			}
+			if ( a->rate <= 0.0f ) a->rate = 1.0f;
+			group = a;
+		}
+		/* a "{" block after a leaf (client/server events) is
+		   skipped by depth: children land at depth 2 with
+		   group==NULL and are ignored */
+	}
+	ri.Free( text );
+	ri.Printf( PRINT_ALL, "PA_Guys: shell_animations.hat %i aliases\n",
+		pa_numHat );
+}
+
+/* ---- retail .hag character definition (defaults via $include) ---- */
+#define PA_HAG_MAX_MATS 16
+typedef struct {
+	char skel[MAX_QPATH];
+	char subs[3][MAX_QPATH];
+	int numSubs;
+	struct { char name[64]; char tex[MAX_QPATH]; }
+		mats[PA_HAG_MAX_MATS];
+	int numMats;
+} paHagDef_t;
+
+typedef struct {
+	char name[32], value[64];
+} paDefine_t;
+
+static void PA_GuySubstitute( const char *in, const paDefine_t *defs,
+		int numDefs, char *out, int outSize ) {
+	int i;
+	Q_strncpyz( out, in, outSize );
+	for ( i = 0; i < numDefs; i++ ) {
+		char pat[40], tmp[MAX_QPATH];
+		char *hit;
+		Com_sprintf( pat, sizeof( pat ), "$%s$", defs[i].name );
+		while ( ( hit = Q_stristr( out, pat ) ) != NULL ) {
+			int pre = (int)( hit - out );
+			Com_sprintf( tmp, sizeof( tmp ), "%.*s%s%s",
+				pre, out, defs[i].value,
+				hit + strlen( pat ) );
+			Q_strncpyz( out, tmp, outSize );
+		}
+	}
+}
+
+/* join path + rel, resolving "." and ".." components */
+static void PA_GuyJoin( const char *path, const char *rel,
+		char *out, int outSize ) {
+	char joined[MAX_QPATH], parts[24][64];
+	int np = 0, i;
+	char *save = NULL, *tok;
+	if ( !path[0] || rel[0] == '/' ) {
+		Q_strncpyz( joined, rel, sizeof( joined ) );
+	} else {
+		Com_sprintf( joined, sizeof( joined ), "%s/%s",
+			path, rel );
+	}
+	for ( tok = strtok_r( joined, "/", &save ); tok;
+	      tok = strtok_r( NULL, "/", &save ) ) {
+		if ( !strcmp( tok, "." ) ) continue;
+		if ( !strcmp( tok, ".." ) ) {
+			if ( np > 0 ) np--;
+			continue;
+		}
+		if ( np < 24 ) {
+			Q_strncpyz( parts[np++], tok, 64 );
+		}
+	}
+	out[0] = '\0';
+	for ( i = 0; i < np; i++ ) {
+		if ( i ) Q_strcat( out, outSize, "/" );
+		Q_strcat( out, outSize, parts[i] );
+	}
+}
+
+static void PA_HagParseFile( const char *hagPath, paHagDef_t *def,
+		paDefine_t *defs, int *numDefs, int depth ) {
+	char *buf = NULL, *text, *line, *save = NULL;
+	int len, brace = 0, skipDepth = -1;
+	qboolean pendingSkip = qfalse;
+	char path[MAX_QPATH] = "";
+	if ( depth > 4 ) return;
+	len = ri.FS_ReadFile( hagPath, (void **)&buf );
+	if ( len <= 0 || !buf ) {
+		ri.Printf( PRINT_WARNING, "PA_Guys: hag %s missing\n",
+			hagPath );
+		return;
+	}
+	text = (char *)ri.Malloc( len + 1 );
+	memcpy( text, buf, len );
+	text[len] = '\0';
+	ri.FS_FreeFile( buf );
+	for ( line = strtok_r( text, "\n", &save ); line;
+	      line = strtok_r( NULL, "\n", &save ) ) {
+		char *comment = strstr( line, "//" );
+		char *s, tok[6][MAX_QPATH];
+		int nt = 0;
+		char *p;
+		if ( comment ) *comment = '\0';
+		s = PA_GuyTrim( line );
+		if ( !s[0] ) continue;
+		p = s;
+		while ( *p && nt < 6 ) {
+			int n = 0;
+			while ( *p == ' ' || *p == '\t' ) p++;
+			if ( !*p ) break;
+			while ( *p && *p != ' ' && *p != '\t' &&
+				n < MAX_QPATH - 1 ) {
+				tok[nt][n++] = *p++;
+			}
+			tok[nt][n] = '\0';
+			while ( *p && *p != ' ' && *p != '\t' ) p++;
+			nt++;
+		}
+		if ( !nt ) continue;
+		if ( !Q_stricmp( tok[0], "{" ) ) {
+			brace++;
+			if ( pendingSkip ) {
+				skipDepth = brace;
+				pendingSkip = qfalse;
+			}
+			continue;
+		}
+		if ( !Q_stricmp( tok[0], "}" ) ) {
+			if ( skipDepth >= 0 && brace <= skipDepth ) {
+				skipDepth = -1;
+			}
+			brace--;
+			continue;
+		}
+		if ( skipDepth >= 0 ) continue;
+		/* case/server/init/props blocks are not the defaults:
+		   cinematic hags select no case, so allied_cases.hi
+		   top-level defaults are the retail model */
+		if ( !Q_stricmp( tok[0], "case" ) ||
+		     !Q_stricmp( tok[0], "server" ) ||
+		     !Q_stricmp( tok[0], "client" ) ||
+		     !Q_stricmp( tok[0], "init" ) ||
+		     !Q_stricmp( tok[0], "props" ) ||
+		     !Q_stricmp( tok[0], "prop_sets" ) ) {
+			pendingSkip = qtrue;
+			continue;
+		}
+		if ( !Q_stricmp( tok[0], "$define" ) && nt >= 3 ) {
+			int i;
+			char *caret = strchr( tok[2], '^' );
+			if ( caret ) *caret = '\0'; /* first alternative */
+			for ( i = 0; i < *numDefs; i++ ) {
+				if ( !Q_stricmp( defs[i].name, tok[1] ) ) {
+					break;
+				}
+			}
+			if ( i == *numDefs && *numDefs < 16 ) {
+				(*numDefs)++;
+			}
+			if ( i < 16 ) {
+				Q_strncpyz( defs[i].name, tok[1],
+					sizeof( defs[i].name ) );
+				Q_strncpyz( defs[i].value, tok[2],
+					sizeof( defs[i].value ) );
+			}
+			continue;
+		}
+		if ( !Q_stricmp( tok[0], "$include" ) && nt >= 2 ) {
+			char inc[MAX_QPATH];
+			PA_GuySubstitute( tok[1], defs, *numDefs,
+				inc, sizeof( inc ) );
+			PA_HagParseFile( inc, def, defs, numDefs,
+				depth + 1 );
+			continue;
+		}
+		if ( !Q_stricmp( tok[0], "path" ) && nt >= 2 ) {
+			PA_GuySubstitute( tok[1], defs, *numDefs,
+				path, sizeof( path ) );
+			continue;
+		}
+		if ( !Q_stricmp( tok[0], "skelmodel" ) && nt >= 2 ) {
+			char sub[MAX_QPATH];
+			PA_GuySubstitute( tok[1], defs, *numDefs,
+				sub, sizeof( sub ) );
+			PA_GuyJoin( path, sub, def->skel,
+				sizeof( def->skel ) );
+			continue;
+		}
+		if ( !Q_stricmp( tok[0], "submodel" ) && nt >= 3 ) {
+			char sub[MAX_QPATH];
+			int slot = atoi( tok[2] );
+			if ( slot < 0 || slot > 2 ) continue;
+			PA_GuySubstitute( tok[1], defs, *numDefs,
+				sub, sizeof( sub ) );
+			PA_GuyJoin( path, sub, def->subs[slot],
+				sizeof( def->subs[slot] ) );
+			if ( slot + 1 > def->numSubs ) {
+				def->numSubs = slot + 1;
+			}
+			continue;
+		}
+		if ( !Q_stricmp( tok[0], "material" ) && nt >= 4 &&
+		     !Q_stricmp( tok[2], "diffuse" ) ) {
+			char sub[MAX_QPATH];
+			int i;
+			PA_GuySubstitute( tok[3], defs, *numDefs,
+				sub, sizeof( sub ) );
+			for ( i = 0; i < def->numMats; i++ ) {
+				if ( !Q_stricmp( def->mats[i].name,
+						tok[1] ) ) {
+					break;
+				}
+			}
+			if ( i == def->numMats &&
+			     def->numMats < PA_HAG_MAX_MATS ) {
+				def->numMats++;
+			}
+			if ( i < PA_HAG_MAX_MATS ) {
+				Q_strncpyz( def->mats[i].name, tok[1],
+					sizeof( def->mats[i].name ) );
+				PA_GuyJoin( path, sub, def->mats[i].tex,
+					sizeof( def->mats[i].tex ) );
+			}
+			continue;
+		}
+	}
+	ri.Free( text );
+}
+
+/* ---- guy instances ---- */
+typedef struct {
+	paAmbSurf_t surfs[PA_GUY_PART_SURFS];
+	int numSurfs;
+	const paGr2Model_t *model;
+	int headBone;
+} paGuyPart_t;
+
+typedef struct {
+	paAmbSurf_t surfs[PA_GUY_PROP_SURFS];
+	int numSurfs;
+	const paGr2Model_t *model;
+	int bone;		/* in body model */
+	qboolean throwOnly;	/* pearl single card */
+} paGuyProp_t;
+
+typedef struct {
+	const paGuyDef_t *def;
+	char hag[MAX_QPATH];
+	vec3_t origin;
+	float yaw;
+	paGuyPart_t parts[PA_GUY_MAX_PARTS];
+	int numParts;
+	paGuyProp_t props[PA_GUY_MAX_PROPS];
+	int numProps;
+	unsigned rand;
+	/* playback */
+	paHatAnim_t *queue[PA_GUY_QUEUE];
+	float queueRate[PA_GUY_QUEUE];
+	int qLen, qPos;
+	paHatAnim_t *cur, *prev;
+	float curRate, prevRate, prevFrozen;
+	int curStartMs, curEndMs, blendStartMs;
+	/* card program */
+	int cardIdle, cardPhase, cardNextMs;
+	/* walker */
+	int walkState, walkNextMs;
+	vec3_t walkFrom, walkTo, walkPos;
+	float walkYaw;
+	/* lighting/shadow (2026-12-17): sun visibility raycast
+	   against baked geometry (tent canvas occludes like the
+	   retail shadowmap), posed XY bounds for the dynamic
+	   contact/projected shadow decal */
+	float sunVis;		/* 0 occluded .. 1 full sun */
+	vec3_t sunVisPos;	/* position sunVis was sampled at */
+	qboolean sunVisValid;
+	vec3_t posedMin, posedMax;
+	srfTriangles_t *shadowSurf;
+	qboolean posedLogged;
+	qboolean built, failed;
+} paGuy_t;
+
+static paGuy_t pa_guys[PA_GUY_MAX];
+static int pa_numGuys;
+static unsigned pa_guysHash;
+static qboolean pa_guysInit;
+static cvar_t *r_pa_guyanim;
+
+static float PA_GuyRandf( paGuy_t *g ) {
+	g->rand = g->rand * 1664525u + 1013904223u;
+	return (float)( ( g->rand >> 8 ) & 0xffff ) / 65535.0f;
+}
+static int PA_GuyRandInt( paGuy_t *g, int n ) {
+	return (int)( PA_GuyRandf( g ) * n ) % n;
+}
+
+static const paGr2Anim_t *PA_HatAnimLoad( paHatAnim_t *a ) {
+	if ( !a->anim ) {
+		a->anim = PA_Gr2_LoadAnim( a->file );
+		if ( !a->anim || a->anim->failed ) {
+			ri.Printf( PRINT_WARNING,
+				"PA_Guys: anim %s (%s) failed\n",
+				a->name, a->file );
+		} else {
+			ri.Printf( PRINT_ALL,
+				"PA_Guys: anim %s dur %.2f tracks %i\n",
+				a->name, a->anim->duration,
+				a->anim->numTracks );
+		}
+	}
+	return a->anim;
+}
+
+/* Expand an alias into the guy queue: leaf -> itself, sequence ->
+   children in order, random -> one weighted child (expanded). */
+static void PA_GuyExpand( paGuy_t *g, paHatAnim_t *a, float rate ) {
+	int i;
+	if ( !a || g->qLen >= PA_GUY_QUEUE ) return;
+	rate *= a->rate;
+	if ( a->kind == 0 ) {
+		g->queue[g->qLen] = a;
+		g->queueRate[g->qLen] = rate;
+		g->qLen++;
+		return;
+	}
+	if ( a->kind == 2 ) {
+		for ( i = 0; i < a->numChild; i++ ) {
+			PA_GuyExpand( g, PA_HatFind( a->child[i] ), rate );
+		}
+		return;
+	}
+	/* random weighted pick */
+	{
+		float total = 0.0f, pick;
+		for ( i = 0; i < a->numChild; i++ ) {
+			total += a->weight[i] > 0 ? a->weight[i] : 1.0f;
+		}
+		pick = PA_GuyRandf( g ) * total;
+		for ( i = 0; i < a->numChild; i++ ) {
+			pick -= a->weight[i] > 0 ? a->weight[i] : 1.0f;
+			if ( pick <= 0.0f ) break;
+		}
+		if ( i >= a->numChild ) i = a->numChild - 1;
+		PA_GuyExpand( g, PA_HatFind( a->child[i] ), rate );
+	}
+}
+
+static void PA_GuyPlayLeaf( paGuy_t *g, paHatAnim_t *leaf,
+		float rate, int now ) {
+	const paGr2Anim_t *anim = leaf ? PA_HatAnimLoad( leaf ) : NULL;
+	float dur = ( anim && !anim->failed && anim->duration > 0 )
+		? anim->duration / rate : 2.0f;
+	if ( g->cur && leaf == g->cur && rate == g->curRate ) {
+		/* same leaf again (loop idle): keep phase, extend */
+		g->curEndMs += (int)( dur * 1000.0f );
+		if ( g->curEndMs < now ) g->curEndMs = now + 100;
+		return;
+	}
+	if ( g->cur ) {
+		g->prev = g->cur;
+		g->prevRate = g->curRate;
+		g->prevFrozen = ( now - g->curStartMs ) * 0.001f
+			* g->curRate;
+		g->blendStartMs = now;
+	}
+	g->cur = leaf;
+	g->curRate = rate;
+	g->curStartMs = now;
+	g->curEndMs = now + (int)( dur * 1000.0f );
+	ri.Printf( PRINT_DEVELOPER, "PA_Guys: %s -> %s (%.2fs)\n",
+		g->def->name, leaf ? leaf->name : "?", dur );
+}
+
+static void PA_GuyRefill( paGuy_t *g, int now ) {
+	g->qLen = 0;
+	g->qPos = 0;
+	if ( g->def->kind == PA_GUY_THROW ) {
+		/* RunMP3: 1/10 look-then-throw, 1/10 throw, 1/10
+		   throw-succeed, breathe idle between every one */
+		int r = PA_GuyRandInt( g, 10 );
+		const char *throwName = r == 0
+			? "Shell_Pearl_CardThrower_LookThenThrow"
+			: r == 1 ? "Shell_Pearl_CardThrower_ThrowCard"
+			: r == 2
+			? "Shell_Pearl_CardThrower_ThrowCardSucceed"
+			: NULL;
+		if ( throwName ) {
+			PA_GuyExpand( g, PA_HatFind( throwName ), 1.0f );
+		}
+		PA_GuyExpand( g, PA_HatFind(
+			"Shell_Pearl_CardThrower_Breathe_Idle" ), 1.0f );
+	} else if ( g->def->kind == PA_GUY_WALKER ) {
+		PA_GuyExpand( g, PA_HatFind( g->def->alias ), 1.0f );
+	} else {
+		PA_GuyExpand( g, PA_HatFind( g->def->alias ), 1.0f );
+	}
+	if ( !g->qLen ) {
+		PA_GuyExpand( g, PA_HatFind( "idleA" ), 1.0f );
+	}
+	(void)now;
+}
+
+/* Card players (RunMP1/2/3): idle, wait randomint2+2, 50%
+   reaction, 50% transition to a random idle.  Phases:
+   0 idle-wait, 1 reaction, 2 transition. */
+static void PA_GuyCardStep( paGuy_t *g, int now ) {
+	char name[96];
+	if ( g->cardPhase == 0 ) {
+		if ( now < g->cardNextMs ) return;
+		if ( PA_GuyRandInt( g, 2 ) == 0 ) {
+			Com_sprintf( name, sizeof( name ),
+				"lookingAtCardsReactionsPlayer%i",
+				g->cardIdle );
+			g->qLen = 0; g->qPos = 0;
+			PA_GuyExpand( g, PA_HatFind( name ), 1.0f );
+			if ( g->qLen ) {
+				PA_GuyPlayLeaf( g, g->queue[0],
+					g->queueRate[0], now );
+				g->cardPhase = 1;
+				return;
+			}
+		}
+		g->cardPhase = 1;
+		/* fall through to transition check */
+	}
+	if ( g->cardPhase == 1 ) {
+		if ( now < g->curEndMs ) return;
+		if ( PA_GuyRandInt( g, 2 ) == 0 ) {
+			int next = PA_GuyRandInt( g, 3 ) + 1;
+			if ( next != g->cardIdle ) {
+				Com_sprintf( name, sizeof( name ),
+					"Shell_0_20_trans_idle0%i_to_idle0%i",
+					g->cardIdle, next );
+				g->qLen = 0; g->qPos = 0;
+				PA_GuyExpand( g, PA_HatFind( name ),
+					1.0f );
+				g->cardIdle = next;
+				if ( g->qLen ) {
+					PA_GuyPlayLeaf( g, g->queue[0],
+						g->queueRate[0], now );
+					g->cardPhase = 2;
+					return;
+				}
+			} else {
+				g->cardIdle = next;
+			}
+		}
+		g->cardPhase = 2;
+	}
+	if ( g->cardPhase == 2 ) {
+		if ( now < g->curEndMs ) return;
+		Com_sprintf( name, sizeof( name ),
+			"lookingAtCardsIdlesPlayer%i", g->cardIdle );
+		g->qLen = 0; g->qPos = 0;
+		PA_GuyExpand( g, PA_HatFind( name ), 1.0f );
+		if ( g->qLen ) {
+			PA_GuyPlayLeaf( g, g->queue[0],
+				g->queueRate[0], now );
+		}
+		/* wait (randomint 2 + 2) concurrent with the idle,
+		   then waittill animdone before reacting */
+		g->cardNextMs = now + ( PA_GuyRandInt( g, 2 ) + 2 )
+			* 1000;
+		if ( g->cardNextMs < g->curEndMs ) {
+			g->cardNextMs = g->curEndMs;
+		}
+		g->cardPhase = 0;
+	}
+}
+
+static void PA_GuyAdvance( paGuy_t *g, int now ) {
+	if ( g->def->kind == PA_GUY_CARD ) {
+		PA_GuyCardStep( g, now );
+		return;
+	}
+	if ( g->cur && now < g->curEndMs ) return;
+	if ( g->qPos >= g->qLen ) {
+		PA_GuyRefill( g, now );
+	}
+	if ( g->qPos < g->qLen ) {
+		PA_GuyPlayLeaf( g, g->queue[g->qPos],
+			g->queueRate[g->qPos], now );
+		g->qPos++;
+	}
+}
+
+/* Guadalcanal walker (startWalkers): mostly walking
+   startpoint<->endpoint, 1/10 pee at peepoint, 1/10 hidden
+   10-30 s.  Walk speed from the cycle root motion. */
+static qboolean PA_GuyWalkerFrame( paGuy_t *g, int now, float dt ) {
+	paShellEnt_t *start = PA_ShellFindEnt( "startpoint" );
+	paShellEnt_t *end = PA_ShellFindEnt( "endpoint" );
+	paShellEnt_t *pee = PA_ShellFindEnt( "peepoint" );
+	if ( !start || !end ) return qfalse;
+	if ( g->walkState == 0 ) {	/* hidden, roll next */
+		int r;
+		if ( now < g->walkNextMs ) return qfalse;
+		r = PA_GuyRandInt( g, 10 );
+		if ( r == 5 ) {
+			ri.Printf( PRINT_ALL,
+				"PA_Guys: walker hidden roll %i\n", r );
+			g->walkNextMs = now
+				+ ( PA_GuyRandInt( g, 20 ) + 10 ) * 1000;
+			return qfalse;
+		}
+		if ( r == 0 && pee ) {
+			VectorCopy( start->origin, g->walkFrom );
+			VectorCopy( pee->origin, g->walkTo );
+			g->walkState = 3;	/* to peepoint */
+		} else if ( r > 5 ) {
+			VectorCopy( start->origin, g->walkFrom );
+			VectorCopy( end->origin, g->walkTo );
+			g->walkState = 1;
+		} else {
+			VectorCopy( end->origin, g->walkFrom );
+			VectorCopy( start->origin, g->walkTo );
+			g->walkState = 1;
+		}
+		VectorCopy( g->walkFrom, g->walkPos );
+		ri.Printf( PRINT_ALL,
+			"PA_Guys: walker roll %i walk (%.0f %.0f) -> "
+			"(%.0f %.0f) state %i\n", r,
+			g->walkFrom[0], g->walkFrom[1],
+			g->walkTo[0], g->walkTo[1], g->walkState );
+		g->qLen = 0; g->qPos = 0;
+		PA_GuyRefill( g, now );
+		if ( g->qLen ) {
+			PA_GuyPlayLeaf( g, g->queue[0],
+				g->queueRate[0], now );
+			g->qPos = 1;
+		}
+	}
+	if ( g->walkState == 2 ) {	/* peeing */
+		if ( now < g->walkNextMs ) return qtrue;
+		VectorCopy( g->walkPos, g->walkFrom );
+		VectorCopy( start->origin, g->walkTo );
+		g->walkState = 1;
+		g->qLen = 0; g->qPos = 0;
+		PA_GuyRefill( g, now );
+		if ( g->qLen ) {
+			PA_GuyPlayLeaf( g, g->queue[0],
+				g->queueRate[0], now );
+			g->qPos = 1;
+		}
+	}
+	/* walking (state 1 or 3) */
+	{
+		vec3_t delta;
+		float dist, speed = 60.0f, step;
+		const paGr2Anim_t *anim = g->cur
+			? PA_HatAnimLoad( g->cur ) : NULL;
+		if ( anim && !anim->failed ) {
+			float rs = PA_Gr2_AnimRootSpeed( anim );
+			if ( rs > 1.0f ) speed = rs * g->curRate;
+		}
+		VectorSubtract( g->walkTo, g->walkPos, delta );
+		delta[2] = 0;
+		dist = VectorLength( delta );
+		step = speed * dt;
+		if ( dist <= step || dist < 1.0f ) {
+			VectorCopy( g->walkTo, g->walkPos );
+			if ( g->walkState == 3 ) {
+				/* wait 2, pee anim, wait 9 */
+				g->walkState = 2;
+				g->walkNextMs = now + 11000;
+				g->qLen = 0; g->qPos = 0;
+				PA_GuyExpand( g, PA_HatFind(
+					"shell_guadal_pee" ), 1.0f );
+				if ( g->qLen ) {
+					PA_GuyPlayLeaf( g, g->queue[0],
+						g->queueRate[0], now );
+					g->qPos = 1;
+				}
+				return qtrue;
+			}
+			g->walkState = 0;
+			g->walkNextMs = now;
+			return qfalse;
+		}
+		g->walkYaw = atan2f( delta[1], delta[0] )
+			* 180.0f / M_PI;
+		VectorMA( g->walkPos, step / dist, delta, g->walkPos );
+		g->walkPos[2] += ( g->walkTo[2] - g->walkPos[2] )
+			* ( step / dist );
+		/* loop the walk cycle */
+		if ( g->cur && now >= g->curEndMs ) {
+			g->curEndMs = now + 100;
+			PA_GuyPlayLeaf( g, g->cur, g->curRate, now );
+		}
+		return qtrue;
+	}
+}
+
+static shader_t *PA_GuyMatShader( const paHagDef_t *def,
+		const char *meshName ) {
+	int i, best = -1, bestLen = 0;
+	image_t *img;
+	char name[64];
+	for ( i = 0; i < def->numMats; i++ ) {
+		if ( Q_stristr( meshName, def->mats[i].name ) &&
+		     (int)strlen( def->mats[i].name ) > bestLen ) {
+			best = i;
+			bestLen = strlen( def->mats[i].name );
+		}
+	}
+	if ( best < 0 ) return NULL;
+	img = PA_FindTex( def->mats[best].tex );
+	if ( !img ) {
+		ri.Printf( PRINT_WARNING,
+			"PA_Guys: material %s texture missing %s\n",
+			def->mats[best].name, def->mats[best].tex );
+		return NULL;
+	}
+	Com_sprintf( name, sizeof( name ), "<pa_guy_%s>",
+		def->mats[best].name );
+	return R_PA_CreateMaterialShader( name, img, NULL,
+		qfalse, qfalse, qfalse, 0, 0.0f, 0.0f, 0.0f, 0.0f,
+		qfalse );
+}
+
+/* Hags without material overrides (shellguard) get the allied
+   defaults by mesh suffix, same table as the MP bodies. */
+static shader_t *PA_GuyFallbackShader( const char *meshName ) {
+	static const struct { const char *suffix, *tex; } tab[] = {
+		{ "_body", "models/characters/allied/textures/uniforms/"
+			"allied_lod0_body_hbt_brownfaded.tga" },
+		{ "_arm", "models/characters/allied/textures/arms/"
+			"medium_lod0_arm_clean.tga" },
+		{ "_gear", "models/characters/allied/textures/gear/"
+			"allied_lod0_gear_m1_dry.tga" },
+		{ "_head", "models/characters/allied/textures/faces/"
+			"marineA_lod0_head_normal.tga" },
+	};
+	int i;
+	for ( i = 0; i < 4; i++ ) {
+		if ( Q_stristr( meshName, tab[i].suffix ) ) {
+			image_t *img = PA_FindTex( tab[i].tex );
+			if ( img ) {
+				return R_PA_CreateMaterialShader(
+					"<pa_guy_fb>", img, NULL, qfalse,
+					qfalse, qfalse, 0, 0.0f, 0.0f,
+					0.0f, 0.0f, qfalse );
+			}
+		}
+	}
+	return NULL;
+}
+
+static void PA_GuyBuildPart( paGuy_t *g, const paHagDef_t *def,
+		const char *modelPath, qboolean isHelmet ) {
+	paGuyPart_t *part;
+	const paGr2Model_t *model;
+	int si, bi;
+	if ( g->numParts >= PA_GUY_MAX_PARTS || !modelPath[0] ) return;
+	if ( isHelmet && g->def->hideGear ) return;
+	model = PA_Gr2_LoadModel( modelPath );
+	if ( !model || model->failed ) {
+		ri.Printf( PRINT_WARNING, "PA_Guys: %s part %s failed\n",
+			g->def->name, modelPath );
+		return;
+	}
+	part = &g->parts[g->numParts];
+	memset( part, 0, sizeof( *part ) );
+	part->model = model;
+	part->headBone = -1;
+	for ( bi = 0; bi < model->numBones; bi++ ) {
+		if ( !Q_stricmp( model->bones[bi].name, "JO_head" ) ) {
+			part->headBone = bi;
+			break;
+		}
+	}
+	part->numSurfs = PA_AmbBuildModel( model, part->surfs,
+		PA_GUY_PART_SURFS );
+	for ( si = 0; si < part->numSurfs; si++ ) {
+		shader_t *sh = PA_GuyMatShader( def,
+			part->surfs[si].meshName );
+		if ( !sh && !def->numMats ) {
+			sh = PA_GuyFallbackShader(
+				part->surfs[si].meshName );
+		}
+		if ( sh ) part->surfs[si].shader = sh;
+		ri.Printf( PRINT_ALL,
+			"PA_Guys: %s part %s mesh %s shader %s\n",
+			g->def->name, modelPath,
+			part->surfs[si].meshName,
+			sh ? "hag-material" : "embedded" );
+	}
+	ri.Printf( PRINT_ALL,
+		"PA_Guys: %s part %s meshes=%i surfs=%i bones=%i "
+		"bounds (%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n",
+		g->def->name, modelPath, model->numMeshes,
+		part->numSurfs, model->numBones,
+		model->mins[0], model->mins[1], model->mins[2],
+		model->maxs[0], model->maxs[1], model->maxs[2] );
+	g->numParts++;
+}
+
+static void PA_GuyBuild( paGuy_t *g, paShellEnt_t *ent ) {
+	paHagDef_t def;
+	paDefine_t defs[16];
+	int numDefs = 0, i;
+	memset( &def, 0, sizeof( def ) );
+	PA_HagParseFile( ent->model, &def, defs, &numDefs, 0 );
+	ri.Printf( PRINT_ALL,
+		"PA_Guys: %s hag %s skel %s subs %i mats %i "
+		"origin (%.0f %.0f %.0f) yaw %.0f alias %s\n",
+		g->def->name, ent->model, def.skel, def.numSubs,
+		def.numMats, ent->origin[0], ent->origin[1],
+		ent->origin[2], ent->angles[1],
+		g->def->alias ? g->def->alias : "(card)" );
+	if ( !def.skel[0] ) {
+		g->failed = qtrue;
+		return;
+	}
+	PA_GuyBuildPart( g, &def, def.skel, qfalse );
+	for ( i = 0; i < def.numSubs; i++ ) {
+		/* submodel slot 1 is the helmet in allied_cases.hi */
+		PA_GuyBuildPart( g, &def, def.subs[i], i == 1 );
+	}
+	if ( !g->numParts ) {
+		g->failed = qtrue;
+		return;
+	}
+	for ( i = 0; i < PA_GUY_MAX_PROPS; i++ ) {
+		paGuyProp_t *prop;
+		const paGr2Model_t *model;
+		int bi;
+		if ( !g->def->prop[i] ) continue;
+		model = PA_Gr2_LoadModel( g->def->prop[i] );
+		if ( !model || model->failed ) {
+			ri.Printf( PRINT_WARNING,
+				"PA_Guys: %s prop %s failed\n",
+				g->def->name, g->def->prop[i] );
+			continue;
+		}
+		prop = &g->props[g->numProps];
+		memset( prop, 0, sizeof( *prop ) );
+		prop->model = model;
+		prop->bone = -1;
+		prop->throwOnly = Q_stristr( g->def->prop[i],
+			"CardToss_Single" ) ? qtrue : qfalse;
+		for ( bi = 0; bi < g->parts[0].model->numBones; bi++ ) {
+			if ( !Q_stricmp( g->parts[0].model->bones[bi].name,
+					g->def->bone[i] ) ) {
+				prop->bone = bi;
+				break;
+			}
+		}
+		prop->numSurfs = PA_AmbBuildModel( model, prop->surfs,
+			PA_GUY_PROP_SURFS );
+		ri.Printf( PRINT_ALL,
+			"PA_Guys: %s prop %s bone %s (%i) surfs=%i "
+			"bounds (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n",
+			g->def->name, g->def->prop[i], g->def->bone[i],
+			prop->bone, prop->numSurfs,
+			model->mins[0], model->mins[1], model->mins[2],
+			model->maxs[0], model->maxs[1], model->maxs[2] );
+		g->numProps++;
+	}
+	g->built = qtrue;
+}
+
+/* Sun visibility for a dynamic model: raycast from the guy
+   toward the authored sun against the baked static geometry.
+   Retail characters receive the dynamic shadowmap (tent canvas
+   occludes the sun; makin "sun" is moonlight at full colour, so
+   unoccluded guys glowed against the lightmapped tent).  One
+   ray per guy, resampled when he moves >24u (walker); sphere
+   reject per baked surf keeps it cheap.  Skybox/water/surf
+   sheets are huge-radius and skipped; transparent sorts never
+   occlude.  Returns 1 = full sun, 0 = occluded. */
+static float PA_SunVisibility( const vec3_t origin ) {
+	vec3_t start;
+	int si;
+	if ( pa_toSun[2] < 0.03f ) {
+		return 0.0f;	/* sun/moon below horizon */
+	}
+	VectorCopy( origin, start );
+	start[2] += 45.0f;	/* chest height */
+	for ( si = 0; si < pa_numSurfs; si++ ) {
+		paBakedSurf_t *bs = &pa_surfs[si];
+		srfTriangles_t *surf = bs->surf;
+		vec3_t oc;
+		float tca, d2;
+		int ti;
+		if ( !surf || bs->radius > 2000.0f ) continue;
+		if ( bs->shader && bs->shader->sort >= SS_BLEND0 ) {
+			continue;
+		}
+		VectorSubtract( bs->center, start, oc );
+		tca = DotProduct( oc, pa_toSun );
+		if ( tca < -bs->radius || tca > 4000.0f ) continue;
+		d2 = DotProduct( oc, oc ) - tca * tca;
+		if ( d2 > bs->radius * bs->radius ) continue;
+		for ( ti = 0; ti + 2 < surf->numIndexes; ti += 3 ) {
+			const float *a = surf->verts[surf->indexes[ti]].xyz;
+			const float *b = surf->verts[surf->indexes[ti+1]].xyz;
+			const float *c = surf->verts[surf->indexes[ti+2]].xyz;
+			vec3_t e1, e2, p, tv, q;
+			float det, inv, u, v, t;
+			VectorSubtract( b, a, e1 );
+			VectorSubtract( c, a, e2 );
+			CrossProduct( pa_toSun, e2, p );
+			det = DotProduct( e1, p );
+			if ( det > -0.0001f && det < 0.0001f ) continue;
+			inv = 1.0f / det;
+			VectorSubtract( start, a, tv );
+			u = DotProduct( tv, p ) * inv;
+			if ( u < 0.0f || u > 1.0f ) continue;
+			CrossProduct( tv, e1, q );
+			v = DotProduct( pa_toSun, q ) * inv;
+			if ( v < 0.0f || u + v > 1.0f ) continue;
+			t = DotProduct( e2, q ) * inv;
+			if ( t > 4.0f && t < 4000.0f ) {
+				return 0.0f;
+			}
+		}
+	}
+	return 1.0f;
+}
+
+static float PA_GuySunVis( paGuy_t *g, const vec3_t origin ) {
+	if ( !g->sunVisValid ||
+	     Distance( origin, g->sunVisPos ) > 24.0f ) {
+		g->sunVis = PA_SunVisibility( origin );
+		VectorCopy( origin, g->sunVisPos );
+		g->sunVisValid = qtrue;
+		ri.Printf( PRINT_ALL,
+			"PA_Guys: %s sunVis %.0f at (%.0f %.0f %.0f)\n",
+			g->def->name, g->sunVis,
+			origin[0], origin[1], origin[2] );
+	}
+	return g->sunVis;
+}
+
+static void PA_GuyLightVert( paGuy_t *g, drawVert_t *dv ) {
+	float lit[3];
+	int ch;
+	/* Same hemisphere+wrap as baked props; sun occluded by
+	   the tent via the visibility raycast (small residual =
+	   canvas translucency/bounce), ambient a touch lower
+	   indoors.  No retail light-probe oracle exists in the
+	   sandbox; balance tuned against the lightmapped tent
+	   in screenshots, makin night is the binding case. */
+	float sunScale = 0.10f + 0.90f * g->sunVis;
+	float ambScale = 0.82f + 0.18f * g->sunVis;
+	PA_ObjectLight( dv->normal, sunScale, ambScale, lit );
+	for ( ch = 0; ch < 3; ch++ ) {
+		dv->color[ch] = PA_Graded( lit[ch], ch );
+	}
+	dv->color[3] = 255;
+}
+
+/* Dynamic guy shadow: soft radial decal under the posed
+   footprint, elongated/offset along the sun azimuth when the
+   guy is sunlit (projected), faint contact-only when occluded
+   (retail shadowmap would still ground him).  Mode-8 layer
+   shader like the static projected shadows; r_pa_shadows 0
+   disables both. */
+static shader_t *pa_guyShadowShader;
+static void PA_GuyShadowDraw( paGuy_t *g, const vec3_t origin ) {
+	float sunLum, alpha, extX, extY, cx, cy, z;
+	vec3_t dir;
+	float elong, off;
+	int i;
+	static const float corner[4][2] = {
+		{ -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 }
+	};
+	if ( ( r_pa_shadows && !r_pa_shadows->integer ) ||
+	     ( r_drawshadows && !r_drawshadows->integer ) ) return;
+	if ( !pa_guyShadowShader ) {
+		byte *pic = (byte *)ri.Malloc( 128 * 128 * 4 );
+		image_t *img;
+		int x, y;
+		for ( y = 0; y < 128; y++ ) {
+			for ( x = 0; x < 128; x++ ) {
+				float dx = ( x - 63.5f ) / 63.5f;
+				float dy = ( y - 63.5f ) / 63.5f;
+				float r2 = dx * dx + dy * dy;
+				float a = r2 >= 1.0f ? 0.0f :
+					( 1.0f - r2 ) * ( 1.0f - r2 );
+				byte *dst = &pic[( y * 128 + x ) * 4];
+				dst[0] = 10; dst[1] = 10; dst[2] = 13;
+				dst[3] = (byte)( a * 255.0f );
+			}
+		}
+		img = R_CreateImageOld( "*pa_guy_shadow", pic, 128, 128,
+			1, 1, 0, qtrue, qtrue, 0, GL_CLAMP, GL_CLAMP );
+		ri.Free( pic );
+		pa_guyShadowShader = R_PA_CreateLayerShader(
+			"<pa_guy_shadow>", img, 8 );
+	}
+	if ( !g->shadowSurf ) {
+		g->shadowSurf = PA_AmbNewSurf( 4, 6 );
+		g->shadowSurf->indexes[0] = 0;
+		g->shadowSurf->indexes[1] = 1;
+		g->shadowSurf->indexes[2] = 2;
+		g->shadowSurf->indexes[3] = 0;
+		g->shadowSurf->indexes[4] = 2;
+		g->shadowSurf->indexes[5] = 3;
+	}
+	sunLum = 0.299f * pa_sunColor[0] + 0.587f * pa_sunColor[1] +
+		0.114f * pa_sunColor[2];
+	/* contact base always; sunlit guys cast a real shadow,
+	   scaled by sun elevation like the static masks */
+	alpha = 46.0f + g->sunVis * 105.0f * sunLum *
+		( 0.30f + 0.70f * ( pa_toSun[2] > 0.0f ?
+			pa_toSun[2] : 0.0f ) );
+	if ( alpha > 150.0f ) alpha = 150.0f;
+	extX = ( g->posedMax[0] - g->posedMin[0] ) * 0.5f + 10.0f;
+	extY = ( g->posedMax[1] - g->posedMin[1] ) * 0.5f + 10.0f;
+	if ( extX < 22.0f ) extX = 22.0f;
+	if ( extY < 22.0f ) extY = 22.0f;
+	if ( extX > 95.0f ) extX = 95.0f;
+	if ( extY > 95.0f ) extY = 95.0f;
+	cx = ( g->posedMin[0] + g->posedMax[0] ) * 0.5f;
+	cy = ( g->posedMin[1] + g->posedMax[1] ) * 0.5f;
+	/* shadow falls away from the sun, longer at low sun */
+	VectorSet( dir, -pa_toSun[0], -pa_toSun[1], 0 );
+	if ( VectorNormalize( dir ) < 0.001f ) {
+		VectorSet( dir, 1, 0, 0 );
+	}
+	elong = 1.0f + g->sunVis *
+		( pa_toSun[2] > 0.15f ? ( 1.0f - pa_toSun[2] ) : 0.85f );
+	off = g->sunVis * 26.0f *
+		( pa_toSun[2] > 0.15f ?
+			( 1.0f - pa_toSun[2] ) / pa_toSun[2] : 2.0f );
+	if ( off > 70.0f ) off = 70.0f;
+	z = origin[2] + 1.6f;
+	for ( i = 0; i < 4; i++ ) {
+		drawVert_t *dv = &g->shadowSurf->verts[i];
+		float lx = corner[i][0] * extX;
+		float ly = corner[i][1] * extY;
+		float along = lx * dir[0] + ly * dir[1];
+		float side = -lx * dir[1] + ly * dir[0];
+		memset( dv, 0, sizeof( *dv ) );
+		dv->xyz[0] = cx + dir[0] * ( along * elong + off ) -
+			dir[1] * side;
+		dv->xyz[1] = cy + dir[1] * ( along * elong + off ) +
+			dir[0] * side;
+		dv->xyz[2] = z;
+		dv->normal[2] = 1.0f;
+		dv->st[0] = corner[i][0] * 0.5f + 0.5f;
+		dv->st[1] = corner[i][1] * 0.5f + 0.5f;
+		dv->color[0] = dv->color[1] = dv->color[2] = 255;
+		dv->color[3] = (byte)alpha;
+	}
+	VectorCopy( origin, g->shadowSurf->localOrigin );
+	R_AddDrawSurf( (surfaceType_t *)g->shadowSurf,
+		pa_guyShadowShader, 0 );
+}
+
+static void PA_GuyDraw( paGuy_t *g, int now ) {
+	static float mats[1024 * 12];
+	paGr2AnimLayer_t layers[2];
+	int numLayers = 0, pi, si, v, ch;
+	vec3_t fwd, left, up = { 0, 0, 1 }, origin;
+	float yaw = ( g->def->kind == PA_GUY_WALKER
+		? g->walkYaw : g->yaw ) * M_PI / 180.0f;
+	qboolean animated = qfalse;
+	const paGr2Model_t *matsModel = NULL;
+	if ( g->def->kind == PA_GUY_WALKER ) {
+		VectorCopy( g->walkPos, origin );
+	} else {
+		VectorCopy( g->origin, origin );
+	}
+	VectorSet( fwd, cosf( yaw ), sinf( yaw ), 0 );
+	VectorSet( left, -sinf( yaw ), cosf( yaw ), 0 );
+	PA_GuySunVis( g, origin );
+	VectorSet( g->posedMin, 1e30f, 1e30f, 1e30f );
+	VectorSet( g->posedMax, -1e30f, -1e30f, -1e30f );
+	if ( r_pa_guyanim && r_pa_guyanim->integer && g->cur ) {
+		const paGr2Anim_t *anim = PA_HatAnimLoad( g->cur );
+		float bf = 1.0f;
+		if ( g->prev && now - g->blendStartMs < 250 ) {
+			bf = ( now - g->blendStartMs ) / 250.0f;
+			bf = bf * bf * ( 3.0f - 2.0f * bf );
+		}
+		if ( bf < 1.0f && g->prev ) {
+			const paGr2Anim_t *pa = PA_HatAnimLoad( g->prev );
+			if ( pa && !pa->failed ) {
+				layers[numLayers].anim = pa;
+				layers[numLayers].time = g->prevFrozen;
+				layers[numLayers].loop = qfalse;
+				layers[numLayers].weight = 1.0f - bf;
+				layers[numLayers].mask = NULL;
+				layers[numLayers].accumulate = qfalse;
+				numLayers++;
+			}
+		}
+		if ( anim && !anim->failed ) {
+			layers[numLayers].anim = anim;
+			layers[numLayers].time = ( now - g->curStartMs )
+				* 0.001f * g->curRate;
+			/* card idles hold their last frame until the
+			   script reacts (waittill animdone) */
+			layers[numLayers].loop =
+				g->def->kind == PA_GUY_CARD
+				? qfalse : qtrue;
+			layers[numLayers].weight = bf;
+			layers[numLayers].mask = NULL;
+			layers[numLayers].accumulate = qfalse;
+			numLayers++;
+			animated = qtrue;
+		}
+	}
+	for ( pi = 0; pi < g->numParts; pi++ ) {
+		paGuyPart_t *part = &g->parts[pi];
+		if ( animated && part->model != matsModel &&
+		     part->model->numBones <= 1024 ) {
+			PA_Gr2_ComputeBoneMatricesBlended( part->model,
+				layers, numLayers, NULL, 0, mats );
+			matsModel = part->model;
+		}
+		for ( si = 0; si < part->numSurfs; si++ ) {
+			paAmbSurf_t *as = &part->surfs[si];
+			if ( g->def->hideGear &&
+			     Q_stristr( as->meshName, "_gear" ) ) {
+				continue;	/* hidejoint prop bones */
+			}
+			for ( v = 0; v < as->surf->numVerts; v++ ) {
+				const float *sp = &as->srcPos[v * 3];
+				const float *sn = &as->srcNrm[v * 3];
+				float posedPos[3], posedNrm[3];
+				drawVert_t *dv = &as->surf->verts[v];
+				if ( animated && matsModel &&
+				     as->skinModel == matsModel ) {
+					if ( as->skinMesh &&
+					     !as->skinMesh->boneIndices &&
+					     part->headBone >= 0 ) {
+						/* rigid part (helmet):
+						   follow JO_head */
+						const float *m = &mats[
+							part->headBone * 12];
+						int r2;
+						for ( r2 = 0; r2 < 3; r2++ ) {
+							posedPos[r2] =
+							  m[r2*4+0]*sp[0] +
+							  m[r2*4+1]*sp[1] +
+							  m[r2*4+2]*sp[2] +
+							  m[r2*4+3];
+							posedNrm[r2] =
+							  m[r2*4+0]*sn[0] +
+							  m[r2*4+1]*sn[1] +
+							  m[r2*4+2]*sn[2];
+						}
+					} else {
+						PA_Gr2_SkinVertex(
+							as->skinMesh,
+							as->skinVert[v],
+							mats, sp, sn,
+							posedPos, posedNrm );
+					}
+					sp = posedPos;
+					sn = posedNrm;
+				}
+				for ( ch = 0; ch < 3; ch++ ) {
+					dv->xyz[ch] = origin[ch]
+						+ fwd[ch] * sp[0]
+						+ left[ch] * sp[1]
+						+ up[ch] * sp[2];
+					dv->normal[ch] = fwd[ch] * sn[0]
+						+ left[ch] * sn[1]
+						+ up[ch] * sn[2];
+				}
+				VectorNormalize( dv->normal );
+				PA_GuyLightVert( g, dv );
+				for ( ch = 0; ch < 3; ch++ ) {
+					if ( dv->xyz[ch] < g->posedMin[ch] )
+						g->posedMin[ch] = dv->xyz[ch];
+					if ( dv->xyz[ch] > g->posedMax[ch] )
+						g->posedMax[ch] = dv->xyz[ch];
+				}
+			}
+			VectorCopy( origin, as->surf->localOrigin );
+			R_AddDrawSurf( (surfaceType_t *)as->surf,
+				as->shader, 0 );
+		}
+	}
+	/* props at the posed joint, third-person-weapon placement:
+	   prop game coords x fwd = joint native Z, y left = native
+	   X, z up = native Y (cyclic), winding swapped only when
+	   the joint mirrors or the mesh winds opposite its normals */
+	for ( pi = 0; pi < g->numProps; pi++ ) {
+		paGuyProp_t *prop = &g->props[pi];
+		const paGr2Model_t *bm = g->parts[0].model;
+		const paGr2Bone_t *gb;
+		vec3_t gunOrigin, gunAxis[3];
+		float det;
+		vec3_t cr;
+		if ( prop->bone < 0 ) continue;
+		if ( prop->throwOnly && !( g->cur &&
+		     Q_stristr( g->cur->name, "CardThrower_" ) &&
+		     !Q_stristr( g->cur->name, "Idle" ) ) ) {
+			continue;
+		}
+		if ( animated && bm != matsModel &&
+		     bm->numBones <= 1024 ) {
+			PA_Gr2_ComputeBoneMatricesBlended( bm, layers,
+				numLayers, NULL, 0, mats );
+			matsModel = bm;
+		}
+		gb = &bm->bones[prop->bone];
+		if ( animated && matsModel == bm ) {
+			const float *m = &mats[prop->bone * 12];
+			int a, r2;
+			for ( r2 = 0; r2 < 3; r2++ ) {
+				gunOrigin[r2] = m[r2*4+0]*gb->worldPos[0]
+					+ m[r2*4+1]*gb->worldPos[1]
+					+ m[r2*4+2]*gb->worldPos[2]
+					+ m[r2*4+3];
+			}
+			for ( a = 0; a < 3; a++ ) {
+				for ( r2 = 0; r2 < 3; r2++ ) {
+					gunAxis[a][r2] =
+					  m[r2*4+0]*gb->worldAxis[a][0] +
+					  m[r2*4+1]*gb->worldAxis[a][1] +
+					  m[r2*4+2]*gb->worldAxis[a][2];
+				}
+				VectorNormalize( gunAxis[a] );
+			}
+		} else {
+			VectorCopy( gb->worldPos, gunOrigin );
+			for ( ch = 0; ch < 3; ch++ ) {
+				VectorCopy( gb->worldAxis[ch],
+					gunAxis[ch] );
+				VectorNormalize( gunAxis[ch] );
+			}
+		}
+		CrossProduct( gunAxis[1], gunAxis[2], cr );
+		det = DotProduct( gunAxis[0], cr );
+		for ( si = 0; si < prop->numSurfs; si++ ) {
+			paAmbSurf_t *as = &prop->surfs[si];
+			for ( v = 0; v < as->surf->numVerts; v++ ) {
+				const float *sp = &as->srcPos[v * 3];
+				const float *sn = &as->srcNrm[v * 3];
+				float pp[3], pn[3];
+				drawVert_t *dv = &as->surf->verts[v];
+				int r2;
+				for ( r2 = 0; r2 < 3; r2++ ) {
+					pp[r2] = gunOrigin[r2]
+					  + gunAxis[2][r2] * sp[0]
+					  + gunAxis[0][r2] * sp[1]
+					  + gunAxis[1][r2] * sp[2];
+					pn[r2] = gunAxis[2][r2] * sn[0]
+					  + gunAxis[0][r2] * sn[1]
+					  + gunAxis[1][r2] * sn[2];
+				}
+				for ( ch = 0; ch < 3; ch++ ) {
+					dv->xyz[ch] = origin[ch]
+						+ fwd[ch] * pp[0]
+						+ left[ch] * pp[1]
+						+ up[ch] * pp[2];
+					dv->normal[ch] = fwd[ch] * pn[0]
+						+ left[ch] * pn[1]
+						+ up[ch] * pn[2];
+				}
+				VectorNormalize( dv->normal );
+				PA_GuyLightVert( g, dv );
+			}
+			/* winding: swap once per surf when needed */
+			if ( !as->windingFixed ) {
+				qboolean swap = ( det < 0.0f ) !=
+					( as->orient < 0.0f );
+				if ( swap ) {
+					int t2;
+					for ( t2 = 0; t2 + 2 <
+					      as->surf->numIndexes;
+					      t2 += 3 ) {
+						int tmp =
+						  as->surf->indexes[t2+1];
+						as->surf->indexes[t2+1] =
+						  as->surf->indexes[t2+2];
+						as->surf->indexes[t2+2] = tmp;
+					}
+				}
+				as->windingFixed = qtrue; /* swap applied */
+			}
+			VectorCopy( origin, as->surf->localOrigin );
+			R_AddDrawSurf( (surfaceType_t *)as->surf,
+				as->shader, 0 );
+		}
+	}
+	if ( !g->posedLogged ) {
+		g->posedLogged = qtrue;
+		ri.Printf( PRINT_ALL,
+			"PA_Guys: %s posed bounds (%.1f %.1f %.1f)-"
+			"(%.1f %.1f %.1f) origin (%.1f %.1f %.1f) "
+			"terrainZ %.1f\n",
+			g->def->name,
+			g->posedMin[0], g->posedMin[1], g->posedMin[2],
+			g->posedMax[0], g->posedMax[1], g->posedMax[2],
+			origin[0], origin[1], origin[2],
+			PA_TerrainHeightAt( origin[0], origin[1], NULL ) );
+	}
+	PA_GuyShadowDraw( g, origin );
+}
+
+static void PA_GuysInit( void ) {
+	int i, d;
+	pa_guysInit = qtrue;
+	pa_guyShadowShader = NULL;	/* image may not survive map/vid restart */
+	pa_guysHash = pa_shellEntHash;
+	/* free the previous map's expanded-vert buffers (surfs
+	   themselves are hunk, like the plane) */
+	for ( i = 0; i < pa_numGuys; i++ ) {
+		int pi, si;
+		for ( pi = 0; pi < pa_guys[i].numParts; pi++ ) {
+			for ( si = 0; si < pa_guys[i].parts[pi].numSurfs;
+			      si++ ) {
+				paAmbSurf_t *as =
+					&pa_guys[i].parts[pi].surfs[si];
+				if ( as->srcPos ) ri.Free( as->srcPos );
+				if ( as->srcNrm ) ri.Free( as->srcNrm );
+				if ( as->skinVert ) ri.Free( as->skinVert );
+			}
+		}
+		for ( pi = 0; pi < pa_guys[i].numProps; pi++ ) {
+			for ( si = 0; si < pa_guys[i].props[pi].numSurfs;
+			      si++ ) {
+				paAmbSurf_t *as =
+					&pa_guys[i].props[pi].surfs[si];
+				if ( as->srcPos ) ri.Free( as->srcPos );
+				if ( as->srcNrm ) ri.Free( as->srcNrm );
+				if ( as->skinVert ) ri.Free( as->skinVert );
+			}
+		}
+	}
+	pa_numGuys = 0;
+	memset( pa_guys, 0, sizeof( pa_guys ) );
+	if ( !pa_hatInit ) PA_HatParse();
+	for ( d = 0; d < (int)( sizeof( pa_guyDefs ) /
+			sizeof( pa_guyDefs[0] ) ); d++ ) {
+		paShellEnt_t *ent;
+		paGuy_t *g;
+		if ( Q_stricmp( pa_guyDefs[d].map, pa_guyMap ) ) {
+			continue;
+		}
+		ent = PA_ShellFindEnt( pa_guyDefs[d].name );
+		if ( !ent || !ent->model[0] ) {
+			ri.Printf( PRINT_WARNING,
+				"PA_Guys: %s $%s entity/model missing\n",
+				pa_guyMap, pa_guyDefs[d].name );
+			continue;
+		}
+		if ( pa_numGuys >= PA_GUY_MAX ) break;
+		g = &pa_guys[pa_numGuys++];
+		g->def = &pa_guyDefs[d];
+		Q_strncpyz( g->hag, ent->model, sizeof( g->hag ) );
+		VectorCopy( ent->origin, g->origin );
+		VectorCopy( ent->origin, g->walkPos );
+		g->yaw = ent->angles[1];
+		g->walkYaw = g->yaw;
+		g->rand = 12345u + pa_numGuys * 2654435761u
+			+ (unsigned)ri.Milliseconds();
+		g->cardIdle = g->def->card;
+		g->cardPhase = 2;
+		PA_GuyBuild( g, ent );
+	}
+	/* any other hag character entity we do not drive? */
+	for ( i = 0; i < pa_numShellEnts; i++ ) {
+		paShellEnt_t *ent = &pa_shellEnts[i];
+		int k;
+		qboolean known = qfalse;
+		if ( !Q_stristr( ent->model, ".hag" ) ) continue;
+		if ( Q_stricmp( ent->classname, "animate" ) &&
+		     Q_stricmp( ent->classname, "actor" ) ) {
+			continue;
+		}
+		for ( k = 0; k < pa_numGuys; k++ ) {
+			if ( !Q_stricmp( pa_guys[k].def->name,
+					ent->name ) ) {
+				known = qtrue;
+			}
+		}
+		if ( !known ) {
+			ri.Printf( PRINT_WARNING,
+				"PA_Guys: undriven character $%s %s %s "
+				"at (%.0f %.0f %.0f)\n",
+				ent->name, ent->classname, ent->model,
+				ent->origin[0], ent->origin[1],
+				ent->origin[2] );
+		}
+	}
+	ri.Printf( PRINT_ALL, "PA_Guys: %s %i guys\n",
+		pa_guyMap, pa_numGuys );
+}
+
+static void PA_ShellGuysFrame( int now, float dt ) {
+	int i;
+	if ( !r_pa_guyanim ) {
+		r_pa_guyanim = ri.Cvar_Get( "r_pa_guyanim", "1", 0 );
+	}
+	if ( !r_pa_bodies || !r_pa_bodies->integer ) {
+		return;	/* Menu Models off */
+	}
+	if ( !pa_guysInit || pa_guysHash != pa_shellEntHash ) {
+		PA_GuysInit();
+	}
+	for ( i = 0; i < pa_numGuys; i++ ) {
+		paGuy_t *g = &pa_guys[i];
+		if ( !g->built || g->failed ) continue;
+		if ( g->def->kind == PA_GUY_WALKER ) {
+			if ( !PA_GuyWalkerFrame( g, now, dt ) ) {
+				continue;
+			}
+		} else {
+			PA_GuyAdvance( g, now );
+		}
+		PA_GuyDraw( g, now );
+	}
 }
 
 /*===========================================================================
@@ -5541,13 +7192,8 @@ static void PA_ExplosivesFrame( void ) {
 						+ left[ch] * sn[1] + up[ch] * nz;
 				}
 				VectorNormalize( dv->normal );
-				d = DotProduct( dv->normal, pa_toSun );
-				if ( d < 0.0f ) d = 0.0f;
-				for ( ch = 0; ch < 3; ch++ ) {
-					dv->color[ch] = PA_Graded(
-						pa_ambient[ch]
-						+ pa_sunColor[ch] * d, ch );
-				}
+				PA_ObjectLight( dv->normal, 1.0f, 1.0f,
+					dv->color );
 				dv->color[3] = 255;
 			}
 			VectorCopy( e->origin, as->surf->localOrigin );
@@ -6383,7 +8029,7 @@ static void PA_PlayerBodiesFrame( void ) {
 				const float *sn = &as->srcNrm[v * 3];
 				float posedPos[3], posedNrm[3];
 				drawVert_t *dv = &as->surf->verts[v];
-				float d, tint[3];
+				float tint[3];
 				if ( animated && matsModel &&
 						as->skinModel == matsModel ) {
 					if ( as->skinMesh &&
@@ -6443,17 +8089,18 @@ static void PA_PlayerBodiesFrame( void ) {
 					}
 				}
 				VectorNormalize( dv->normal );
-				d = DotProduct( dv->normal, pa_toSun );
-				if ( d < 0.0f ) d = 0.0f;
 				/* team tint: Allied green, Axis warm */
 				tint[0] = team ? 1.0f : 0.88f;
 				tint[1] = team ? 0.82f : 1.0f;
 				tint[2] = team ? 0.72f : 0.88f;
-				for ( ch = 0; ch < 3; ch++ ) {
-					dv->color[ch] = PA_Graded(
-						( pa_ambient[ch] +
-						  pa_sunColor[ch] * d ) *
-						tint[ch], ch );
+				{
+					float lit[3];
+					PA_ObjectLight( dv->normal, 1.0f, 1.0f,
+						lit );
+					for ( ch = 0; ch < 3; ch++ ) {
+						dv->color[ch] = PA_Graded(
+							lit[ch] * tint[ch], ch );
+					}
 				}
 				dv->color[3] = 255;
 			}
@@ -6522,7 +8169,7 @@ static void PA_PlayerBodiesFrame( void ) {
 							&as->srcNrm[wv * 3];
 						drawVert_t *dv =
 							&as->surf->verts[wv];
-						float pp[3], pn[3], d;
+						float pp[3], pn[3];
 						int a, r2;
 						/* weapon game coords:
 						   x fwd = JO_gun native
@@ -6573,17 +8220,18 @@ static void PA_PlayerBodiesFrame( void ) {
 						}
 						VectorNormalize(
 							dv->normal );
-						d = DotProduct(
-							dv->normal,
-							pa_toSun );
-						if ( d < 0.0f ) d = 0.0f;
-						for ( ch = 0; ch < 3;
-						      ch++ ) {
-							dv->color[ch] =
-							  PA_Graded(
-							    pa_ambient[ch] +
-							    pa_sunColor[ch] * d,
-							    ch );
+						{
+							float lit[3];
+							PA_ObjectLight(
+								dv->normal,
+								1.0f, 1.0f, lit );
+							for ( ch = 0; ch < 3;
+							      ch++ ) {
+								dv->color[ch] =
+								  PA_Graded(
+								    lit[ch],
+								    ch );
+							}
 						}
 						dv->color[3] = 255;
 					}

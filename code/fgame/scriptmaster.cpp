@@ -945,6 +945,18 @@ GameScript *ScriptMaster::GetGameScriptInternal(str& filename)
     scr = m_GameScripts[StringDict.findKeyIndex(filename)];
 
     if (scr != NULL) {
+        // A cached script that failed to compile must never be handed out:
+        // Load() freed its program buffer, so its labels point into freed
+        // memory and executing it runs heap garbage as bytecode. The
+        // GetGameScript() wrapper checks this, but only for a cache hit on
+        // the raw (uncanonicalised) filename; a variant spelling such as
+        // "shell\\shell_global.scr" misses there, canonicalises to the
+        // cached "shell/shell_global.scr" here, and used to bypass the
+        // check entirely (shell_pearl crash at spawn).
+        if (!scr->successCompile) {
+            throw ScriptException("Script '%s' was not properly loaded", filename.c_str());
+        }
+
         return scr;
     }
 

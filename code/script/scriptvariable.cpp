@@ -530,6 +530,10 @@ void ScriptVariable::ClearInternal()
         break;
 
     case VARIABLE_ARRAY:
+        if (!m_data.arrayValue) {
+            break;
+        }
+
         if (m_data.arrayValue->refCount) {
             m_data.arrayValue->refCount--;
         } else {
@@ -540,6 +544,10 @@ void ScriptVariable::ClearInternal()
         break;
 
     case VARIABLE_CONSTARRAY:
+        if (!m_data.constArrayValue) {
+            break;
+        }
+
         if (m_data.constArrayValue->refCount) {
             m_data.constArrayValue->refCount--;
         } else {
@@ -566,7 +574,9 @@ void ScriptVariable::ClearInternal()
         break;
 
     case VARIABLE_POINTER:
-        m_data.pointerValue->remove(this);
+        if (m_data.pointerValue) {
+            m_data.pointerValue->remove(this);
+        }
         m_data.pointerValue = NULL;
         break;
 
@@ -594,6 +604,10 @@ void ScriptVariable::ClearPointerInternal() const
 
 const char *ScriptVariable::GetTypeName() const
 {
+    if (type < 0 || type >= VARIABLE_MAX) {
+        return "invalid";
+    }
+
     return typenames[type];
 }
 

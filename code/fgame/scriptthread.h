@@ -140,6 +140,9 @@ protected:
     void EventATan(Event *ev);
     void EventSqrt(Event *ev);
     //////////
+    // Pacific Assault dialect
+    void GetToLower(Event *ev);
+    void GetToUpper(Event *ev);
     void GetSelf(Event *ev);
     void Vector_Length(Event *ev);
     void Vector_Normalize(Event *ev);

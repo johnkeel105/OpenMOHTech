@@ -1842,19 +1842,38 @@ void ScriptVM::Execute(ScriptVariable *data, int dataSize, str label)
                 break;
 
             case OP_DONE:
+            case OP_END:
                 End();
+                break;
+
+            case OP_RETURN:
+                End(m_VMStack.Pop());
                 break;
 
             case OP_NOP:
                 break;
 
             default:
-                assert(!"Invalid opcode");
+                // An unknown opcode means the bytecode stream is desynced
+                // (or the program buffer is not bytecode at all). Its
+                // operand length is unknowable, so continuing would
+                // interpret operand/heap bytes as opcodes and corrupt the
+                // VM stack. Terminate this thread instead, like OP_DONE.
                 if (*opcode < OP_MAX) {
-                    gi.DPrintf("unknown opcode %d ('%s')\n", *opcode, OpcodeName(*opcode));
+                    gi.DPrintf(
+                        "^~^~^ Script Error : unknown opcode %d ('%s') in '%s', terminating thread\n",
+                        *opcode,
+                        OpcodeName(*opcode),
+                        Filename().c_str()
+                    );
                 } else {
-                    gi.DPrintf("unknown opcode %d\n", *opcode);
+                    gi.DPrintf(
+                        "^~^~^ Script Error : unknown opcode %d in '%s', terminating thread\n",
+                        *opcode,
+                        Filename().c_str()
+                    );
                 }
+                End();
                 break;
             }
 
