@@ -80,6 +80,7 @@ typedef struct paXMatDef_s {
 	int		cullMode;		// cull_mode, -1 absent
 	int		fogEnable;		// fog_enable, -1 absent
 	int		sortKey;
+	float		specular;		// authored specular prop (0 in all held .xmat)
 	int		validStages;		// valid_texture_stages bitmask
 	paXMatStage_t	stages[PA_XMAT_MAX_STAGES];
 	int		numStages;

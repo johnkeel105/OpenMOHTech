@@ -1985,7 +1985,7 @@ qhandle_t		RE_RefreshShaderNoMip(const char* name);
 qhandle_t RE_RegisterShaderFromImage(const char *name, int lightmapIndex, image_t *image, qboolean mipRawImage);
 
 shader_t* R_FindShader(const char* name, int lightmapIndex, qboolean mipRawImage, qboolean picmip, qboolean wrapx, qboolean wrapy);
-shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse, image_t *lightmap, qboolean blend, qboolean alphaTest, qboolean nofog, int cullMode, float specular, float uvScrollS, float uvScrollT, float uvRotateSpeed, qboolean throb );
+shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse, image_t *lightmap, image_t *env, qboolean blend, qboolean alphaTest, qboolean nofog, int cullMode, float specular, float uvScrollS, float uvScrollT, float uvRotateSpeed, qboolean throb );
 shader_t *R_PA_CreateLayerShader( const char *name, image_t *image, int mode ); /* 0 opaque, 1 blend depth-equal, 2 water blend+scroll */
 shader_t	*R_GetShaderByHandle( qhandle_t hShader );
 shader_t	*R_GetShaderByState( int index, long *cycleTime );

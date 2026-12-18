@@ -245,15 +245,16 @@ static image_t *PA_FindTex( const char *ref ) {
 static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 	char key[512];
 	int i;
-	image_t *diffuse = NULL, *lightmap = NULL;
+	image_t *diffuse = NULL, *lightmap = NULL, *env = NULL;
 	shader_t *shader;
 	char name[MAX_QPATH];
 	if ( !mesh->diffuseTex[0] && !mesh->lightmapTex[0] ) {
 		pa_matFlat++;
 		return pa_flatShader;
 	}
-	Com_sprintf( key, sizeof( key ), "%s|%s|%s|%i|%i|%i|%i|%i|%g|%g|%g|%i",
+	Com_sprintf( key, sizeof( key ), "%s|%s|%s|%s|%g|%i|%i|%i|%i|%i|%g|%g|%g|%i",
 		mesh->diffuseTex, mesh->lightmapTex, mesh->metamaterial,
+		mesh->envTex, mesh->specular,
 		mesh->alphaBlend, mesh->alphaTest, pa_fullbright,
 		mesh->cullMode, mesh->fogEnable, mesh->uvScroll[0],
 		mesh->uvScroll[1], mesh->uvRotateSpeed, mesh->throb );
@@ -268,6 +269,9 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 	if ( mesh->lightmapTex[0] ) {
 		lightmap = PA_FindTex( mesh->lightmapTex );
 		if ( lightmap ) pa_texLightmapOk++; else pa_texLightmapMiss++;
+	}
+	if ( mesh->envTex[0] ) {
+		env = PA_FindTex( mesh->envTex );
 	}
 	if ( !diffuse && !lightmap ) {
 		pa_matFlat++;
@@ -318,28 +322,39 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 		/* placeholder diffuse = white (vertex tint) under lightmap */
 		Com_sprintf( name, sizeof( name ), "<pa_mat_%i>",
 			pa_numMatShaders );
-		/* bump/metallic templates authored specular we
-		   discard with their normal maps; fresnel env
-		   sheen stands in (jeep/DUKW/weapons/hellcat) */
-		shader = R_PA_CreateMaterialShader( name, diffuse, lightmap,
+		/* Reflection only where retail authored it: an
+		   env/reflect stage or a nonzero specular prop.
+		   Census 2026-12-15: every held external .xmat has
+		   specular 0, and the Garand's embedded
+		   metallic_lit_20 has specular 0, stages
+		   normal(0)+env(1 sunset_cubemap)+diffuse(3) --
+		   reflection exists but is the authored env
+		   texture (mean 118/119/127), not the previous
+		   white fresnel sheen that washed the viewmodel
+		   whitish at grazing angles along the barrel.
+		   Materials with no env stage and specular 0 get
+		   no sheen at all. */
+		shader = R_PA_CreateMaterialShader( name, diffuse, lightmap, env,
 			mesh->alphaBlend == 1, mesh->alphaTest != 0,
 			/* authored fog_enable=0 (external .xmat) is
 			   nofog, same as skybox; -1 unknown = fogged */
 			pa_fullbright || mesh->fogEnable == 0,
 			pa_fullbright ? 3 : mesh->cullMode,
-			!Q_stricmp( mesh->metamaterial, "metallic_lit_20" ) ?
-				0.18f :
-			( !Q_stricmp( mesh->metamaterial, "bumpmap" ) ||
-			  !Q_stricmp( mesh->metamaterial, "bumpmap_lit" ) ) ?
-				0.06f : 0.0f,
+			mesh->specular > 0.0f ?
+				( mesh->specular > 1.0f ? 1.0f : mesh->specular ) :
+			mesh->envTex[0] ?
+				( !Q_stricmp( mesh->metamaterial,
+					"metallic_lit_20" ) ? 0.18f : 0.06f ) :
+				0.0f,
 			mesh->uvScroll[0], mesh->uvScroll[1],
 			mesh->uvRotateSpeed, mesh->throb );
 		pa_matAssigned++;
 	}
 	ri.Printf( PRINT_ALL, "PA_Mat: %s meta=%s diffuse=%s lightmap=%s "
-		"blend=%i atest=%i cull=%i\n", mesh->name, mesh->metamaterial,
-		mesh->diffuseTex, mesh->lightmapTex, mesh->alphaBlend,
-		mesh->alphaTest, mesh->cullMode );
+		"env=%s specular=%g blend=%i atest=%i cull=%i\n",
+		mesh->name, mesh->metamaterial, mesh->diffuseTex,
+		mesh->lightmapTex, mesh->envTex, mesh->specular,
+		mesh->alphaBlend, mesh->alphaTest, mesh->cullMode );
 	if ( pa_numMatShaders < PA_MAX_MAT_SHADERS ) {
 		Q_strncpyz( pa_matShaders[pa_numMatShaders].key, key,
 			sizeof( pa_matShaders[0].key ) );
@@ -367,6 +382,8 @@ static shader_t *PA_GroupShader( const paGr2Mesh_t *mesh,
 		sizeof( copy.lightmapTex ) );
 	Q_strncpyz( copy.metamaterial, bind->metamaterial,
 		sizeof( copy.metamaterial ) );
+	Q_strncpyz( copy.envTex, bind->envTex, sizeof( copy.envTex ) );
+	copy.specular = bind->specular;
 	copy.alphaBlend = bind->alphaBlend;
 	copy.alphaTest = bind->alphaTest;
 	copy.alphaRef = bind->alphaRef;
@@ -1587,7 +1604,7 @@ static void PA_BakeGroundQuad( void ) {
 			qtrue, r_picmip->integer, qfalse, GL_REPEAT, GL_REPEAT );
 		if ( img ) {
 			shader = R_PA_CreateMaterialShader( "<pa_terrain>",
-				img, NULL, qfalse, qfalse, qfalse, 3, 0.0f,
+				img, NULL, NULL, qfalse, qfalse, qfalse, 3, 0.0f,
 				0.0f, 0.0f, 0.0f, qfalse );
 		}
 	}
@@ -6353,9 +6370,11 @@ static cvar_t *r_pa_vm_down, *pa_viewmodel_on;
 static cvar_t *pa_vm_kick_seq, *r_pa_vm_force, *pa_weapon_index;
 static cvar_t *r_pa_vm_fovscale, *r_pa_vm_depthscale;
 static cvar_t *r_pa_arms;
+static cvar_t *r_pa_vm_brightness;
 static float pa_vmKickSeqSeen, pa_vmKickT;
 static cvar_t *pa_vm_reload_seq, *pa_vm_reload_dur, *pa_vm_reload_dur_active;
 static cvar_t *pa_aim_frac, *pa_vm_kick_mag, *r_pa_vm_anim;
+static cvar_t *pa_aim_fov;
 static float pa_vmReloadSeqSeen, pa_vmReloadT, pa_vmReloadDurCur;
 
 /* viewmodel mesh path from the retail .hag (setup path+skelmodel);
@@ -6533,20 +6552,28 @@ static paVmCache_t *PA_VmLoad( int idx ) {
 			for ( as2 = 0; as2 < vm->numArmSurfs; as2++ ) {
 				paAmbSurf_t *as = &vm->armSurfs[as2];
 				image_t *img = NULL;
-				/* skin/sleeve overrides: arms .gr2 carries
-				   placeholder materials like bodies */
-				if ( Q_stristr( as->meshName, "skin" ) ||
+				/* skin/sleeve overrides ONLY as fallback:
+				   player_arms meshes carry the authored FPS
+				   atlas (usarms_pw_ru_clean_c, skin+sleeve in
+				   one texture); body-arm/uniform textures
+				   have a different UV layout and read as
+				   solid-pink forearms + dark sleeve band
+				   (user report 2026-12-15). */
+				if ( as->skinMesh &&
+				     !as->skinMesh->diffuseTex[0] &&
+				     ( Q_stristr( as->meshName, "skin" ) ||
 						Q_stristr( as->meshName,
-							"_arm" ) ) {
+							"_arm" ) ) ) {
 					img = PA_FindTex( "models/characters/allied/textures/arms/verylight_lod0_arm_clean.tga" );
-				} else if ( Q_stristr( as->meshName,
-						"sleeve" ) ) {
+				} else if ( as->skinMesh &&
+				     !as->skinMesh->diffuseTex[0] &&
+				     Q_stristr( as->meshName, "sleeve" ) ) {
 					img = PA_FindTex( "models/characters/allied/textures/uniforms/allied_lod0_body_hbt_greenfaded.tga" );
 				}
 				if ( img ) {
 					as->shader =
 						R_PA_CreateMaterialShader(
-						"<pa_arms>", img, NULL,
+						"<pa_arms>", img, NULL, NULL,
 						qfalse, qfalse, qfalse, 0,
 						0.0f, 0.0f, 0.0f, 0.0f,
 						qfalse );
@@ -6659,6 +6686,77 @@ static paVmCache_t *PA_VmLoad( int idx ) {
 	return vm;
 }
 
+/* Viewmodel vertex light, derived from retail data: the
+   .wld GlobalLight ambient + sun colour/direction (Airfield
+   ambient 0.157 0.122 0.149, sun 0.525 0.545 0.569) times
+   max(dot(normal,toSun),0), then the map postfx grade in
+   PA_Graded.  No fill floor and no weapon-only scale: the
+   previous 0.34 floor + 0.55 weapon scale were eyeballed,
+   and the whitish Garand was the invented env sheen in
+   PA_MeshShader, not diffuse lighting (diffuse mean
+   78/63/59, specular 0, env = sunset_cubemap).  Normal-map
+   perturbation of the diffuse term is the remaining GL1
+   approximation. */
+static void PA_VmLight( const vec3_t normal, byte color[4],
+		float scale ) {
+	float d = DotProduct( normal, pa_toSun );
+	float bright = ( r_pa_vm_brightness ?
+		r_pa_vm_brightness->value : 1.0f ) * scale;
+	int ch;
+	if ( d < 0.0f ) d = 0.0f;
+	if ( bright < 0.1f ) bright = 0.1f;
+	if ( bright > 2.0f ) bright = 2.0f;
+	for ( ch = 0; ch < 3; ch++ ) {
+		float lit = pa_ambient[ch] + pa_sunColor[ch] * d;
+		color[ch] = PA_Graded( lit * bright, ch );
+	}
+	color[3] = 255;
+}
+
+/* Exact retail first-person projection, derived not eyeballed
+   (2026-12-15, user: pose should be in the data).  Retail
+   mohpa.exe cvar defaults, xref-verified in the registration
+   code: r_first_person_fov_x "70.0", r_first_person_fov_y
+   "56.0" (70/56 is the 4:3 pair), r_first_person_z_far
+   "1000.0", r_first_person_z_near "0.5" (or "2.5" on one
+   renderer generation).  The rig sits at the authored
+   JO_eyes/JO_gun transform, scale 1, in that projection.
+   We draw inside the main refdef instead of a second pass,
+   so map each authored camera-space vert (cf,cr,cu) to the
+   main-pass vert with identical NDC:
+     cf' = r_znear + (cf - 0.5)         (retail near plane
+           lands on the main near plane; authored depth kept)
+     cr' = cr * (cf'/cf) * tan(mainFovX/2)/tan(vmFovX/2)
+     cu' = cu * (cf'/cf) * tan(mainFovY/2)/tan(vmFovY/2)
+   vmFovY is the retail 56; vmFovX follows the viewport
+   aspect (70 at 4:3).  ADS: vmFov eases to the authored
+   aimedfov (pa_aim_fov bridge, horizontal) with pa_aim_frac,
+   so the rig grows exactly as the retail pass would.
+   Verts nearer than retail z_near (buttstock/elbows behind
+   JO_eyes) are clipped by dropping their triangles, as
+   retail's near plane does.  r_pa_vm_fovscale/depthscale
+   remain as override multipliers; 1 = exact retail. */
+static float paVmTanRatioX = 1.0f, paVmTanRatioY = 1.0f;
+#define PA_VM_ZNEAR 0.5f
+static qboolean PA_VmProject( float cf, float cr, float cu,
+		float *ocf, float *ocr, float *ocu ) {
+	float ds = r_pa_vm_depthscale ? r_pa_vm_depthscale->value : 1.0f;
+	float fs = r_pa_vm_fovscale ? r_pa_vm_fovscale->value : 1.0f;
+	float cf2, k;
+	if ( ds < 0.05f ) ds = 0.05f;
+	if ( ds > 2.0f ) ds = 2.0f;
+	if ( fs < 0.05f ) fs = 0.05f;
+	if ( fs > 2.0f ) fs = 2.0f;
+	cf2 = ( r_znear ? r_znear->value : 4.0f )
+		+ ( cf - PA_VM_ZNEAR ) * ds;
+	if ( cf2 < 0.1f ) cf2 = 0.1f;
+	k = ( cf > PA_VM_ZNEAR ? cf2 / cf : 1.0f ) * fs;
+	*ocf = cf2;
+	*ocr = cr * k * paVmTanRatioX;
+	*ocu = cu * k * paVmTanRatioY;
+	return cf >= PA_VM_ZNEAR;
+}
+
 static void PA_ViewModelFrame( void ) {
 	vec3_t fwd, right, up, origin;
 	vec3_t gunAxis[3];
@@ -6681,21 +6779,20 @@ static void PA_ViewModelFrame( void ) {
 		pa_vm_kick_seq = ri.Cvar_Get( "pa_vm_kick_seq", "0", 0 );
 		r_pa_vm_force = ri.Cvar_Get( "r_pa_vm_force", "0", CVAR_CHEAT );
 		pa_weapon_index = ri.Cvar_Get( "pa_weapon_index", "3", 0 );
-		/* Retail renders the first-person rig in its own
-		   r_first_person_fov pass; in the main refdef (cg_fov 80)
-		   the authored JO_gun pose fills half the screen.
-		   Scale camera-space right/up by this factor, which is
-		   exactly a wider viewmodel FOV (1 = authored angles). */
-		r_pa_vm_fovscale = ri.Cvar_Get( "r_pa_vm_fovscale", "0.6", 0 );
-		/* authored buttstock sits behind JO_eyes (Garand cf
-		   -9.5), so the main-pass near plane (r_znear 4) slices
-		   the stock open and its hollow interior shows -- the
-		   other half of "inside out".  Compress viewmodel
-		   depth into [6, 6+range*scale] like retail's separate
-		   first-person pass; 1 = authored depth (shifted). */
+		/* Exact retail projection (see PA_VmProject):
+		   fovscale/depthscale are override multipliers,
+		   1 = authored JO_eyes pose at retail 70/56 FOV. */
+		r_pa_vm_fovscale = ri.Cvar_Get( "r_pa_vm_fovscale", "1", 0 );
 		r_pa_vm_depthscale = ri.Cvar_Get( "r_pa_vm_depthscale",
-			"0.4", 0 );
+			"1", 0 );
+		pa_aim_fov = ri.Cvar_Get( "pa_aim_fov", "0", 0 );
 		r_pa_arms = ri.Cvar_Get( "r_pa_arms", "1", 0 );
+		/* viewmodel light scale on top of the authored
+		   GlobalLight ambient/sun; 1 = retail values.
+		   Override only -- the Garand wash was the
+		   invented env sheen, fixed in PA_MeshShader. */
+		r_pa_vm_brightness = ri.Cvar_Get(
+			"r_pa_vm_brightness", "1", 0 );
 		pa_vm_reload_seq = ri.Cvar_Get( "pa_vm_reload_seq", "0", 0 );
 		pa_vm_reload_dur = ri.Cvar_Get( "pa_vm_reload_dur", "0", 0 );
 		pa_vm_reload_dur_active = ri.Cvar_Get(
@@ -6759,6 +6856,26 @@ static void PA_ViewModelFrame( void ) {
 	aimFrac = pa_aim_frac->value;
 	if ( aimFrac < 0.0f ) aimFrac = 0.0f;
 	if ( aimFrac > 1.0f ) aimFrac = 1.0f;
+	/* retail first-person FOV for this frame (PA_VmProject):
+	   hip fov_y 56, ADS eases to authored aimedfov */
+	{
+		float aspect = tr.refdef.height > 0
+			? (float)tr.refdef.width / tr.refdef.height : 1.333f;
+		float vmFovY = 56.0f, vmFovX;
+		float eased = aimFrac * aimFrac * ( 3.0f - 2.0f * aimFrac );
+		if ( pa_aim_fov && pa_aim_fov->value > 10.0f && eased > 0.0f ) {
+			float aimY = 2.0f * atanf( tanf( pa_aim_fov->value
+				* (float)M_PI / 360.0f ) / aspect )
+				* 180.0f / (float)M_PI;
+			vmFovY += ( aimY - vmFovY ) * eased;
+		}
+		vmFovX = 2.0f * atanf( tanf( vmFovY * (float)M_PI / 360.0f )
+			* aspect ) * 180.0f / (float)M_PI;
+		paVmTanRatioX = tanf( tr.refdef.fov_x * (float)M_PI / 360.0f )
+			/ tanf( vmFovX * (float)M_PI / 360.0f );
+		paVmTanRatioY = tanf( tr.refdef.fov_y * (float)M_PI / 360.0f )
+			/ tanf( vmFovY * (float)M_PI / 360.0f );
+	}
 	/* anim state: reload > fire/aim_fire > aim_idle blend > idle */
 	VectorCopy( vm->offset, vmOffset );
 	memcpy( vmAxis, vm->axis, sizeof( vmAxis ) );
@@ -6861,6 +6978,7 @@ static void PA_ViewModelFrame( void ) {
 	}
 	for ( si = 0; si < vm->numSurfs; si++ ) {
 		paAmbSurf_t *as = &vm->surfs[si];
+		static float vmVertCf[8192];
 		for ( v = 0; v < as->surf->numVerts; v++ ) {
 			const float *sp = &as->srcPos[v * 3];
 			drawVert_t *dv = &as->surf->verts[v];
@@ -6871,24 +6989,18 @@ static void PA_ViewModelFrame( void ) {
 					+ gunAxis[0][ch] * sp[1]
 					+ gunAxis[1][ch] * sp[2];
 			}
-			/* wider viewmodel FOV: shrink camera-space
-			   right/up, keep depth (see r_pa_vm_fovscale) */
+			/* exact retail projection (PA_VmProject) */
 			{
 				vec3_t rel;
-				float cf, cr, cu, fs = r_pa_vm_fovscale->value;
+				float cf, cr, cu;
 				int ch2;
-				if ( fs <= 0.05f ) fs = 0.05f;
-				if ( fs > 2.0f ) fs = 2.0f;
 				VectorSubtract( dv->xyz, tr.refdef.vieworg, rel );
-				cf = DotProduct( rel, fwd );
-				{
-					float ds = r_pa_vm_depthscale->value;
-					if ( ds < 0.05f ) ds = 0.05f;
-					if ( ds > 1.0f ) ds = 1.0f;
-					cf = 6.0f + ( cf - vm->cfMin ) * ds;
+				if ( v < 8192 ) {
+					vmVertCf[v] = DotProduct( rel, fwd );
 				}
-				cr = DotProduct( rel, right ) * fs;
-				cu = DotProduct( rel, up ) * fs;
+				PA_VmProject( DotProduct( rel, fwd ),
+					DotProduct( rel, right ),
+					DotProduct( rel, up ), &cf, &cr, &cu );
 				for ( ch2 = 0; ch2 < 3; ch2++ ) {
 					dv->xyz[ch2] = tr.refdef.vieworg[ch2]
 						+ fwd[ch2] * cf + right[ch2] * cr
@@ -6908,10 +7020,27 @@ static void PA_ViewModelFrame( void ) {
 				}
 				VectorNormalize( dv->normal );
 			}
-			for ( ch = 0; ch < 3; ch++ ) {
-				dv->color[ch] = PA_Graded( 0.92f, ch );
+			PA_VmLight( dv->normal, dv->color, 1.0f );
+		}
+		/* retail z_near clip: drop tris crossing it
+		   (buttstock behind JO_eyes) */
+		{
+			int t2;
+			for ( t2 = 0; t2 + 2 < as->surf->numIndexes; t2 += 3 ) {
+				int i0 = as->surf->indexes[t2];
+				int i1 = as->surf->indexes[t2 + 1];
+				int i2 = as->surf->indexes[t2 + 2];
+				if ( i0 < 8192 && i1 < 8192 && i2 < 8192 &&
+				     ( vmVertCf[i0] < PA_VM_ZNEAR ||
+				       vmVertCf[i1] < PA_VM_ZNEAR ||
+				       vmVertCf[i2] < PA_VM_ZNEAR ) ) {
+					int k2;
+					for ( k2 = 0; k2 < 3; k2++ ) {
+						VectorCopy( tr.refdef.vieworg,
+							as->surf->verts[as->surf->indexes[t2 + k2]].xyz );
+					}
+				}
 			}
-			dv->color[3] = 255;
 		}
 		VectorCopy( origin, as->surf->localOrigin );
 		R_AddDrawSurf( (surfaceType_t *)as->surf, as->shader, 0 );
@@ -6932,8 +7061,7 @@ static void PA_ViewModelFrame( void ) {
 		if ( r_pa_muzzleflash->integer && fireAge >= 0.0f
 		     && fireAge < 0.06f && pa_vm_kick_mag->value > 0.0f ) {
 			vec3_t tip, rel;
-			float cf, cr, cu, fs = r_pa_vm_fovscale->value;
-			float ds = r_pa_vm_depthscale->value;
+			float cf, cr, cu;
 			float size = ( 3.0f + pa_vm_kick_mag->value * 1.6f )
 			             * ( 1.0f - fireAge / 0.06f * 0.5f );
 			int q, ch;
@@ -6951,25 +7079,21 @@ static void PA_ViewModelFrame( void ) {
 				}
 				flashShader = img
 					? R_PA_CreateMaterialShader( "<pa_muzzleflash>",
-						img, NULL, qtrue, qfalse, qtrue, 3,
+						img, NULL, NULL, qtrue, qfalse, qtrue, 3,
 						0.0f, 0.0f, 0.0f, 0.0f, qfalse )
 					: pa_flatShader;
 				ri.Printf( PRINT_ALL,
 					"PA_ViewModel: muzzle flash shader %s\n",
 					img ? "muzzle_hotpoint" : "flat fallback" );
 			}
-			/* barrel tip through the same placement/compression
-			   as weapon verts */
+			/* barrel tip through the same exact projection */
 			for ( ch = 0; ch < 3; ch++ ) {
 				tip[ch] = origin[ch] + gunAxis[2][ch] * vm->muzzleX;
 			}
 			VectorSubtract( tip, tr.refdef.vieworg, rel );
-			if ( fs <= 0.05f ) fs = 0.05f;
-			if ( ds < 0.05f ) ds = 0.05f;
-			if ( ds > 1.0f ) ds = 1.0f;
-			cf = 6.0f + ( DotProduct( rel, fwd ) - vm->cfMin ) * ds;
-			cr = DotProduct( rel, right ) * fs;
-			cu = DotProduct( rel, up ) * fs;
+			PA_VmProject( DotProduct( rel, fwd ),
+				DotProduct( rel, right ), DotProduct( rel, up ),
+				&cf, &cr, &cu );
 			for ( ch = 0; ch < 3; ch++ ) {
 				tip[ch] = tr.refdef.vieworg[ch] + fwd[ch] * cf
 					+ right[ch] * cr + up[ch] * cu;
@@ -6998,9 +7122,9 @@ static void PA_ViewModelFrame( void ) {
 		}
 	}
 	/* FPS arms: srcPos already JO_eyes-relative game axes
-	   (fwd/left/up), skinned at load.  Same camera placement,
-	   fov/depth compression and kick as the weapon so hands
-	   stay registered on the gun.  r_pa_arms 0 disables. */
+	   (fwd/left/up), skinned at load.  Same exact retail
+	   projection and kick as the weapon so hands stay
+	   registered on the gun.  r_pa_arms 0 disables. */
 	if ( r_pa_arms && r_pa_arms->integer ) {
 		vec3_t armOrigin;
 		VectorCopy( tr.refdef.vieworg, armOrigin );
@@ -7046,55 +7170,44 @@ static void PA_ViewModelFrame( void ) {
 					sp = posedPos;
 					sn = posedNrm;
 				}
-				float cf, cr, cu, fs = r_pa_vm_fovscale->value;
-				float ds = r_pa_vm_depthscale->value;
-				int ch;
-				for ( ch = 0; ch < 3; ch++ ) {
-					dv->xyz[ch] = armOrigin[ch]
-						+ fwd[ch] * sp[0]
-						- right[ch] * sp[1]
-						+ up[ch] * sp[2];
-					dv->normal[ch] = fwd[ch] * sn[0]
-						- right[ch] * sn[1]
-						+ up[ch] * sn[2];
+				{
+					float cf, cr, cu;
+					int ch;
+					for ( ch = 0; ch < 3; ch++ ) {
+						dv->xyz[ch] = armOrigin[ch]
+							+ fwd[ch] * sp[0]
+							- right[ch] * sp[1]
+							+ up[ch] * sp[2];
+						dv->normal[ch] = fwd[ch] * sn[0]
+							- right[ch] * sn[1]
+							+ up[ch] * sn[2];
+					}
+					VectorNormalize( dv->normal );
+					VectorSubtract( dv->xyz, tr.refdef.vieworg, rel );
+					if ( v < 1536 ) {
+						armFwd[v] = DotProduct( rel, fwd );
+					}
+					PA_VmProject( DotProduct( rel, fwd ),
+						DotProduct( rel, right ),
+						DotProduct( rel, up ), &cf, &cr, &cu );
+					for ( ch = 0; ch < 3; ch++ ) {
+						dv->xyz[ch] = tr.refdef.vieworg[ch]
+							+ fwd[ch] * cf
+							+ right[ch] * cr
+							+ up[ch] * cu;
+					}
 				}
-				VectorNormalize( dv->normal );
-				if ( fs <= 0.05f ) fs = 0.05f;
-				if ( fs > 2.0f ) fs = 2.0f;
-				if ( ds < 0.05f ) ds = 0.05f;
-				if ( ds > 1.0f ) ds = 1.0f;
-				VectorSubtract( dv->xyz, tr.refdef.vieworg,
-					rel );
-				if ( v < 1536 ) {
-					armFwd[v] = DotProduct( rel, fwd );
-				}
-				cf = 6.0f + ( DotProduct( rel, fwd ) -
-					vm->cfMin ) * ds;
-				cr = DotProduct( rel, right ) * fs;
-				cu = DotProduct( rel, up ) * fs;
-				for ( ch = 0; ch < 3; ch++ ) {
-					dv->xyz[ch] = tr.refdef.vieworg[ch]
-						+ fwd[ch] * cf
-						+ right[ch] * cr
-						+ up[ch] * cu;
-					dv->color[ch] = PA_Graded(
-						pa_ambient[ch] +
-						pa_sunColor[ch] * 0.45f, ch );
-				}
-				dv->color[3] = 255;
+				PA_VmLight( dv->normal, dv->color, 1.0f );
 			}
-			/* elbows sit behind JO_eyes in the authored
-			   pose; retail's FPS pass near-clips them.
-			   Here depth compression would pull them in
-			   front of the near plane as giant slabs, so
-			   drop triangles crossing behind the camera. */
+			/* retail z_near clip: elbows/cuff behind
+			   JO_eyes are out of view in retail too */
 			{
 				int t2;
 				for ( t2 = 0; t2 + 2 < as->surf->numVerts;
 						t2 += 3 ) {
-					if ( armFwd[t2] < 1.0f ||
-							armFwd[t2+1] < 1.0f ||
-							armFwd[t2+2] < 1.0f ) {
+					if ( armFwd[t2] < PA_VM_ZNEAR ||
+						armFwd[t2+1] < PA_VM_ZNEAR ||
+						armFwd[t2+2] < PA_VM_ZNEAR ) {
 						int k2;
 						for ( k2 = 0; k2 < 3; k2++ ) {
 							VectorCopy(
@@ -7390,7 +7503,7 @@ static shader_t *PA_BodyShader( int team, const char *meshName ) {
 		return NULL;
 	}
 	Com_sprintf( name, sizeof( name ), "<pa_body_%i_%i>", team, slot );
-	return R_PA_CreateMaterialShader( name, img, NULL,
+	return R_PA_CreateMaterialShader( name, img, NULL, NULL,
 		qfalse, qfalse, qfalse, 0, 0.0f, 0.0f, 0.0f, 0.0f, qfalse );
 }
 

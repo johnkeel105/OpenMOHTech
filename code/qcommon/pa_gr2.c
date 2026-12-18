@@ -1140,6 +1140,8 @@ typedef struct {
 	char metamaterial[64];
 	char diffuse[PA_GR2_MAX_PATH];
 	char lightmap[PA_GR2_MAX_PATH];
+	char env[PA_GR2_MAX_PATH];
+	float specular;
 	int alphaBlend;
 	int alphaTest;
 	int alphaRef;
@@ -1271,6 +1273,8 @@ static int PA_ParseXMats( const char *xml, paXMat_t *xmats, int max,
 			sizeof( xm->metamaterial ) );
 		{
 			char buf[32];
+			if ( PA_XmlProp( p, end, "specular", buf, sizeof( buf ) ) )
+				xm->specular = (float)atof( buf );
 			if ( PA_XmlProp( p, end, "alpha_blend_func", buf, sizeof( buf ) ) )
 				xm->alphaBlend = atoi( buf );
 			if ( PA_XmlProp( p, end, "alpha_test_enable", buf, sizeof( buf ) ) )
@@ -1319,6 +1323,20 @@ static int PA_ParseXMats( const char *xml, paXMat_t *xmats, int max,
 		if ( diffuseStage >= 0 )
 			Q_strncpyz( xm->diffuse, stageTex[diffuseStage],
 				sizeof( xm->diffuse ) );
+		/* Env/reflect stage is authored data, not a template
+		   implication: metallic_lit_20 Garand ships
+		   normal(0)+env(1 sunset_cubemap)+diffuse(3),
+		   specular 0 -- reflection is that env texture,
+		   not an invented white sheen.
+		   Stage 1 is env for metallic and eyes (pa_xmat.h). */
+		if ( !Q_stricmp( xm->metamaterial, "metallic_lit_20" ) ||
+				!Q_stricmp( xm->metamaterial, "metallic_lit_11" ) ||
+				!Q_stricmp( xm->metamaterial, "eyes" ) ) {
+			for ( i = 0; i < nStages; i++ )
+				if ( stageId[i] == 1 )
+					Q_strncpyz( xm->env, stageTex[i],
+						sizeof( xm->env ) );
+		}
 		/* placeholder / normal-map diffuse (NPC skins are swapped
 		   in at runtime via .hag): flat fallback beats purple */
 		if ( strstr( xm->diffuse, "notexture" ) ||
@@ -2124,6 +2142,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 					sizeof( mesh->lightmapTex ) );
 				Q_strncpyz( mesh->metamaterial, xm->metamaterial,
 					sizeof( mesh->metamaterial ) );
+				Q_strncpyz( mesh->envTex, xm->env,
+					sizeof( mesh->envTex ) );
+				mesh->specular = xm->specular;
 				mesh->alphaBlend = xm->alphaBlend;
 				mesh->alphaTest = xm->alphaTest;
 				mesh->alphaRef = xm->alphaRef;
@@ -2160,6 +2181,11 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 							ext->cullMode : 0;
 					}
 					mesh->fogEnable = ext->fogEnable;
+					if ( !xm ) {
+						Q_strncpyz( mesh->envTex, ext->env,
+							sizeof( mesh->envTex ) );
+						mesh->specular = ext->specular;
+					}
 					mesh->uvScroll[0] = ext->uvScroll[0];
 					mesh->uvScroll[1] = ext->uvScroll[1];
 					mesh->uvRotateSpeed = ext->uvRotateSpeed;
@@ -2195,6 +2221,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 					Q_strncpyz( bind->metamaterial,
 						mesh->metamaterial,
 						sizeof( bind->metamaterial ) );
+					Q_strncpyz( bind->envTex, mesh->envTex,
+						sizeof( bind->envTex ) );
+					bind->specular = mesh->specular;
 					bind->alphaBlend = mesh->alphaBlend;
 					bind->alphaTest = mesh->alphaTest;
 					bind->alphaRef = mesh->alphaRef;
@@ -2227,6 +2256,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 					Q_strncpyz( bind->metamaterial,
 						xm->metamaterial,
 						sizeof( bind->metamaterial ) );
+					Q_strncpyz( bind->envTex, xm->env,
+						sizeof( bind->envTex ) );
+					bind->specular = xm->specular;
 					bind->alphaBlend = xm->alphaBlend;
 					bind->alphaTest = xm->alphaTest;
 					bind->alphaRef = xm->alphaRef;
@@ -2250,6 +2282,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 						bind->cullMode = ext->cullMode > 0 ?
 							ext->cullMode : 0;
 						bind->fogEnable = ext->fogEnable;
+						Q_strncpyz( bind->envTex, ext->env,
+							sizeof( bind->envTex ) );
+						bind->specular = ext->specular;
 						bind->uvScroll[0] = ext->uvScroll[0];
 						bind->uvScroll[1] = ext->uvScroll[1];
 						bind->uvRotateSpeed =
@@ -2276,6 +2311,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 					Q_strncpyz( bind->metamaterial,
 						b0->metamaterial,
 						sizeof( bind->metamaterial ) );
+					Q_strncpyz( bind->envTex, b0->envTex,
+						sizeof( bind->envTex ) );
+					bind->specular = b0->specular;
 				}
 			}
 		}
