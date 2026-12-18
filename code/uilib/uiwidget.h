@@ -384,6 +384,9 @@ public:
     // Added in OPM
     UIFont       *getFont() const;
     bool          isVirtual() const;
+    // Own authored virtualdim declared (0,0 = none); such widgets
+    // already scale to the screen in SetVirtualScale.
+    bool          hasVirtualDim() const { return m_virtualDim[0] > 0 && m_virtualDim[1] > 0; }
     // Effective virtualdim children inherit (0,0 = none)
     void          getChildVirtualDim(float dim[2]) const
     {

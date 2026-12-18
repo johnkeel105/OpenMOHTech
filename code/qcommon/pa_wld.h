@@ -67,7 +67,7 @@ typedef struct paWldGlobalLight_s {
 	float ambient[3];
 	float sunColor[3];
 	float sunDirection[3];
-	float insetExtents[2][4];
+	float insetExtents[3][4];	// m_InsetExtents1..3 (3 may be zero)
 } paWldGlobalLight_t;
 const paWldGlobalLight_t *PA_Wld_GlobalLight( void );
 

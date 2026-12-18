@@ -1082,7 +1082,8 @@ void SV_Init (void)
 
 	// serverinfo vars
 	Cvar_Get ("dmflags", "0", CVAR_SERVERINFO);
-	Cvar_Get ("fraglimit", "20", CVAR_SERVERINFO);
+	// Retail PA fraglimit default is 0 (no limit), AA 20.
+	Cvar_Get ("fraglimit", Com_PADataMounted() ? "0" : "20", CVAR_SERVERINFO);
 	Cvar_Get ("timelimit", "0", CVAR_SERVERINFO);
 	Cvar_Get ("sv_keywords", "", CVAR_SERVERINFO);
 	// Changed in OPM
@@ -1098,8 +1099,10 @@ void SV_Init (void)
 	Cvar_Get( "protocol", va( "%i", PROTOCOL_VERSION ), CVAR_SERVERINFO | CVAR_ROM );
 	sv_mapname = Cvar_Get( "mapname", "nomap", CVAR_SERVERINFO | CVAR_ROM );
 	sv_privateClients = Cvar_Get( "sv_privateClients", "0", CVAR_SERVERINFO );
-	sv_hostname = Cvar_Get( "sv_hostname", "Nameless OpenMOHTech Battle", CVAR_SERVERINFO | CVAR_ARCHIVE );
-	sv_maxclients = Cvar_Get( "sv_maxclients", "1", CVAR_SERVERINFO | CVAR_LATCH );
+	sv_hostname = Cvar_Get( "sv_hostname", Com_PADataMounted() ? "Nameless Battle" : "Nameless OpenMOHTech Battle", CVAR_SERVERINFO | CVAR_ARCHIVE );
+	// Retail PA maxclients default is 16; AA local server is 1
+	// (SV_BoundMaxClients raises it for multiplayer maps).
+	sv_maxclients = Cvar_Get( "sv_maxclients", Com_PADataMounted() ? "16" : "1", CVAR_SERVERINFO | CVAR_LATCH );
 
 	sv_minRate = Cvar_Get ("sv_minRate", "0", CVAR_ARCHIVE | CVAR_SERVERINFO );
 	sv_maxRate = Cvar_Get( "sv_maxRate", "0", CVAR_ARCHIVE | CVAR_SERVERINFO );

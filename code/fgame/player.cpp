@@ -99,6 +99,7 @@ struct PAWeaponDef {
     char  firetype[16];
     char  sound[64];
     char  reloadSound[64], pingSound[64], lastSound[64], decaySound[64];
+    char  noAmmoSound[64]; /* authored noammosound (dry click) */
     /* aimedfov (iron sights) / zoom (sniper scope) + authored
        entry viewkick scatter pattern (see .hag comment):
        pitch/yaw min/max, recentering fraction/s, pattern T/V,
@@ -271,6 +272,7 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
         else if (!mode && !Q_stricmp(key, "maxrange")) d->maxRange = atof(val);
         else if (!mode && !Q_stricmp(key, "semiauto")) d->semiauto = atoi(val) ? 1 : 0;
         else if (!mode && !Q_stricmp(key, "cantpartialreload")) d->cantpartial = atoi(val) ? 1 : 0;
+        else if (!mode && !Q_stricmp(key, "noammosound")) Q_strncpyz(d->noAmmoSound, val, sizeof(d->noAmmoSound));
         else if (!Q_stricmp(key, "bulletdamage") && rank >= pa_rank.damage) { pa_rank.damage = rank; d->damage = atof(val); }
         else if (!Q_stricmp(key, "firedelay") && rank >= pa_rank.delay) { pa_rank.delay = rank; d->delay = atof(val); }
         else if (!Q_stricmp(key, "bulletrange") && rank >= pa_rank.range) { pa_rank.range = rank; d->range = atof(val); }
@@ -456,6 +458,20 @@ struct PAWeaponState {
     int   tracerCount;  /* BulletAttack tracer cadence counter */
     bool  aiming;       /* +playeraim held (BUTTON_AIM) */
     int   reloadWeapon; /* weapon index the reload belongs to */
+    /* Reload state machine (2026-12-18): reloadDone is the
+       end time, ammo grants at the authored clip_fill /
+       clip_add points before it, framed reload sounds play
+       at their anims_*.hag frame offsets.  Cancelling
+       (switch/death/spawn/early-out fire) keeps whatever was
+       already granted and drops the rest -- no grant may
+       land after a respawn. */
+    float reloadStart;
+    int   reloadNeed;      /* rounds this reload will add */
+    int   reloadGranted;   /* rounds already granted */
+    bool  reloadClipEmpty; /* clip was empty at start */
+    int   reloadSoundIdx;  /* next framed sound to play */
+    int   reloadSoundCount;
+    struct { float at; const char *alias; } reloadSounds[24];
     int   fireLoopWeapon; /* auto fire-loop alias playing for this weapon, -1 none */
     char  lastPaWeapon[64]; /* pa_weapon cvar value already applied */
 };
@@ -491,6 +507,11 @@ static PAWeaponState &PA_WeapState(int entnum)
         st.tracerCount  = 0;
         st.aiming       = false;
         st.reloadWeapon = -1;
+        st.reloadStart  = 0;
+        st.reloadNeed   = 0;
+        st.reloadGranted = 0;
+        st.reloadClipEmpty = false;
+        st.reloadSoundIdx  = 0;
         st.fireLoopWeapon = -1;
     }
     return st;
@@ -546,11 +567,143 @@ static void PA_StopFireLoop(PAWeaponState &st, Entity *owner, const char *why)
               d.name, d.decaySound[0] ? d.decaySound : "-", why);
 }
 
+/* Framed reload sounds from the retail TP anims_*.hag client
+   blocks (frame numbers at 30fps, identical in stand/crouch/
+   prone variants).  17 of 18 guns were silent before: only
+   the Model97 weapon .hag carries an entry reload sound.
+   Played positionally on the owner (FP and TP hear the same
+   events), scheduled by PA_TickReload. */
+struct PAReloadSoundDef { float frame; const char *alias; };
+static const PAReloadSoundDef pa_reloadSounds[PA_NUM_WEAPONS][4] = {
+    /* Colt */    {{12,"colt45_snd_ejectmag"},{37,"colt45_snd_insertmag"},{53,"colt45_snd_popmag"},{68,"colt45_snd_releaseslider"}},
+    /* US45: segmented, see PA_BuildReloadSounds */ {{0,NULL}},
+    /* Nambu */   {{9,"japan_8mm_ejectmag"},{33,"japan_8mm_insertmag"},{51,"japan_8mm_popmag"},{73,"japan_8mm_boltpull"}},
+    /* Garand */  {{26,"m1garand_snd_cliprest"},{40,"m1garand_snd_cliprest"},{58,"m1garand_snd_closeslider"},{0,NULL}},
+    /* Carbine */ {{10,"M1Carb_snd_ejectmag"},{32,"M1Carb_snd_insertmag"},{48,"M1Carb_snd_popmag"},{69,"M1Carb_snd_pullslider"}},
+    /* Springfield */ {{11,"sprngfld_snd_boltback"},{53,"sprngfld_snd_clipbump"},{65,"sprngfld_snd_clippushin"},{93,"sprngfld_snd_boltforward"}},
+    /* SpringSniper: segmented */ {{0,NULL}},
+    /* Arisaka */ {{21,"japan_m38_boltback"},{60,"japan_m38_insertclip"},{97,"japan_m38_boltforward"},{0,NULL}},
+    /* JPN44 */   {{20,"japan_m44_boltback"},{62,"japan_m44_clipbump"},{78,"japan_m44_clippushin"},{98,"japan_m44_boltforward"}},
+    /* Model97 */ {{16,"type97_snd_boltback"},{55,"type97_snd_cliprest"},{72,"type97_snd_clippush"},{95,"type97_snd_boltforward"}},
+    /* Thompson50 */ {{24,"thompson_snd_ejectmag"},{70,"thompson_snd_insertmag"},{83,"thompson_snd_pullslider"},{0,NULL}},
+    /* Thompson30 */ {{24,"thompson_snd_ejectmag"},{61,"thompson_snd_insertmag"},{83,"thompson_snd_pullslider"},{0,NULL}},
+    /* Reising */ {{19,"reisingm55_snd_ejectmag"},{53,"reisingm55_snd_insertmag"},{77,"reisingm55_snd_pullslider"},{0,NULL}},
+    /* Type100 */ {{16,"Japan_type100_removemag"},{48,"Japan_type100_insertmag"},{73,"Japan_type100_sliderpull"},{77,"Japan_type100_sliderrelease"}},
+    /* Johnson */ {{27,"johnsonLMG_snd_ejectmag"},{61,"johnsonLMG_snd_insertmag"},{86,"johnsonLMG_snd_pullslider"},{0,NULL}},
+    /* BAR */     {{21,"bar_snd_ejectmag"},{53,"bar_snd_insertmag"},{73,"bar_snd_pullslider"},{0,NULL}},
+    /* Model96 */ {{38,"japan_m96MG_ejectmag"},{90,"japan_m96MG_insertmag"},{112,"japan_m96MG_pullslider"},{0,NULL}},
+    /* Riot: segmented */ {{0,NULL}},
+    /* axe, sword */ {{0,NULL}}, {{0,NULL}},
+    /* grenades: xgsxx_reload enter sound */ {{0,"m2frag_snd_forward"}}, {{0,"m2frag_snd_forward"}}, {{0,"m2frag_snd_forward"}},
+    /* satchel, mines */ {{0,NULL}}, {{0,NULL}}, {{0,NULL}},
+};
+
+/* Build the absolute sound schedule for a reload starting at
+   st.reloadStart.  Segmented guns repeat the single-segment
+   sound per round; revolver one/two have their own sets. */
+static void PA_BuildReloadSounds(PAWeaponState &st)
+{
+    const paWeaponEntry_t &w = pa_weapons[st.cur];
+    st.reloadSoundCount = 0;
+    st.reloadSoundIdx   = 0;
+    #define PA_ADD_SOUND(at_, alias_) do { \
+        if (st.reloadSoundCount < 24) { \
+            st.reloadSounds[st.reloadSoundCount].at = (at_); \
+            st.reloadSounds[st.reloadSoundCount].alias = (alias_); \
+            st.reloadSoundCount++; \
+        } } while (0)
+    if (w.reloadKind == PA_RELOAD_SEGMENTED) {
+        float t = st.reloadStart;
+        if (st.cur == 17) { /* Riot, rate 1.5 */
+            PA_ADD_SOUND(t + 2.0f / 45.0f, "shotgun_snd_insertcasing");
+            t += w.reloadDur;
+            for (int i = 0; i < st.reloadNeed; i++) {
+                PA_ADD_SOUND(t + 2.0f / 45.0f, "shotgun_snd_insertcasing");
+                t += w.reloadSeg;
+            }
+            PA_ADD_SOUND(t + 6.0f / 45.0f, "shotgun_snd_boltclose");
+        } else { /* Springfield sniper */
+            PA_ADD_SOUND(t + 17.0f / 30.0f, "sprngfldsniper_snd_boltback");
+            t += w.reloadDur;
+            for (int i = 0; i < st.reloadNeed; i++) {
+                PA_ADD_SOUND(t + 13.0f / 30.0f, "sprngfldsniper_snd_insertbullet");
+                t += w.reloadSeg;
+            }
+            PA_ADD_SOUND(t + 6.0f / 30.0f, "sprngfldsniper_snd_boltforward");
+        }
+    } else if (w.reloadKind == PA_RELOAD_REVOLVER) {
+        float t = st.reloadStart;
+        PA_ADD_SOUND(t + 10.0f / 30.0f, "smithwes_snd_opencylinder");
+        PA_ADD_SOUND(t + 29.0f / 30.0f, "smithwes_snd_dumpblts");
+        t += w.reloadDur;
+        if (st.reloadNeed > 3) { /* reload_two, clip_add 6 */
+            PA_ADD_SOUND(t + 16.0f / 30.0f, "smithwes_snd_place_blts");
+            PA_ADD_SOUND(t + 27.0f / 30.0f, "smithwes_snd_pushin_blts");
+            PA_ADD_SOUND(t + 60.0f / 30.0f, "smithwes_snd_place_blts");
+            PA_ADD_SOUND(t + 68.0f / 30.0f, "smithwes_snd_pushin_blts");
+            PA_ADD_SOUND(t + 85.0f / 30.0f, "smithwes_snd_closecylinder");
+        } else { /* reload_one, clip_add 3 */
+            PA_ADD_SOUND(t + 16.0f / 30.0f, "smithwes_snd_place_blts");
+            PA_ADD_SOUND(t + 28.0f / 30.0f, "smithwes_snd_pushin_blts");
+            PA_ADD_SOUND(t + 40.0f / 30.0f, "smithwes_snd_closecylinder");
+        }
+    } else {
+        /* reload2 (not-empty Colt/Nambu) drops the final
+           slide-release/bolt-pull framed sound */
+        int n = 4;
+        if (!st.reloadClipEmpty && w.reloadDur2 > 0) n = 3;
+        for (int i = 0; i < n; i++) {
+            const PAReloadSoundDef &s = pa_reloadSounds[st.cur][i];
+            if (s.alias) {
+                PA_ADD_SOUND(st.reloadStart + s.frame / 30.0f, s.alias);
+            }
+        }
+    }
+    #undef PA_ADD_SOUND
+}
+
+/* Cancel any in-progress reload: granted rounds stay granted
+   (retail clip_fill/clip_add already landed), the rest never
+   arrives.  Switch, death, spawn and early-out fire all go
+   through here so reloadDone cannot persist into a respawn. */
+static void PA_CancelReload(PAWeaponState &st, const char *why)
+{
+    if (st.reloadDone) {
+        gi.Printf("PA_Weapon: reload cancelled (%s) granted=%i/%i\n",
+                  why, st.reloadGranted, st.reloadNeed);
+    }
+    st.reloadDone       = 0;
+    st.reloadWeapon     = -1;
+    st.reloadNeed       = 0;
+    st.reloadGranted    = 0;
+    st.reloadSoundCount = 0;
+    st.reloadSoundIdx   = 0;
+}
+
+/* The listen-server local client only: viewmodel bridges
+   (kick/reload/charge cvars) must not be bumped by remote
+   humans or bots.  cgame publishes pa_local_entnum from
+   cg.snap->ps.clientNum (cg_modelanim marker); dedicated
+   servers have no local client at all. */
+static bool PA_IsLocalClient(Entity *owner)
+{
+    if (!owner || G_IsBot(owner->edict)) return false;
+    if (gi.Cvar_Get("dedicated", "0", 0)->integer) return false;
+    return owner->entnum == gi.Cvar_Get("pa_local_entnum", "0", 0)->integer;
+}
+static void PA_BumpLocalSeq(Entity *owner, const char *name)
+{
+    if (!PA_IsLocalClient(owner)) return;
+    cvar_t *seq = gi.Cvar_Get(name, "0", 0);
+    seq->value += 1.0f;
+    seq->integer = (int)seq->value;
+}
+
 static void PA_SelectWeapon(PAWeaponState &st, int idx, const char *why)
 {
     if (idx < 0 || idx >= PA_NUM_WEAPONS || !pa_defs[idx].ok) return;
+    PA_CancelReload(st, "switch");
     st.cur          = idx;
-    st.reloadDone   = 0;
     st.fireMult     = 0;
     st.chargeStart  = 0;
     PA_InitWeaponAmmo(st, idx);
@@ -577,15 +730,17 @@ static void PA_CycleWeapon(PAWeaponState &st, const char *type, int dir)
 
 /* Start a reload if retail rules allow: reserve ammo, clip not
    full, cantpartialreload guns (Garand) only from empty.
-   Duration is the authored arms reload-anim length, published
-   by the renderer for the displayed gun (pa_vm_reload_dur,
-   listen-server bridge like pa_vm_kick_seq); 2.0s fallback for
-   bots/dedicated where no renderer publishes it.  Feedback:
-   reload anim bridge (pa_vm_reload_seq), authored reload sound
-   where the .hag carries one, HUD clip count on completion. */
+   Duration always comes from the pa_weapons table (authored
+   arms reload-anim length / segmented phase sum), for local,
+   remote, bot and dedicated alike -- the old renderer cvar
+   bridge gave everyone else a flat 2.0s.  Ammo grants at the
+   authored clip_fill/clip_add points (PA_TickReload), framed
+   reload sounds play at their frame offsets, and the FP
+   anim bridge is bumped for the local client only. */
 static bool PA_StartReload(PAWeaponState &st, Entity *owner, const char *why)
 {
     const PAWeaponDef &d = pa_defs[st.cur];
+    const paWeaponEntry_t &w = pa_weapons[st.cur];
     if (!d.ok || d.clipsize <= 0 || st.reloadDone) return false;
     if (st.reserve[st.cur] <= 0 || st.clip[st.cur] >= d.clipsize) return false;
     if (d.cantpartial && st.clip[st.cur] > 0) {
@@ -593,30 +748,103 @@ static bool PA_StartReload(PAWeaponState &st, Entity *owner, const char *why)
                   d.name, st.clip[st.cur]);
         return false;
     }
-    float dur = 2.0f;
-    const char *src = "fallback";
-    cvar_t *idx = gi.Cvar_Get("pa_weapon_index", "3", 0);
-    cvar_t *rd  = gi.Cvar_Get("pa_vm_reload_dur", "0", 0);
-    if (idx->integer == st.cur && rd->value > 0.3f && rd->value < 8.0f) {
-        dur = rd->value;
-        src = "arms reload anim";
-    }
+    int need = d.clipsize - st.clip[st.cur];
+    if (need > st.reserve[st.cur]) need = st.reserve[st.cur];
+    bool clipEmpty = st.clip[st.cur] <= 0;
+    float dur = PA_ReloadTotalDur(st.cur, need, clipEmpty);
+    if (dur <= 0.0f) dur = 1.0f; /* grenade/satchel/mine equip */
     PA_StopFireLoop(st, owner, "reload");
-    st.reloadDone   = level.time + dur;
-    st.reloadWeapon = st.cur;
-    st.chargeStart  = 0;
-    if (owner && d.reloadSound[0]) {
-        owner->Sound(d.reloadSound, CHAN_WEAPON, 1.0f, 300.0f);
-    }
-    if (owner && !G_IsBot(owner->edict)) {
-        cvar_t *seq = gi.Cvar_Get("pa_vm_reload_seq", "0", 0);
+    st.reloadStart     = level.time;
+    st.reloadDone      = level.time + dur;
+    st.reloadWeapon    = st.cur;
+    st.reloadNeed      = need;
+    st.reloadGranted   = 0;
+    st.reloadClipEmpty = clipEmpty;
+    st.chargeStart     = 0;
+    PA_BuildReloadSounds(st);
+    if (PA_IsLocalClient(owner)) {
         cvar_t *rdur = gi.Cvar_Get("pa_vm_reload_dur_active", "0", 0);
+        cvar_t *kind = gi.Cvar_Get("pa_vm_reload_kind", "0", 0);
+        cvar_t *needC = gi.Cvar_Get("pa_vm_reload_need", "0", 0);
+        cvar_t *emptyC = gi.Cvar_Get("pa_vm_reload_empty", "0", 0);
         rdur->value = dur; rdur->integer = (int)dur;
-        seq->value += 1.0f; seq->integer = (int)seq->value;
+        kind->value = (float)w.reloadKind; kind->integer = w.reloadKind;
+        needC->value = (float)need; needC->integer = need;
+        emptyC->value = clipEmpty ? 1.0f : 0.0f;
+        emptyC->integer = clipEmpty ? 1 : 0;
+        PA_BumpLocalSeq(owner, "pa_vm_reload_seq");
     }
-    gi.Printf("PA_Weapon: %s reloading (%s) dur=%.2fs [%s] clip=%i reserve=%i\n",
-              d.name, why, dur, src, st.clip[st.cur], st.reserve[st.cur]);
+    gi.Printf("PA_Weapon: %s reloading (%s) dur=%.2fs need=%i clip=%i reserve=%i sounds=%i\n",
+              d.name, why, dur, need, st.clip[st.cur],
+              st.reserve[st.cur], st.reloadSoundCount);
     return true;
+}
+
+/* Tick an in-progress reload: framed sounds, clip_fill /
+   clip_add grants, completion.  Called every think while
+   alive; death/switch/spawn cancel instead (PA_CancelReload),
+   so nothing here can grant into a fresh respawn. */
+static void PA_TickReload(PAWeaponState &st, Entity *owner)
+{
+    if (!st.reloadDone || st.reloadWeapon != st.cur) return;
+    const PAWeaponDef &d = pa_defs[st.cur];
+    const paWeaponEntry_t &w = pa_weapons[st.cur];
+    while (st.reloadSoundIdx < st.reloadSoundCount
+           && level.time >= st.reloadSounds[st.reloadSoundIdx].at) {
+        if (owner) {
+            owner->Sound(st.reloadSounds[st.reloadSoundIdx].alias,
+                         CHAN_WEAPON, 1.0f, 300.0f);
+        }
+        gi.Printf("PA_Weapon: %s reload sound %s at %.2fs\n", d.name,
+                  st.reloadSounds[st.reloadSoundIdx].alias,
+                  st.reloadSounds[st.reloadSoundIdx].at - st.reloadStart);
+        st.reloadSoundIdx++;
+    }
+    /* how many rounds should have been granted by now */
+    int want = 0;
+    if (w.reloadKind == PA_RELOAD_SEGMENTED) {
+        /* clip_add frame inside each single segment: Riot
+           frame 20 at rate 1.5, Springfield sniper frame 25 */
+        float addAt = st.cur == 17 ? 20.0f / 45.0f : 25.0f / 30.0f;
+        for (int i = 0; i < st.reloadNeed; i++) {
+            float at = st.reloadStart + w.reloadDur
+                       + w.reloadSeg * i + addAt;
+            if (level.time >= at) want = i + 1;
+        }
+    } else if (w.reloadKind == PA_RELOAD_REVOLVER) {
+        float addAt = st.reloadStart + w.reloadDur
+                      + (st.reloadNeed > 3 ? 100.0f / 30.0f
+                                           : 35.0f / 30.0f);
+        if (level.time >= addAt) want = st.reloadNeed;
+    } else {
+        float fill = (!st.reloadClipEmpty && w.reloadDur2 > 0)
+                         ? w.reloadFill2 : w.reloadFill;
+        if (fill <= 0.0f) fill = (st.reloadDone - st.reloadStart) * 0.75f;
+        if (level.time >= st.reloadStart + fill) want = st.reloadNeed;
+    }
+    if (want > st.reloadGranted) {
+        int grant = want - st.reloadGranted;
+        if (grant > st.reserve[st.cur]) grant = st.reserve[st.cur];
+        if (grant > 0) {
+            st.clip[st.cur] += grant;
+            st.reserve[st.cur] -= grant;
+            st.reloadGranted += grant;
+            gi.Printf("PA_Weapon: %s reload grant +%i clip=%i reserve=%i\n",
+                      d.name, grant, st.clip[st.cur], st.reserve[st.cur]);
+        } else {
+            st.reloadGranted = want; /* reserve ran dry elsewhere */
+        }
+    }
+    if (level.time >= st.reloadDone) {
+        gi.Printf("PA_Weapon: %s reloaded clip=%i reserve=%i\n",
+                  d.name, st.clip[st.cur], st.reserve[st.cur]);
+        st.reloadDone       = 0;
+        st.reloadWeapon     = -1;
+        st.reloadNeed       = 0;
+        st.reloadGranted    = 0;
+        st.reloadSoundCount = 0;
+        st.reloadSoundIdx   = 0;
+    }
 }
 /* R key (retail bind r "reload"): Player::PlayerReload forwards
    here on PA maps where no Weapon entity exists. */
@@ -3395,7 +3623,11 @@ void Player::InitModel(void)
 
     gi.clearmodel(edict);
 
-    if (g_gametype->integer == GT_SINGLE_PLAYER) {
+    if (g_gametype->integer != GT_SINGLE_PLAYER && PA_IsPacificMap()) {
+        // PA bodies are .hag/Granny drawn from the team marker
+        // below; AA .tik names (german_wehrmacht_soldier etc.)
+        // do not exist in PA data and must not be requested.
+    } else if (g_gametype->integer == GT_SINGLE_PLAYER) {
         setModel("models/player/" + str(g_playermodel->string) + ".tik");
     } else if (dm_team == TEAM_AXIS) {
         size_t len = strlen(client->pers.dm_playergermanmodel);
@@ -3433,7 +3665,7 @@ void Player::InitModel(void)
     //
     // Fallback to a default model if not found
     //
-    if (!edict->tiki) {
+    if (!edict->tiki && !(g_gametype->integer != GT_SINGLE_PLAYER && PA_IsPacificMap())) {
         if (dm_team == TEAM_AXIS) {
             setModel("models/player/german_wehrmacht_soldier.tik");
         } else {
@@ -5253,12 +5485,23 @@ void Player::ClientInactivityTimer(void)
         return;
     }
 
+    // Pacific Assault shell is the main menu: idling there must
+    // never warn, spectate-move or kick (retail shell entry is
+    // frame-driven and has no match running).  Keep the timer
+    // fresh so leaving the shell does not inherit stale idle.
+    if (G_IsShellMap()) {
+        client->lastActiveTime = level.inttime;
+        client->activeWarning  = 0;
+        return;
+    }
+
     if (g_inactivekick->integer && g_inactivekick->integer < 60) {
         gi.cvar_set("g_inactiveKick", "60");
     }
 
-    if (g_inactivespectate->integer && g_inactivespectate->integer < 20) {
-        gi.cvar_set("g_inactiveSpectate", "20");
+    // Retail PA floors g_inactiveSpectate at 15, AA at 20.
+    if (g_inactivespectate->integer && g_inactivespectate->integer < (G_PADataMounted() ? 15 : 20)) {
+        gi.cvar_set("g_inactiveSpectate", G_PADataMounted() ? "15" : "20");
     }
 
     // Fixed in OPM
@@ -5866,7 +6109,7 @@ void Player::Think(void)
            human and bot loadouts stay untouched */
         {
             cvar_t *sel = gi.Cvar_Get("pa_weapon", "", 0);
-            if (sel->string[0] && !G_IsBot(edict)
+            if (sel->string[0] && PA_IsLocalClient(this)
                 && Q_stricmp(sel->string, pw.lastPaWeapon)) {
                 Q_strncpyz(pw.lastPaWeapon, sel->string,
                            sizeof(pw.lastPaWeapon));
@@ -5906,16 +6149,19 @@ void Player::Think(void)
            the authored aimedfov/zoom published in UpdateStats. */
         pw.aiming = (buttons & BUTTON_AIM) != 0 && !pw.reloadDone
                     && (def.aimedFov > 0 || def.zoomFov > 0);
-        if (pw.reloadDone && level.time >= pw.reloadDone
-            && pw.reloadWeapon == pw.cur) {
-            int need = def.clipsize - pw.clip[pw.cur];
-            if (need > pw.reserve[pw.cur]) need = pw.reserve[pw.cur];
-            pw.clip[pw.cur] += need;
-            pw.reserve[pw.cur] -= need;
-            pw.reloadDone = 0;
-            pw.reloadWeapon = -1;
-            gi.Printf("PA_Weapon: %s reloaded clip=%i reserve=%i\n",
-                       def.name, pw.clip[pw.cur], pw.reserve[pw.cur]);
+        PA_TickReload(pw, this);
+        /* Bot tactical reload, mirroring AA BotController::
+           CheckReload + Weapon::CheckReload: partial clip,
+           reserve available, cantpartial guns only from
+           empty, and not within 2s of the last shot.  PA
+           bots have no Weapon entity, so the check lives
+           here instead of playerbot.cpp. */
+        if (G_IsBot(edict) && !pw.reloadDone && !pw.chargeStart
+            && def.clipsize > 0 && pw.clip[pw.cur] < def.clipsize
+            && pw.reserve[pw.cur] > 0
+            && (!def.cantpartial || pw.clip[pw.cur] <= 0)
+            && level.time >= pw.lastShotTime + 2.0f) {
+            PA_StartReload(pw, this, "bot tactical");
         }
         /* grenade/satchel charge-throw + landmine place/defuse */
         bool explosive = !Q_stricmp(def.firetype, "projectile")
@@ -5970,9 +6216,10 @@ void Player::Think(void)
                             pw.clip[pw.cur]--;
                             pw.nextFire = level.time + def.delay;
                             if (pw.reserve[pw.cur] > 0) {
-                                pw.reloadDone = level.time + 1.0f; pw.reloadWeapon = pw.cur;
+                                PA_StartReload(pw, this, "equip");
                             }
                             Sound("landmine_place", CHAN_WEAPON, 1.0f, 300.0f);
+                            PA_BumpLocalSeq(this, "pa_vm_kick_seq");
                             gi.Printf("PA_Explosive: %s placed landmine at "
                                       "(%.0f %.0f %.0f) clip=%i reserve=%i "
                                       "arms in 1.2s\n",
@@ -5981,7 +6228,12 @@ void Player::Think(void)
                                       pw.reserve[pw.cur]);
                         }
                     } else {
-                        gi.Printf("PA_Weapon: %s dry (no ammo)\n", def.name);
+                        if (def.noAmmoSound[0]) {
+                            Sound(def.noAmmoSound, CHAN_WEAPON, 1.0f, 300.0f);
+                        }
+                        pw.nextFire = level.time + 0.3f;
+                        gi.Printf("PA_Weapon: %s dry (no ammo) %s\n",
+                                  def.name, def.noAmmoSound);
                     }
                 } else if (newR && level.time >= pw.nextFire) {
                     /* secondary firetype defuse (bulletrange 120) */
@@ -6016,14 +6268,20 @@ void Player::Think(void)
                     if (pw.clip[pw.cur] > 0) {
                         pw.chargeStart     = level.time;
                         pw.chargeSecondary = newR && !newL;
+                        PA_BumpLocalSeq(this, "pa_vm_charge_seq");
                         gi.Printf("PA_Explosive: %s charging %s%s\n",
                                   client ? client->pers.netname : "?",
                                   def.name,
                                   pw.chargeSecondary ? " (secondary)" : "");
                     } else if (pw.reserve[pw.cur] > 0) {
-                        pw.reloadDone = level.time + 1.0f; pw.reloadWeapon = pw.cur;
+                        PA_StartReload(pw, this, "equip");
                     } else {
-                        gi.Printf("PA_Weapon: %s dry (no ammo)\n", def.name);
+                        if (def.noAmmoSound[0]) {
+                            Sound(def.noAmmoSound, CHAN_WEAPON, 1.0f, 300.0f);
+                        }
+                        pw.nextFire = level.time + 0.3f;
+                        gi.Printf("PA_Weapon: %s dry (no ammo) %s\n",
+                                  def.name, def.noAmmoSound);
                     }
                 }
                 if (pw.chargeStart) {
@@ -6058,17 +6316,12 @@ void Player::Think(void)
                             pw.nextFire  = level.time + 0.8f;
                             pw.fireUntil = level.time + 0.367f;
                             if (pw.reserve[pw.cur] > 0) {
-                                pw.reloadDone = level.time + 1.0f; pw.reloadWeapon = pw.cur;
+                                PA_StartReload(pw, this, "equip");
                             }
                             if (def.sound[0]) {
                                 Sound(def.sound, CHAN_WEAPON, 1.0f, 300.0f);
                             }
-                            if (!G_IsBot(edict)) {
-                                cvar_t *kick = gi.Cvar_Get("pa_vm_kick_seq",
-                                                           "0", 0);
-                                kick->value += 1.0f;
-                                kick->integer = (int)kick->value;
-                            }
+                            PA_BumpLocalSeq(this, "pa_vm_kick_seq");
                             gi.Printf("PA_Explosive: %s %s %s charge=%.2f "
                                       "fraction=%.2f speed=%.0f fuse=%.2f "
                                       "vel=(%.0f %.0f %.0f) clip=%i "
@@ -6082,6 +6335,17 @@ void Player::Think(void)
                     }
                 }
             }
+        }
+        /* Segmented/revolver early-out: a fresh trigger press
+           with a round already granted (or still in the clip)
+           cancels the rest of the reload and fires, like
+           retail shotgun/sniper interrupt. */
+        if (pw.reloadDone && !explosive
+            && pa_weapons[pw.cur].reloadKind != PA_RELOAD_FULL
+            && pw.clip[pw.cur] > 0
+            && (server_new_buttons & BUTTON_ATTACKLEFT)
+            && level.time >= pw.nextFire) {
+            PA_CancelReload(pw, "early-out fire");
         }
         bool wantFire = !explosive
                         && (def.semiauto
@@ -6165,9 +6429,9 @@ void Player::Think(void)
                 }
                 /* recoil bridge: authored entry viewkick params
                    for cgame (cg.viewkick) + magnitude for the
-                   viewmodel.  Local human only -- previously any
-                   bot firing kicked the human's viewmodel. */
-                if (!G_IsBot(edict)) {
+                   viewmodel.  Local client only -- remote humans
+                   (and bots) used to kick the local viewmodel. */
+                if (PA_IsLocalClient(this)) {
                     struct { const char *name; float v; } vk[] = {
                         {"pa_vk_pmin", def.vkPitchMin}, {"pa_vk_pmax", def.vkPitchMax},
                         {"pa_vk_ymin", def.vkYawMin},   {"pa_vk_ymax", def.vkYawMax},
@@ -6181,9 +6445,10 @@ void Player::Think(void)
                         cvar_t *c = gi.Cvar_Get(vk[vi].name, "0", 0);
                         c->value = vk[vi].v; c->integer = (int)vk[vi].v;
                     }
-                    cvar_t *kick = gi.Cvar_Get("pa_vm_kick_seq", "0", 0);
-                    kick->value += 1.0f;
-                    kick->integer = (int)kick->value;
+                    cvar_t *clipC = gi.Cvar_Get("pa_vm_clip", "0", 0);
+                    clipC->value = (float)pw.clip[pw.cur];
+                    clipC->integer = pw.clip[pw.cur];
+                    PA_BumpLocalSeq(this, "pa_vm_kick_seq");
                 }
                 gi.Printf("PA_Weapon: fire %s clip=%i reserve=%i\n",
                            def.name, pw.clip[pw.cur], pw.reserve[pw.cur]);
@@ -6193,7 +6458,16 @@ void Player::Think(void)
             } else if (pw.reserve[pw.cur] > 0) {
                 PA_StartReload(pw, this, "empty click");
             } else {
-                gi.Printf("PA_Weapon: %s dry (no ammo)\n", def.name);
+                /* authored noammosound dry click, throttled so
+                   a held auto trigger does not machine-gun it */
+                if (def.noAmmoSound[0]) {
+                    Sound(def.noAmmoSound, CHAN_WEAPON, 1.0f, 300.0f);
+                }
+                if (pw.nextFire < level.time + 0.3f) {
+                    pw.nextFire = level.time + 0.3f;
+                }
+                gi.Printf("PA_Weapon: %s dry (no ammo) %s\n",
+                          def.name, def.noAmmoSound);
             }
         }
         if (level.time < pw.fireUntil) {
@@ -6203,8 +6477,13 @@ void Player::Think(void)
         }
     } else if (g_gametype->integer != GT_SINGLE_PLAYER && PA_IsPacificMap()) {
         // Dead / spectating / weapon entity took over: a loop
-        // started while alive must not outlive the burst.
-        PA_StopFireLoop(PA_WeapState(entnum), this, "death");
+        // started while alive must not outlive the burst, and
+        // a reload must not grant into the respawn.
+        PAWeaponState &dw = PA_WeapState(entnum);
+        PA_StopFireLoop(dw, this, "death");
+        PA_CancelReload(dw, "death");
+        dw.chargeStart = 0;
+        edict->s.eFlags &= ~EF_PA_FIRING;
     }
 
     if (g_logstats->integer) {
@@ -8920,10 +9199,47 @@ void Player::UpdateStats(void)
             client->ps.stats[STAT_PA_SPREAD] =
                 d.range > 0 ? (int)(cur * 1000.0f / d.range + 0.5f) : 0;
         }
-        /* third-person weapon in hand: skinNum is networked and
-           unused for PA players (no .tik body), so carry the PA
-           weapon index+1 to other clients' body renderer */
-        edict->s.skinNum = pw.cur + 1;
+        /* Third-person body state: skinNum is networked and
+           unused for PA players (no .tik body), so pack weapon
+           index+1 + stance + reloading + aim/charge + reload
+           round count (bg_public.h PA_SKIN_*) for other
+           clients' body renderer.  Stance from the movement
+           position flags; air wins over crouch/prone. */
+        {
+            int stance = PA_STANCE_STAND;
+            if (m_iMovePosFlags & MPF_POSITION_OFFGROUND) {
+                stance = PA_STANCE_AIR;
+            } else if (m_iMovePosFlags & MPF_POSITION_PRONE) {
+                stance = PA_STANCE_PRONE;
+            } else if (m_iMovePosFlags & MPF_POSITION_CROUCHING) {
+                stance = PA_STANCE_CROUCH;
+            }
+            int packed = (pw.cur + 1)
+                         | (stance << PA_SKIN_STANCE_SHIFT);
+            if (pw.reloadDone) {
+                int cnt = pw.reloadNeed;
+                if (cnt > 15) cnt = 15;
+                packed |= PA_SKIN_RELOADING
+                          | (cnt << PA_SKIN_COUNT_SHIFT)
+                          | (pw.reloadClipEmpty
+                                 ? PA_SKIN_RELOAD_EMPTY : 0);
+            }
+            if (pw.aiming || pw.chargeStart) {
+                packed |= PA_SKIN_AIMCHARGE;
+            }
+            edict->s.skinNum = packed;
+        }
+        /* FP viewmodel state for the local client only:
+           clip (idle_empty/fire_last/rechamber) and charge
+           hold (grenade pull / satchel charge anims) */
+        if (PA_IsLocalClient(this)) {
+            cvar_t *clipC = gi.Cvar_Get("pa_vm_clip", "0", 0);
+            cvar_t *chgC  = gi.Cvar_Get("pa_vm_charge_on", "0", 0);
+            clipC->value = (float)pw.clip[pw.cur];
+            clipC->integer = pw.clip[pw.cur];
+            chgC->value = pw.chargeStart ? 1.0f : 0.0f;
+            chgC->integer = pw.chargeStart ? 1 : 0;
+        }
         /* ADS: authored aimedfov (45 rifle/60 smg/70 pistol) or
            sniper zoom (30) while +playeraim held; cgame eases
            FOV to it and renderer blends to aim_idle pose.
@@ -10044,6 +10360,10 @@ nationality_t GetPlayerTeamType(const char *name)
 //  from the other team
 nationality_t GetPlayerAxisTeamType(const char *name)
 {
+    if (G_PADataMounted()) {
+        // PA axis side is not the AA German roster.
+        return NA_NONE;
+    }
     if (g_target_game < target_game_e::TG_MOHTA) {
         // Only american and german are supported on older versions of the game
         return NA_GERMAN;
@@ -10329,6 +10649,8 @@ void Player::EquipWeapons()
            default Garand.  The .tik giveItem path below has
            no PA weapons to give. */
         PAWeaponState &st = PA_WeapState(entnum);
+        PA_CancelReload(st, "spawn");
+        st.chargeStart = 0;
         if (st.selDone && st.selWeapon >= 0) {
             PA_ApplySelection(entnum, "spawn");
             gi.Printf("PA_Select: %s spawn class=%s weapon=%s team=%i\n",
@@ -10336,6 +10658,10 @@ void Player::EquipWeapons()
                       st.selClass >= 0 ? pa_classNames[st.selClass] : "infantry",
                       pa_defs[st.selWeapon].name, (int)GetTeam());
         }
+        // PA loadout done (or default Garand state stands): the
+        // AA .tik giveItem table below has no PA weapons and
+        // must not run on a Pacific map.
+        return;
     }
 
     // Fixed in OPM
@@ -10966,6 +11292,16 @@ void Player::Join_DM_Team(Event *ev)
         //
         // don't switch if on same team
         //
+        if (PA_SelectFlow() && !G_IsBot(edict)) {
+            /* Retail PA select flow: re-picking your own side in
+               the team menu still opens the class/weapon menu
+               (Esc -> Select Team -> same side was a dead end).
+               The pending selection is kept; Start re-applies
+               it, alive or spectating. */
+            gi.Printf("PA_Select: %s re-picked %s, class select\n",
+                      client->pers.netname, team == TEAM_AXIS ? "axis" : "allies");
+            UserSelectWeapon(true);
+        }
         return;
     }
 
@@ -11250,7 +11586,7 @@ void Player::CallVote(Event *ev)
     str arg2;
     int numVoters;
 
-    if (g_gametype->integer == GT_SINGLE_PLAYER) {
+    if (g_gametype->integer == GT_SINGLE_PLAYER || G_IsShellMap()) {
         return;
     }
 
@@ -11375,7 +11711,10 @@ void Player::CallVote(Event *ev)
 
             // get the gametype number
             gametypeNum = atoi(arg2.c_str());
-            if (gametypeNum <= GT_SINGLE_PLAYER || gametypeNum >= GT_MAX_GAME_TYPE) {
+            // PA has FFA / Team / Invasion (slot 6) only; the AA
+            // round/objective/TOW slots 3-5 do not exist there.
+            if (gametypeNum <= GT_SINGLE_PLAYER || gametypeNum >= GT_MAX_GAME_TYPE
+                || (G_PADataMounted() && gametypeNum >= GT_TEAM_ROUNDS && gametypeNum <= GT_TOW)) {
                 HUDPrint(va("%s\n", gi.LV_ConvertString("Invalid gametype for a vote.")));
                 return;
             }
@@ -11399,7 +11738,7 @@ void Player::CallVote(Event *ev)
                 level.m_voteName = "Game Type Tug of War";
                 break;
             case GT_LIBERATION:
-                level.m_voteName = "Game Type Liberation";
+                level.m_voteName = G_PADataMounted() ? "Game Type Invasion" : "Game Type Liberation";
                 break;
             default:
                 HUDPrint(va("%s %s %d\n", gi.LV_ConvertString("Game Type"), arg1.c_str(), gametypeNum));
@@ -11576,6 +11915,10 @@ void Player::CallVote(Event *ev)
 void Player::Vote(Event *ev)
 {
     str arg1;
+
+    if (G_IsShellMap()) {
+        return;
+    }
 
     if (level.m_voteTime == 0.0f) {
         HUDPrint(gi.LV_ConvertString("No vote in progress."));

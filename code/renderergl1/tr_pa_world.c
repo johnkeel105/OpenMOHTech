@@ -119,6 +119,16 @@ typedef struct {
 	float deep[3], shallow[3], transp, waveDir[2];
 	int type;
 	char mat[64];
+	/* reflective_water family (Bataan_Ocean, water_type 32):
+	   authored diffuse/env/falloff/mask stages + uv tiling/
+	   speed consts, wave amplitude 0 = flat.  Rendered as a
+	   flat authored-texture plane; no FFT waves, foam contour
+	   or invented glint (those belong to ocean/river). */
+	qboolean reflective;
+	char diffuseTex[256], envTex[256], falloffTex[256],
+		maskTex[256];
+	float uvTiling[4], uvSpeed[4], uvTiling2[2], uvSpeed2[2];
+	float waveAngle, waveAmp;
 } paWaterVol_t;
 static paWaterVol_t pa_vols[PA_MAX_WATER_VOLS];
 static int pa_numVols;
@@ -296,6 +306,39 @@ static image_t *PA_FindTex( const char *ref ) {
 	return NULL;
 }
 
+/* Authored surf/shore foam strip, by material identity, not a
+   "_surf" substring (that also matched e.g. *_surface parts and
+   missed Bataan's strip entirely): material name ending _Shore
+   (Model_LOD_0_Bataan_Shore, shoresurf diffuse) or _Surf
+   (Shell_Start_Surf), shoresurf diffuse, or the ocean_shore
+   metamaterial from the external .xmat. */
+static qboolean PA_IsSurfMaterial( const paGr2Mesh_t *mesh ) {
+	const char *mn = mesh->materialName;
+	int len = (int)strlen( mn );
+	if ( !Q_stricmp( mesh->metamaterial, "ocean_shore" ) ) {
+		return qtrue;
+	}
+	if ( Q_stristr( mesh->diffuseTex, "shoresurf" ) ) {
+		return qtrue;
+	}
+	if ( len > 6 && !Q_stricmp( mn + len - 6, "_shore" ) ) {
+		return qtrue;
+	}
+	if ( len > 5 && !Q_stricmp( mn + len - 5, "_surf" ) ) {
+		return qtrue;
+	}
+	/* mesh-name fallback for bindings whose material name is a
+	   generic lambert/Default: Model_LOD_0_<X>_Shore/_Surf */
+	len = (int)strlen( mesh->name );
+	if ( len > 6 && !Q_stricmp( mesh->name + len - 6, "_shore" ) ) {
+		return qtrue;
+	}
+	if ( len > 5 && !Q_stricmp( mesh->name + len - 5, "_surf" ) ) {
+		return qtrue;
+	}
+	return qfalse;
+}
+
 static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 	char key[512];
 	int i;
@@ -330,7 +373,7 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 	if ( !diffuse && !lightmap ) {
 		pa_matFlat++;
 		shader = pa_flatShader;
-	} else if ( diffuse && Q_stristr( mesh->diffuseTex, "_surf" ) ) {
+	} else if ( diffuse && PA_IsSurfMaterial( mesh ) ) {
 		/* Surf foam: embedded material is metallic_lit_20 with
 		   alpha_blend 1, but the external ocean_shore .xmat for
 		   the same model carries the animation constants
@@ -404,9 +447,10 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 			mesh->uvRotateSpeed, mesh->throb );
 		pa_matAssigned++;
 	}
-	ri.Printf( PRINT_ALL, "PA_Mat: %s meta=%s diffuse=%s lightmap=%s "
-		"env=%s specular=%g blend=%i atest=%i cull=%i\n",
-		mesh->name, mesh->metamaterial, mesh->diffuseTex,
+	ri.Printf( PRINT_ALL, "PA_Mat: %s matname=%s meta=%s diffuse=%s "
+		"lightmap=%s env=%s specular=%g blend=%i atest=%i cull=%i\n",
+		mesh->name, mesh->materialName, mesh->metamaterial,
+		mesh->diffuseTex,
 		mesh->lightmapTex, mesh->envTex, mesh->specular,
 		mesh->alphaBlend, mesh->alphaTest, mesh->cullMode );
 	if ( pa_numMatShaders < PA_MAX_MAT_SHADERS ) {
@@ -512,7 +556,8 @@ static void PA_TransformPoint( const float m[16], const float *in,
 
 static qboolean PA_ShadowSkip( const char *model ) {
 	static const char *skip[] = {
-		"_surf", "sky", "palm", "corona", "glow",
+		"_surf", "_shore", "shoresurf", "sky", "palm",
+		"corona", "glow",
 		"tree", "bush", "grass", "bamboo", "plant", "fern",
 		"leaf", "leaves", "vine", NULL
 	};
@@ -1342,6 +1387,71 @@ static qboolean PA_MeshFiltered( const char *name, int *isCol, int *isLod ) {
 	return qfalse;
 }
 
+/* Destroyed-state meshes (destroyed_LOD_0_*) ship in the same
+   .gr2 as the intact Model_LOD_0_* set; retail swaps them in on
+   destruction (Morpheus/script state we do not run), so baking
+   both z-fights intact + wreck.  Skip destroyed_* only when an
+   intact Model_* sibling exists in the same model: a
+   destroyed-only model is an authored wreck and stays. */
+static qboolean PA_MeshDestroyedState( const paGr2Model_t *model,
+		const paGr2Mesh_t *mesh ) {
+	int i;
+	if ( Q_stricmpn( mesh->name, "destroyed_", 10 ) ) {
+		return qfalse;
+	}
+	for ( i = 0; i < model->numMeshes; i++ ) {
+		if ( !Q_stricmpn( model->meshes[i].name, "Model_", 6 ) ) {
+			return qtrue;
+		}
+	}
+	return qfalse;
+}
+
+/* Co-located destroyed prefab: Airfield places fuel_truck_des
+   at the exact spot of an intact fuel_truck (the swap-in wreck)
+   as well as sole _des trucks that are authored wrecks.  Skip
+   a *_des instance only when the intact same-stem model is
+   placed at (nearly) the same spot. */
+static qboolean PA_DestroyedPrefabColocated(
+		const paWldInstance_t *instances, int num, int idx ) {
+	const paWldInstance_t *inst = &instances[idx];
+	char intact[PA_WLD_MAX_MODEL];
+	int len = (int)strlen( inst->model ), j;
+	float cx, cy, cz;
+	if ( len < 9 || Q_stricmp( inst->model + len - 8, "_des.gr2" ) ) {
+		return qfalse;
+	}
+	Com_sprintf( intact, sizeof( intact ), "%.*s.gr2",
+		len - 8, inst->model );
+	cx = 0.5f * ( inst->worldMin[0] + inst->worldMax[0] );
+	cy = 0.5f * ( inst->worldMin[1] + inst->worldMax[1] );
+	cz = 0.5f * ( inst->worldMin[2] + inst->worldMax[2] );
+	if ( !inst->worldMin[0] && !inst->worldMax[0] ) {
+		cx = inst->origin[0]; cy = inst->origin[1];
+		cz = inst->origin[2];
+	}
+	for ( j = 0; j < num; j++ ) {
+		const paWldInstance_t *o = &instances[j];
+		float ox, oy, oz;
+		if ( j == idx || Q_stricmp( o->model, intact ) ) {
+			continue;
+		}
+		ox = 0.5f * ( o->worldMin[0] + o->worldMax[0] );
+		oy = 0.5f * ( o->worldMin[1] + o->worldMax[1] );
+		oz = 0.5f * ( o->worldMin[2] + o->worldMax[2] );
+		if ( !o->worldMin[0] && !o->worldMax[0] ) {
+			ox = o->origin[0]; oy = o->origin[1];
+			oz = o->origin[2];
+		}
+		if ( fabsf( ox - cx ) < 128.0f &&
+		     fabsf( oy - cy ) < 128.0f &&
+		     fabsf( oz - cz ) < 128.0f ) {
+			return qtrue;
+		}
+	}
+	return qfalse;
+}
+
 static void PA_ModelTint( const char *model, byte color[4] ) {
 	unsigned int hash = 2166136261u;
 	const char *p;
@@ -1726,11 +1836,36 @@ static float PA_RdF( const byte *d, int off ) {
 	memcpy( &f, &u, 4 ); return f;
 }
 
-static image_t *pa_insetImg[2];
+static image_t *pa_insetImg[3];
 static shader_t *pa_hillShader; /* terrain/<map>.dds hillshade */
 static int pa_hillPatches;
-static shader_t *pa_insetShader[2];
-static float pa_insetExt[2][4];
+static shader_t *pa_insetShader[3];
+static float pa_insetExt[3][4];
+static char pa_insetRef[3][MAX_QPATH];
+
+/* Which inset multiplies this patch: highest-numbered inset
+   whose extents contain the patch centre (i1 base, i2/i3 detail
+   insets), else i1.  An inset with zero/degenerate extents
+   (Bataan i3) is never selected.  -1 = no usable inset. */
+static int PA_PickInset( float cx, float cy ) {
+	int k, pick = -1;
+	for ( k = 0; k < 3; k++ ) {
+		if ( !pa_insetShader[k] ||
+		     pa_insetExt[k][2] <= pa_insetExt[k][0] ||
+		     pa_insetExt[k][3] <= pa_insetExt[k][1] ) {
+			continue;
+		}
+		if ( k == 0 ) {
+			pick = 0;
+		} else if ( cx >= pa_insetExt[k][0] &&
+			    cx <= pa_insetExt[k][2] &&
+			    cy >= pa_insetExt[k][1] &&
+			    cy <= pa_insetExt[k][3] ) {
+			pick = k;
+		}
+	}
+	return pick;
+}
 static int pa_insetPatches;
 static int pa_patchInsetK;
 static qboolean pa_patchHasInset;
@@ -1808,7 +1943,7 @@ static qboolean PA_BakeTerrain( void ) {
 		int k;
 		Q_strncpyz( base, terName, sizeof( base ) );
 		{ char *dot = strrchr( base, '.' ); if ( dot ) *dot = '\0'; }
-		for ( k = 0; k < 2; k++ ) {
+		for ( k = 0; k < 3; k++ ) {
 			char sname[64];
 			/* worldspawn names the insets (shell_tara_i1,
 			   shell_guad_i2 -- not derivable from the
@@ -1833,6 +1968,23 @@ static qboolean PA_BakeTerrain( void ) {
 								memcpy( val, hit + 1,
 									end - hit - 1 );
 								val[end - hit - 1] = '\0';
+								/* MP worldspawn ships
+								   backslash paths
+								   (terrain\<map>_i1):
+								   without this the
+								   '/' test below
+								   prepends terrain/
+								   again and the inset
+								   misses (Corregidor/
+								   Bougainville/Bataan) */
+								{
+									int bi;
+									for ( bi = 0; val[bi]; bi++ ) {
+										if ( val[bi] == '\\' ) {
+											val[bi] = '/';
+										}
+									}
+								}
 								dot = strrchr( val, '.' );
 								if ( dot ) *dot = '\0';
 								if ( strchr( val, '/' ) ) {
@@ -1853,6 +2005,8 @@ static qboolean PA_BakeTerrain( void ) {
 				Com_sprintf( ref, sizeof( ref ),
 					"terrain/%s_i%i.dds", base, k + 1 );
 			}
+			Q_strncpyz( pa_insetRef[k], ref,
+				sizeof( pa_insetRef[k] ) );
 			pa_insetImg[k] = PA_FindTex( ref );
 			Com_sprintf( sname, sizeof( sname ), "<pa_ter_inset%i>", k + 1 );
 			pa_insetShader[k] = pa_insetImg[k] ?
@@ -1861,9 +2015,11 @@ static qboolean PA_BakeTerrain( void ) {
 			pa_insetExt[k][1] = gl->insetExtents[k][1];
 			pa_insetExt[k][2] = gl->insetExtents[k][2];
 			pa_insetExt[k][3] = gl->insetExtents[k][3];
-			ri.Printf( PRINT_ALL, "PA_Terrain: inset%i %s %s extents "
-				"(%.0f %.0f)-(%.0f %.0f)\n", k + 1, ref,
+			ri.Printf( PRINT_ALL, "PA_Terrain: inset%i %s %s %ix%i "
+				"extents (%.0f %.0f)-(%.0f %.0f)\n", k + 1, ref,
 				pa_insetImg[k] ? "ok" : "MISSING",
+				pa_insetImg[k] ? pa_insetImg[k]->width : 0,
+				pa_insetImg[k] ? pa_insetImg[k]->height : 0,
 				pa_insetExt[k][0], pa_insetExt[k][1],
 				pa_insetExt[k][2], pa_insetExt[k][3] );
 		}
@@ -1874,7 +2030,12 @@ static qboolean PA_BakeTerrain( void ) {
 	   terrain shaders sample it as the light stage (2x shadow
 	   variants); GL1: decode, normalize by median so flat = 1.0
 	   (camp unchanged), multiply pass over patches.  Insets
-	   carry object shadows; this carries terrain self-shadow. */
+	   carry object shadows; this carries terrain self-shadow.
+	   Gate: on MP maps terrain/<map>.dds IS terrain_lightmap_1
+	   (Bataan: 512px, median 0, 62% near-black) -- multiplying
+	   it again over the inset pass made the black peaks.  Only
+	   a true shell-style hillshade (>=2048, median >= 50, not
+	   the same file as a loaded inset) gets the extra pass. */
 	pa_hillShader = NULL;
 	pa_hillPatches = 0;
 	if ( !r_pa_shadows || r_pa_shadows->integer ) {
@@ -1896,7 +2057,13 @@ static qboolean PA_BakeTerrain( void ) {
 		}
 		if ( pic && w > 0 ) {
 			int hist[256] = { 0 };
-			int px, med = 104, acc = 0;
+			int px, med = 104, acc = 0, k, sameAsInset = 0;
+			for ( k = 0; k < 3; k++ ) {
+				if ( pa_insetImg[k] &&
+				     !Q_stricmp( ref, pa_insetRef[k] ) ) {
+					sameAsInset = k + 1;
+				}
+			}
 			float scale;
 			image_t *img;
 			char iname[MAX_QPATH];
@@ -1917,6 +2084,19 @@ static qboolean PA_BakeTerrain( void ) {
 				acc += hist[px];
 				if ( acc >= w * h / 2 ) { med = px; break; }
 			}
+			if ( sameAsInset || w < 2048 || h < 2048 ||
+			     med < 50 ) {
+				ri.Printf( PRINT_ALL,
+					"PA_Terrain: hillshade %s %ix%i "
+					"median %i GATED OFF (%s)\n",
+					ref, w, h, med,
+					sameAsInset ?
+					"same file as inset lightmap" :
+					"not a shell-style hillshade" );
+				ri.Free( pic );
+				pic = NULL;
+			}
+			if ( pic ) {
 			if ( med < 16 ) med = 16;
 			scale = 255.0f / med;
 			/* night maps (makin median 16) would amplify
@@ -1943,6 +2123,7 @@ static qboolean PA_BakeTerrain( void ) {
 			ri.Printf( PRINT_ALL, "PA_Terrain: hillshade %s "
 				"%ix%i median %i scale %.2f\n",
 				ref, w, h, med, scale );
+			}
 		} else {
 			ri.Printf( PRINT_ALL,
 				"PA_Terrain: hillshade %s MISSING\n", ref );
@@ -2021,15 +2202,8 @@ static qboolean PA_BakeTerrain( void ) {
 				pcy += mins[1] + PA_RdF( vertp + pv * 36, 4 ) * scale[1];
 			}
 			pcx /= 289; pcy /= 289;
-			pa_patchInsetK = 0;
-			if ( pa_insetShader[1] &&
-				 pcx >= pa_insetExt[1][0] && pcx <= pa_insetExt[1][2] &&
-				 pcy >= pa_insetExt[1][1] && pcy <= pa_insetExt[1][3] ) {
-				pa_patchInsetK = 1;
-			}
-			pa_patchHasInset = pa_insetShader[pa_patchInsetK] &&
-				pa_insetExt[pa_patchInsetK][2] > pa_insetExt[pa_patchInsetK][0] &&
-				pa_insetExt[pa_patchInsetK][3] > pa_insetExt[pa_patchInsetK][1];
+			pa_patchInsetK = PA_PickInset( pcx, pcy );
+			pa_patchHasInset = pa_patchInsetK >= 0;
 		}
 		for ( pass = 0; pass < 4; pass++ ) {
 			int ti = layers[pass], v;
@@ -2061,7 +2235,12 @@ static qboolean PA_BakeTerrain( void ) {
 			for ( v = 0; v < 289; v++ ) {
 				const byte *vp = vertp + v * 36;
 				drawVert_t *dv = &surf->verts[v];
-				float tile = texTile[ti] > 0 ? 102.4f / texTile[ti] : 1.0f;
+				/* 102.4 was 10*scale[0] for shells only
+				   (scale 10.24); Bataan scale 2 tiled
+				   5x too dense (repeat 4.3-6.8u instead
+				   of texTile 22-35u) */
+				float tile = texTile[ti] > 0 ?
+					10.0f * scale[0] / texTile[ti] : 1.0f;
 				int a;
 				memset( dv, 0, sizeof( *dv ) );
 				for ( a = 0; a < 3; a++ ) {
@@ -2105,24 +2284,18 @@ static qboolean PA_BakeTerrain( void ) {
 			VectorCopy( bs->center, surf->localOrigin );
 			surf->radius = bs->radius;
 		}
-		/* inset lightmap multiply pass (i2 if patch centre in
-		   its extents, else i1) */
+		/* inset lightmap multiply pass (highest inset whose
+		   extents contain the patch centre, else i1) */
 		{
 			float cx = 0, cy = 0;
-			int k = 0, v;
+			int k, v;
 			for ( v = 0; v < 289; v++ ) {
 				cx += mins[0] + PA_RdF( vertp + v * 36, 0 ) * scale[0];
 				cy += mins[1] + PA_RdF( vertp + v * 36, 4 ) * scale[1];
 			}
 			cx /= 289; cy /= 289;
-			if ( pa_insetShader[1] &&
-				 cx >= pa_insetExt[1][0] && cx <= pa_insetExt[1][2] &&
-				 cy >= pa_insetExt[1][1] && cy <= pa_insetExt[1][3] ) {
-				k = 1;
-			}
-			if ( pa_insetShader[k] &&
-				 pa_insetExt[k][2] > pa_insetExt[k][0] &&
-				 pa_insetExt[k][3] > pa_insetExt[k][1] ) {
+			k = PA_PickInset( cx, cy );
+			if ( k >= 0 ) {
 				srfTriangles_t *surf; paBakedSurf_t *bs;
 				PA_GrowSurfs();
 				bs = &pa_surfs[pa_numSurfs++];
@@ -2151,7 +2324,9 @@ static qboolean PA_BakeTerrain( void ) {
 						dv->xyz[a] = mins[a] +
 							PA_RdF( vp, a * 4 ) * scale[a];
 					}
-					dv->xyz[2] += 1.0f; /* avoid z-fight w/ base */
+					/* coplanar with base: mode 4 is
+					   LEQUAL/no-write now; the old
+					   z+1 + GL_EQUAL failed close-up */
 					dv->normal[2] = 1.0f;
 					dv->st[0] = ( dv->xyz[0] - pa_insetExt[k][0] ) /
 						( pa_insetExt[k][2] - pa_insetExt[k][0] );
@@ -2300,9 +2475,27 @@ static srfTriangles_t *PA_WaterGridSurf( float x0, float x1,
 			memset( dv, 0, sizeof( *dv ) );
 			dv->xyz[0] = wx; dv->xyz[1] = wy; dv->xyz[2] = z;
 			dv->normal[2] = 1.0f;
-			dv->st[0] = wx / 384.0f;
-			dv->st[1] = wy / 384.0f;
-			if ( nearGrid && pa_waterBase ) {
+			if ( vol->reflective ) {
+				/* authored uv tiling over the volume:
+				   Bataan_Ocean uv tiling (35 37 45 45),
+				   diffuse takes the first pair */
+				dv->st[0] = ( wx - vol->x0 ) /
+					( vol->x1 - vol->x0 ) *
+					vol->uvTiling[0];
+				dv->st[1] = ( wy - vol->y0 ) /
+					( vol->y1 - vol->y0 ) *
+					vol->uvTiling[1];
+			} else {
+				dv->st[0] = wx / 384.0f;
+				dv->st[1] = wy / 384.0f;
+			}
+			if ( vol->reflective ) {
+				/* authored murky diffuse carries the
+				   colour; vertex stays graded white */
+				float col[3] = { 1.0f, 1.0f, 1.0f };
+				PA_GradedRGB( col, dv->color );
+				dv->color[3] = 255;
+			} else if ( nearGrid && pa_waterBase ) {
 				qboolean valid;
 				float th = PA_TerrainHeightAt( wx, wy,
 					&valid );
@@ -2616,6 +2809,16 @@ static void PA_WaterVolMaterial( paWaterVol_t *vol,
 	vol->shallow[0] = vol->shallow[1] = vol->shallow[2] = 0.0f;
 	vol->transp = 1.0f;
 	vol->waveDir[0] = 1.0f; vol->waveDir[1] = 0.0f;
+	vol->reflective = qfalse;
+	vol->diffuseTex[0] = vol->envTex[0] = '\0';
+	vol->falloffTex[0] = vol->maskTex[0] = '\0';
+	vol->uvTiling[0] = vol->uvTiling[1] = 20.0f;
+	vol->uvTiling[2] = vol->uvTiling[3] = 20.0f;
+	vol->uvSpeed[0] = vol->uvSpeed[1] = 0.0f;
+	vol->uvSpeed[2] = vol->uvSpeed[3] = 0.0f;
+	vol->uvTiling2[0] = vol->uvTiling2[1] = 0.0f;
+	vol->uvSpeed2[0] = vol->uvSpeed2[1] = 0.0f;
+	vol->waveAngle = 0.0f; vol->waveAmp = 0.0f;
 	Q_strncpyz( vol->mat, matName, sizeof( vol->mat ) );
 	if ( !matName[0] ) return;
 	def = PA_XMat_Load( matName );
@@ -2623,6 +2826,85 @@ static void PA_WaterVolMaterial( paWaterVol_t *vol,
 		ri.Printf( PRINT_ALL,
 			"PA_World: water xmat %s MISSING, defaults\n",
 			matName );
+		return;
+	}
+	if ( !Q_stricmp( def->metamaterial, "reflective_water" ) ||
+	     vol->type == 32 ) {
+		/* Bataan_Ocean: reflective_water, murky diffuse /
+		   environment env / muddy falloff / reflective mask,
+		   uv tiling (35 37 45 45), uv speed
+		   (.025 .025 .012 .015), tiling/speed2 (25 30 .05 .05),
+		   angle 90, wave_amplitude 0.  No Deep/Shallow consts:
+		   the old code fell back to shell-ocean teal + invented
+		   foam/glint.  Flat authored plane instead. */
+		int si;
+		vol->reflective = qtrue;
+		Q_strncpyz( vol->diffuseTex, def->diffuse,
+			sizeof( vol->diffuseTex ) );
+		Q_strncpyz( vol->envTex, def->env,
+			sizeof( vol->envTex ) );
+		Q_strncpyz( vol->maskTex, def->mask,
+			sizeof( vol->maskTex ) );
+		for ( si = 0; si < def->numStages; si++ ) {
+			if ( def->stages[si].stageId == 3 ) {
+				Q_strncpyz( vol->falloffTex,
+					def->stages[si].texture,
+					sizeof( vol->falloffTex ) );
+			}
+		}
+		cst = PA_XMat_FindConst( def, "uv tiling / speed 2" );
+		if ( cst ) {
+			vol->uvTiling2[0] = cst->vector[0];
+			vol->uvTiling2[1] = cst->vector[1];
+			vol->uvSpeed2[0] = cst->vector[2];
+			vol->uvSpeed2[1] = cst->vector[3];
+		}
+		/* exact: substring search would also match
+		   "uv tiling / speed 2" */
+		cst = NULL;
+		for ( si = 0; si < def->numConsts; si++ ) {
+			if ( !Q_stricmp( def->consts[si].description,
+					"uv tiling" ) ) {
+				cst = &def->consts[si];
+			}
+		}
+		if ( cst && cst->vector[0] > 0.0f ) {
+			for ( ch = 0; ch < 4; ch++ ) {
+				vol->uvTiling[ch] = cst->vector[ch];
+			}
+		}
+		cst = PA_XMat_FindConst( def, "uv speed" );
+		if ( cst ) {
+			for ( ch = 0; ch < 4; ch++ ) {
+				vol->uvSpeed[ch] = cst->vector[ch];
+			}
+		}
+		cst = PA_XMat_FindConst( def, "wave_amplitude" );
+		if ( cst ) {
+			vol->waveAngle = cst->vector[0];
+			vol->waveAmp = cst->vector[2];
+			{
+				float a = vol->waveAngle *
+					(float)M_PI / 180.0f;
+				vol->waveDir[0] = -cosf( a );
+				vol->waveDir[1] = -sinf( a );
+			}
+		}
+		ri.Printf( PRINT_ALL,
+			"PA_World: water xmat %s REFLECTIVE meta=%s "
+			"diffuse=%s env=%s falloff=%s mask=%s "
+			"uvTiling %.0f %.0f %.0f %.0f uvSpeed "
+			"%.3f %.3f %.3f %.3f tiling2 %.0f %.0f "
+			"speed2 %.3f %.3f angle %.0f amp %g\n",
+			matName, def->metamaterial, vol->diffuseTex,
+			vol->envTex, vol->falloffTex, vol->maskTex,
+			vol->uvTiling[0], vol->uvTiling[1],
+			vol->uvTiling[2], vol->uvTiling[3],
+			vol->uvSpeed[0], vol->uvSpeed[1],
+			vol->uvSpeed[2], vol->uvSpeed[3],
+			vol->uvTiling2[0], vol->uvTiling2[1],
+			vol->uvSpeed2[0], vol->uvSpeed2[1],
+			vol->waveAngle, vol->waveAmp );
 		return;
 	}
 	cst = PA_XMat_FindConst( def, "Deep Color" );
@@ -2707,6 +2989,40 @@ static void PA_BakeWater( const paWldInstance_t *instances, int num ) {
 			if ( a2 > area ) bigger++;
 		}
 		nearGrid = bigger < 4;
+		if ( vol->reflective ) {
+			/* Flat authored plane (wave_amplitude 0):
+			   murky diffuse scrolled at the authored uv
+			   speed + fresnel env stage.  No waves2
+			   detail, no near-grid vertex waves, no
+			   glint, no foam contour -- suppressing the
+			   invented ocean presentation for this
+			   family; ocean/river volumes unchanged.
+			   Falloff/mask stages are fresnel LUT /
+			   reflection mask in retail; GL1 env stage
+			   (ONE_MINUS_DOT) is the falloff stand-in. */
+			image_t *diff = vol->diffuseTex[0] ?
+				PA_FindTex( vol->diffuseTex ) : NULL;
+			image_t *env = vol->envTex[0] ?
+				PA_FindTex( vol->envTex ) : NULL;
+			char sname[64];
+			Com_sprintf( sname, sizeof( sname ),
+				"<pa_reflwater_%i>", vi );
+			PA_WaterGridSurf( vol->x0, vol->x1, vol->y0,
+				vol->y1, vol->z, 8, 8,
+				R_PA_CreateMaterialShader( sname, diff,
+					NULL, env, qfalse, qfalse,
+					qfalse, 3, env ? 0.35f : 0.0f,
+					vol->uvSpeed[0], vol->uvSpeed[1],
+					0.0f, qfalse ),
+				qfalse, 0, vol );
+			ri.Printf( PRINT_ALL,
+				"PA_World: reflective water %s flat "
+				"plane z=%.0f diffuse %s env %s\n",
+				vol->mat, vol->z,
+				diff ? "ok" : "MISSING",
+				env ? "ok" : "MISSING" );
+			continue;
+		}
 		PA_WaterGridSurf( vol->x0, vol->x1, vol->y0, vol->y1,
 			vol->z, 24, 24,
 			R_PA_CreateLayerShader( "<pa_water>", NULL, 3 ),
@@ -3047,11 +3363,143 @@ static int PA_BakeMeshGroups( const paWldInstance_t *inst,
 	float m[16];
 	int chunks = 0, gi;
 	memcpy( m, mIn, sizeof( m ) );
+	if ( fabsf( mesh->mins[0] ) > 2048.0f ||
+	     fabsf( mesh->mins[1] ) > 2048.0f ) {
+		ri.Printf( PRINT_DEVELOPER,
+			"PA_World: far-centre mesh %s bounds "
+			"(%.0f %.0f %.0f)-(%.0f %.0f %.0f) instT "
+			"(%.0f %.0f %.0f) instOrigin (%.0f %.0f %.0f)\n",
+			mesh->name, mesh->mins[0], mesh->mins[1],
+			mesh->mins[2], mesh->maxs[0], mesh->maxs[1],
+			mesh->maxs[2], mIn[12], mIn[13], mIn[14],
+			inst ? inst->origin[0] : 0.0f,
+			inst ? inst->origin[1] : 0.0f,
+			inst ? inst->origin[2] : 0.0f );
+	}
 	if ( !r_pa_initialplacement || r_pa_initialplacement->integer ) {
 		float ip[12];
 		if ( PA_Gr2_MeshPlacementMatrix( model, mesh, ip ) ) {
 			float ip16[16], out[16];
 			int r, c, k;
+			/* World-authored verts: Bataan beach_3 verts
+			   already sit at world coords (bounds centre
+			   ~(-2367,-5749,970)) and the Model
+			   InitialPlacement translation is that same
+			   spot, so composing placement on top
+			   double-counted it and the shore strip
+			   baked ~10k off-map.  When the mesh bounds
+			   centre ~= placement translation (and that
+			   translation is far from the origin, so
+			   ordinary part offsets never qualify),
+			   apply the placement INVERSE instead: verts
+			   become local, instance matrix places them. */
+			{
+				float ctr[3], d[3], dist, tmag, rad;
+				for ( k = 0; k < 3; k++ ) {
+					ctr[k] = 0.5f * ( mesh->mins[k] +
+						mesh->maxs[k] );
+				}
+				d[0] = ctr[0] - ip[3];
+				d[1] = ctr[1] - ip[7];
+				d[2] = ctr[2] - ip[11];
+				/* XY only: placement z is 0 on the
+				   beach (verts carry authored height
+				   z=970), centre XY matches ipT XY
+				   within 116u */
+				dist = sqrtf( d[0]*d[0] + d[1]*d[1] );
+				tmag = sqrtf( ip[3]*ip[3] + ip[7]*ip[7] );
+				rad = 0.5f * sqrtf(
+					( mesh->maxs[0] - mesh->mins[0] ) *
+					( mesh->maxs[0] - mesh->mins[0] ) +
+					( mesh->maxs[1] - mesh->mins[1] ) *
+					( mesh->maxs[1] - mesh->mins[1] ) +
+					( mesh->maxs[2] - mesh->mins[2] ) *
+					( mesh->maxs[2] - mesh->mins[2] ) );
+				if ( tmag > 1024.0f ) {
+					ri.Printf( PRINT_DEVELOPER,
+						"PA_World: placement candidate "
+						"%s centre (%.0f %.0f %.0f) ipT "
+						"(%.0f %.0f %.0f) dist %.0f rad "
+						"%.0f instT (%.0f %.0f %.0f)\n",
+						mesh->name, ctr[0], ctr[1],
+						ctr[2], ip[3], ip[7], ip[11],
+						dist, rad, mIn[12], mIn[13],
+						mIn[14] );
+				}
+				/* Unit-scale guard: Corregidor desk_mp
+				   meshes also centre on their placement
+				   translation, but their IP linear part
+				   carries a non-unit scale/shear and the
+				   inverse blew a 62x120 desk up to
+				   1680x2715.  Only invert a rigid
+				   (rotation/identity) placement, which
+				   is the beach_3 case. */
+				{
+					int rigid = 1, cc;
+					for ( cc = 0; cc < 3; cc++ ) {
+						float n = sqrtf(
+							ip[cc]*ip[cc] +
+							ip[4+cc]*ip[4+cc] +
+							ip[8+cc]*ip[8+cc] );
+						if ( n < 0.9f || n > 1.1f ) {
+							rigid = 0;
+						}
+					}
+					if ( !rigid ) {
+						dist = 1e30f;
+					}
+				}
+				/* Large-mesh gate: small furniture
+				   (Corregidor desk_mp, rad 72) also
+				   centres on its placement translation
+				   but bakes correctly as-is; inverting
+				   it exploded its bounds.  The
+				   world-authored double-count is the
+				   large shore-strip case (rad 1379). */
+				if ( tmag > 1024.0f && rad > 256.0f &&
+				     dist < 0.5f * rad ) {
+					float a00 = ip[0], a01 = ip[1],
+						a02 = ip[2], a10 = ip[4],
+						a11 = ip[5], a12 = ip[6],
+						a20 = ip[8], a21 = ip[9],
+						a22 = ip[10];
+					float det = a00 * ( a11*a22 - a12*a21 )
+						- a01 * ( a10*a22 - a12*a20 )
+						+ a02 * ( a10*a21 - a11*a20 );
+					if ( det != 0.0f ) {
+						float inv[12];
+						inv[0] = ( a11*a22 - a12*a21 ) / det;
+						inv[1] = ( a02*a21 - a01*a22 ) / det;
+						inv[2] = ( a01*a12 - a02*a11 ) / det;
+						inv[4] = ( a12*a20 - a10*a22 ) / det;
+						inv[5] = ( a00*a22 - a02*a20 ) / det;
+						inv[6] = ( a02*a10 - a00*a12 ) / det;
+						inv[8] = ( a10*a21 - a11*a20 ) / det;
+						inv[9] = ( a01*a20 - a00*a21 ) / det;
+						inv[10] = ( a00*a11 - a01*a10 ) / det;
+						inv[3] = -( inv[0]*ip[3] +
+							inv[1]*ip[7] +
+							inv[2]*ip[11] );
+						inv[7] = -( inv[4]*ip[3] +
+							inv[5]*ip[7] +
+							inv[6]*ip[11] );
+						inv[11] = -( inv[8]*ip[3] +
+							inv[9]*ip[7] +
+							inv[10]*ip[11] );
+						memcpy( ip, inv, sizeof( ip ) );
+						ri.Printf( PRINT_ALL,
+							"PA_World: world-authored "
+							"mesh %s centre "
+							"(%.0f %.0f %.0f) ~= "
+							"placement t, inverse "
+							"applied (dist %.0f "
+							"rad %.0f)\n",
+							mesh->name, ctr[0],
+							ctr[1], ctr[2],
+							dist, rad );
+					}
+				}
+			}
 			memset( ip16, 0, sizeof( ip16 ) );
 			for ( r = 0; r < 3; r++ )
 				for ( c = 0; c < 3; c++ )
@@ -3365,7 +3813,7 @@ void R_InitPAWorld( const char *mapName ) {
 	int numInstances, i;
 	const paWldInstance_t *instances;
 	int bakedInstances = 0, skippedMissing = 0, colMeshes = 0, lodMeshes = 0;
-	int hiddenBodies = 0;
+	int hiddenBodies = 0, destroyedMeshes = 0, destroyedPrefabs = 0;
 	int totalVerts = 0, totalIndexes = 0;
 	float maxBoundsDev = 0.0f;
 	int boundsOutside = 0;
@@ -3472,8 +3920,10 @@ void R_InitPAWorld( const char *mapName ) {
 	pa_toSun[0] = -0.557f; pa_toSun[1] = 0.321f;
 	pa_toSun[2] = 0.766f;
 	pa_insetPatches = 0;
-	pa_insetImg[0] = pa_insetImg[1] = NULL;
-	pa_insetShader[0] = pa_insetShader[1] = NULL;
+	pa_insetImg[0] = pa_insetImg[1] = pa_insetImg[2] = NULL;
+	pa_insetShader[0] = pa_insetShader[1] = pa_insetShader[2] = NULL;
+	memset( pa_insetRef, 0, sizeof( pa_insetRef ) );
+	memset( pa_insetExt, 0, sizeof( pa_insetExt ) );
 	numInstances = PA_Wld_LoadForMap( mapName );
 	if ( numInstances <= 0 ) {
 		ri.Cvar_SetValue( "pa_world_active", 0 );
@@ -3615,6 +4065,15 @@ void R_InitPAWorld( const char *mapName ) {
 		     !strcmp( inst->className, "WaterObjectDesc" ) ) {
 			continue;
 		}
+		if ( PA_DestroyedPrefabColocated( instances,
+				numInstances, i ) ) {
+			destroyedPrefabs++;
+			ri.Printf( PRINT_ALL,
+				"PA_World: destroyed prefab skipped %s "
+				"(intact sibling co-located)\n",
+				inst->model );
+			continue;
+		}
 		model = PA_Gr2_LoadModel( inst->model );
 		if ( !model || model->failed || model->numMeshes <= 0 ) {
 			skippedMissing++;
@@ -3653,12 +4112,6 @@ void R_InitPAWorld( const char *mapName ) {
 			dukwSurfStart = pa_numSurfs;
 		}
 		PA_ModelTint( inst->model, color );
-		if ( Q_stristr( inst->model, "_surf" ) ) {
-			/* ocean_shore alpha const 0.45; foam texture
-			   alpha (DXT5, mean ~59/255) modulates on top */
-			color[0] = color[1] = color[2] = 255;
-			color[3] = (byte)( 0.45f * 255.0f );
-		}
 		instMin[0] = instMin[1] = instMin[2] = 1e30f;
 		instMax[0] = instMax[1] = instMax[2] = -1e30f;
 		pa_numCand = 0;
@@ -3674,11 +4127,28 @@ void R_InitPAWorld( const char *mapName ) {
 				if ( isLod ) lodMeshes++;
 				continue;
 			}
+			if ( PA_MeshDestroyedState( model, mesh ) ) {
+				destroyedMeshes++;
+				continue;
+			}
 			{
 				int surfsBefore = pa_numSurfs;
+				byte meshColor[4];
+				qboolean isSurf = PA_IsSurfMaterial( mesh );
+				memcpy( meshColor, color, sizeof( meshColor ) );
+				if ( isSurf ) {
+					/* ocean_shore alpha const 0.45;
+					   foam texture alpha modulates
+					   on top, white-from-alpha in
+					   PA_MeshShader */
+					meshColor[0] = meshColor[1] =
+						meshColor[2] = 255;
+					meshColor[3] =
+						(byte)( 0.45f * 255.0f );
+				}
 				chunks += PA_BakeMeshGroups( inst, model, mesh,
-					m, color, instMin, instMax );
-				if ( Q_stristr( inst->model, "_surf" ) ) {
+					m, meshColor, instMin, instMax );
+				if ( isSurf ) {
 					/* duplicate into the retail 3
 					   sine foam layers */
 					int s, layer;
@@ -3798,11 +4268,13 @@ void R_InitPAWorld( const char *mapName ) {
 	ri.Printf( PRINT_ALL,
 		"PA_World: %i instances, %i baked, %i missing-model skipped, "
 		"%i surfaces, %i verts, %i indexes, COL filtered %i, "
-		"LOD filtered %i, bodies hidden %i, boundsChecked %i, "
-		"boundsOutside>64: %i, "
+		"LOD filtered %i, bodies hidden %i, destroyed meshes "
+		"skipped %i, destroyed prefabs skipped %i, "
+		"boundsChecked %i, boundsOutside>64: %i, "
 		"maxBoundsDev %.0f\n",
 		numInstances, bakedInstances, skippedMissing, pa_numSurfs,
 		totalVerts, totalIndexes, colMeshes, lodMeshes, hiddenBodies,
+		destroyedMeshes, destroyedPrefabs,
 		boundsChecked, boundsOutside, maxBoundsDev );
 	ri.Printf( PRINT_ALL, "PA_Shadow: projected shadows %i, "
 		"hillshade patches %i (r_pa_shadows %i)\n",
@@ -4182,7 +4654,11 @@ static qboolean PA_ShellCamera( void ) {
 
 	if ( !r_pa_shellcam ) {
 		r_pa_shellcam = ri.Cvar_Get( "r_pa_shellcam", "1", 0 );
-		r_pa_shellcam_idle = ri.Cvar_Get( "r_pa_shellcam_idle", "500", 0 );
+		/* Default 0: camera stays where the tour stopped
+		   (John's ruling); >0 re-enables the idle return
+		   to camera_idle_pos after that many frames.  The
+		   boot fly-in is unaffected. */
+		r_pa_shellcam_idle = ri.Cvar_Get( "r_pa_shellcam_idle", "0", 0 );
 		r_pa_shellcam_speed = ri.Cvar_Get( "r_pa_shellcam_speed", "1", CVAR_ARCHIVE );
 		/* Cut jeep ride restoration (easter egg, default OFF):
 		   retail cut it 09.19.04 (local.firstTime forced 0,
@@ -7055,11 +7531,22 @@ typedef struct paVmCache_s {
 	paAmbSurf_t armSurfs[PA_VM_MAX_SURFS];
 	int numArmSurfs;
 	/* fire/reload/aim arms anims (retail fps_anims sets):
-	   animArmSurfs keep bind-pose srcPos for per-frame skinning */
+	   animArmSurfs keep bind-pose srcPos for per-frame skinning.
+	   Alias exceptions (fps_anims_*.hag, not filename-derived):
+	   axe/sword fire = _melee, grenade fire = _throw and
+	   charge = _pull, satchel charge/fire = _charge/_throw
+	   with corpsman_equip pullout, mine equip = corpsman_equip
+	   and fire = engineer_toss, Model97 aim_fire = _fire,
+	   Colt/Nambu reload2, bolt guns
+	   rechamber, segmented reload_single/reload_end. */
 	paAmbSurf_t animArmSurfs[PA_VM_MAX_SURFS];
 	int numAnimArmSurfs;
 	const paGr2Model_t *armModel, *poseModel;
 	const paGr2Anim_t *animFire, *animReload, *animAimIdle, *animAimFire;
+	const paGr2Anim_t *animReload2, *animReloadSingle, *animReloadEnd;
+	const paGr2Anim_t *animPullout, *animPutaway, *animCharge;
+	const paGr2Anim_t *animRechamber, *animAimRechamber;
+	float fireRate, chargeRate, reloadRate, rechamberRate;
 	int gunBone, eyesBone;
 	float muzzleX;	/* weapon bounds max x (barrel tip, local) */
 	qboolean init, failed;
@@ -7077,10 +7564,23 @@ static cvar_t *r_pa_vm_fovscale, *r_pa_vm_depthscale;
 static cvar_t *r_pa_arms;
 static cvar_t *r_pa_vm_brightness;
 static float pa_vmKickSeqSeen, pa_vmKickT;
-static cvar_t *pa_vm_reload_seq, *pa_vm_reload_dur, *pa_vm_reload_dur_active;
+static cvar_t *pa_vm_reload_seq, *pa_vm_reload_dur_active;
 static cvar_t *pa_aim_frac, *pa_vm_kick_mag, *r_pa_vm_anim;
 static cvar_t *pa_aim_fov;
 static float pa_vmReloadSeqSeen, pa_vmReloadT, pa_vmReloadDurCur;
+static cvar_t *pa_vm_reload_kind, *pa_vm_reload_need;
+static cvar_t *pa_vm_reload_empty, *pa_vm_clip;
+static cvar_t *pa_vm_charge_seq, *pa_vm_charge_on;
+static float pa_vmChargeSeqSeen, pa_vmChargeT;
+static int pa_vmKickIdx = -1, pa_vmReloadIdx = -1, pa_vmChargeIdx = -1;
+static int pa_vmReloadKindCur, pa_vmReloadNeedCur, pa_vmReloadEmptyCur;
+/* weapon switch sequence: putaway(old) then pullout(new),
+   visual only (server switch is instant); fire/reload/
+   charge cancels it */
+static int pa_vmSwitchFrom = -1;
+static float pa_vmSwitchT;
+static int pa_vmDrawIdx = -1;
+static float pa_vmPutDur;
 
 /* viewmodel mesh path from the retail .hag (setup path+skelmodel);
    grenade/satchel .hag files are $include stubs, so follow the
@@ -7325,38 +7825,117 @@ static paVmCache_t *PA_VmLoad( int idx ) {
 		}
 	}
 	vm->muzzleX = model->maxs[0];
-	/* arms anims: <prefix>_idle.gr2 -> _fire/_reload/_aim_idle/
-	   _aim_fire.gr2 (fps_anims_*.hag sets).  Durations are the
-	   authored reload/fire timing; reload dur is published to
-	   fgame (pa_vm_reload_dur) in PA_ViewModelFrame. */
+	/* arms anims via the fps_anims_*.hag alias table (see
+	   paVmCache_t): most are <prefix>_<alias>.gr2, the
+	   exceptions below are where retail alias != filename
+	   derivation and the old code silently got no anim. */
 	{
 		char base[MAX_QPATH], path[MAX_QPATH];
 		const char *idle = pa_weapons[idx].armsIdle;
 		int len = (int)strlen( idle );
 		vm->gunBone = vm->eyesBone = -1;
+		vm->fireRate = vm->chargeRate = 1.0f;
+		vm->reloadRate = vm->rechamberRate = 1.0f;
 		if ( gun && eyes ) {
 			vm->gunBone = (int)( gun - arms->bones );
 			vm->eyesBone = (int)( eyes - arms->bones );
 			vm->poseModel = arms;
 		}
 		if ( len > 9 && !Q_stricmp( idle + len - 9, "_idle.gr2" ) ) {
+			const char *fireSuf = "_fire", *reloadSuf = "_reload";
+			const char *aimFireSuf = "_aim_fire";
+			const char *pullSuf = "_pullout", *putSuf = "_putaway";
 			Q_strncpyz( base, idle, sizeof( base ) );
 			base[len - 9] = '\0';
-			Com_sprintf( path, sizeof( path ), "%s_fire.gr2", base );
-			vm->animFire = PA_Gr2_LoadAnim( path );
-			Com_sprintf( path, sizeof( path ), "%s_reload.gr2", base );
-			vm->animReload = PA_Gr2_LoadAnim( path );
-			Com_sprintf( path, sizeof( path ), "%s_aim_idle.gr2", base );
-			vm->animAimIdle = PA_Gr2_LoadAnim( path );
-			Com_sprintf( path, sizeof( path ), "%s_aim_fire.gr2", base );
-			vm->animAimFire = PA_Gr2_LoadAnim( path );
+			if ( idx == 18 || idx == 19 ) {
+				fireSuf = "_melee";	/* axe/sword */
+				reloadSuf = NULL;
+			} else if ( idx >= 20 && idx <= 23 ) {
+				fireSuf = "_throw";	/* grenade/satchel */
+				if ( idx <= 22 ) {
+					reloadSuf = "_pullout";
+					vm->fireRate = 1.5f;
+					vm->chargeRate = idx == 21 ? 1.0f : 1.5f;
+				}
+			}
+			if ( idx == 1 ) reloadSuf = "_reload_dump_one";
+			if ( idx == 9 ) aimFireSuf = "_fire"; /* Model97 */
+			if ( idx == 17 ) vm->reloadRate = 1.5f; /* Riot */
+			if ( idx == 5 || idx == 6 || idx == 7 ) {
+				vm->rechamberRate = 1.25f;
+			}
+			#define PA_VM_ANIM(field, suffix) do { \
+				if ( suffix ) { \
+					Com_sprintf( path, sizeof( path ), \
+						"%s%s.gr2", base, suffix ); \
+					vm->field = PA_Gr2_LoadAnim( path ); \
+				} } while ( 0 )
+			#define PA_VM_ANIM_ABS(field, fullpath) do { \
+				vm->field = PA_Gr2_LoadAnim( fullpath ); \
+				} while ( 0 )
+			PA_VM_ANIM( animFire, fireSuf );
+			PA_VM_ANIM( animReload, reloadSuf );
+			if ( idx < 18 ) {
+				PA_VM_ANIM( animAimIdle, "_aim_idle" );
+				PA_VM_ANIM( animAimFire, aimFireSuf );
+			}
+			PA_VM_ANIM( animPullout, pullSuf );
+			PA_VM_ANIM( animPutaway, putSuf );
+			if ( idx == 0 || idx == 2 ) {
+				PA_VM_ANIM( animReload2, "_reload2" );
+			}
+			/* idle_empty/fire_last are weapon-mesh anims
+			   (us_colt45_empty_idle/fire_last in the
+			   weapon .hag), not arms anims; the gun
+			   mesh is not skinned per frame yet, so
+			   slide-lock stays deferred. */
+			if ( idx == 1 ) {
+				PA_VM_ANIM( animReloadSingle, "_reload_one" );
+				PA_VM_ANIM( animReloadEnd, "_reload_two" );
+			} else if ( idx == 6 || idx == 17 ) {
+				PA_VM_ANIM( animReloadSingle, "_reload_single" );
+				PA_VM_ANIM( animReloadEnd, "_reload_end" );
+			}
+			if ( idx >= 5 && idx <= 9 ) {
+				PA_VM_ANIM( animRechamber, "_rechamber" );
+				PA_VM_ANIM( animAimRechamber,
+					( idx == 5 || idx == 7 || idx == 8 )
+						? "_aim_rechamber" : "_rechamber" );
+			}
+			if ( idx >= 20 && idx <= 22 ) {
+				PA_VM_ANIM( animCharge, "_pull" );
+			} else if ( idx == 23 ) {
+				PA_VM_ANIM( animCharge, "_charge" );
+			}
+			if ( idx >= 23 ) {
+				/* satchel/mine equip is the corpsman
+				   set; mine fire is the engineer toss */
+				PA_VM_ANIM_ABS( animPullout,
+					"models/characters/player/1stperson/corpsman/corpsman_equip.gr2" );
+				PA_VM_ANIM_ABS( animPutaway,
+					"models/characters/player/1stperson/corpsman/corpsman_unequip.gr2" );
+				PA_VM_ANIM_ABS( animReload,
+					"models/characters/player/1stperson/corpsman/corpsman_equip.gr2" );
+				if ( idx >= 24 ) {
+					PA_VM_ANIM_ABS( animFire,
+						"models/characters/player/1stperson/engineer/engineer_toss.gr2" );
+					PA_VM_ANIM_ABS( animCharge,
+						"models/characters/player/1stperson/corpsman/corpsman_equip.gr2" );
+				}
+			}
+			#undef PA_VM_ANIM
+			#undef PA_VM_ANIM_ABS
 			ri.Printf( PRINT_ALL,
 				"PA_ViewModel[%i]: anims fire %.3fs reload %.3fs "
-				"aim_idle %.3fs aim_fire %.3fs muzzleX %.1f\n", idx,
+				"aim_idle %.3fs aim_fire %.3fs pullout %.3fs "
+				"charge %.3fs rechamber %.3fs muzzleX %.1f\n", idx,
 				vm->animFire && !vm->animFire->failed ? vm->animFire->duration : -1.0f,
 				vm->animReload && !vm->animReload->failed ? vm->animReload->duration : -1.0f,
 				vm->animAimIdle && !vm->animAimIdle->failed ? vm->animAimIdle->duration : -1.0f,
 				vm->animAimFire && !vm->animAimFire->failed ? vm->animAimFire->duration : -1.0f,
+				vm->animPullout && !vm->animPullout->failed ? vm->animPullout->duration : -1.0f,
+				vm->animCharge && !vm->animCharge->failed ? vm->animCharge->duration : -1.0f,
+				vm->animRechamber && !vm->animRechamber->failed ? vm->animRechamber->duration : -1.0f,
 				vm->muzzleX );
 		}
 		if ( vm->numArmSurfs && gun && eyes ) {
@@ -7499,14 +8078,20 @@ static void PA_ViewModelFrame( void ) {
 		r_pa_vm_brightness = ri.Cvar_Get(
 			"r_pa_vm_brightness", "1", 0 );
 		pa_vm_reload_seq = ri.Cvar_Get( "pa_vm_reload_seq", "0", 0 );
-		pa_vm_reload_dur = ri.Cvar_Get( "pa_vm_reload_dur", "0", 0 );
 		pa_vm_reload_dur_active = ri.Cvar_Get(
 			"pa_vm_reload_dur_active", "0", 0 );
+		pa_vm_reload_kind = ri.Cvar_Get( "pa_vm_reload_kind", "0", 0 );
+		pa_vm_reload_need = ri.Cvar_Get( "pa_vm_reload_need", "0", 0 );
+		pa_vm_reload_empty = ri.Cvar_Get( "pa_vm_reload_empty", "0", 0 );
+		pa_vm_clip = ri.Cvar_Get( "pa_vm_clip", "0", 0 );
+		pa_vm_charge_seq = ri.Cvar_Get( "pa_vm_charge_seq", "0", 0 );
+		pa_vm_charge_on = ri.Cvar_Get( "pa_vm_charge_on", "0", 0 );
 		pa_aim_frac = ri.Cvar_Get( "pa_aim_frac", "0", 0 );
 		pa_vm_kick_mag = ri.Cvar_Get( "pa_vm_kick_mag", "0", 0 );
 		r_pa_vm_anim = ri.Cvar_Get( "r_pa_vm_anim", "1", 0 );
 		pa_vmKickSeqSeen = pa_vm_kick_seq->value;
 		pa_vmReloadSeqSeen = pa_vm_reload_seq->value;
+		pa_vmChargeSeqSeen = pa_vm_charge_seq->value;
 	}
 	if ( !r_pa_viewmodel->integer ||
 	     ( !pa_viewmodel_on->integer && !r_pa_vm_force->integer ) ||
@@ -7521,30 +8106,72 @@ static void PA_ViewModelFrame( void ) {
 	if ( idx < 0 || idx >= PA_NUM_WEAPONS ) {
 		idx = PA_DEFAULT_WEAPON;
 	}
-	vm = PA_VmLoad( idx );
-	if ( !vm ) {
-		return;
-	}
+	now = ri.Milliseconds();
 	if ( idx != pa_vmCur ) {
+		/* switch: putaway the old gun, pullout the new one.
+		   First show (spawn) is pullout only.  A reload in
+		   progress is cancelled server-side by the switch,
+		   so drop its anim here too. */
+		pa_vmSwitchFrom = pa_vmCur;
+		pa_vmSwitchT = now * 0.001f;
+		pa_vmReloadDurCur = 0.0f;
 		pa_vmCur = idx;
 		ri.Printf( PRINT_ALL, "PA_ViewModel: showing [%i] %s\n",
 			idx, pa_weapons[idx].hag );
 	}
-	now = ri.Milliseconds();
 	if ( pa_vm_kick_seq->value != pa_vmKickSeqSeen ) {
 		pa_vmKickSeqSeen = pa_vm_kick_seq->value;
 		pa_vmKickT = now * 0.001f;
+		pa_vmKickIdx = idx;
+		pa_vmSwitchFrom = -2; /* fire cancels switch seq */
+		if ( pa_vmReloadDurCur > 0
+		     && pa_vmKickT > pa_vmReloadT ) {
+			pa_vmReloadDurCur = 0.0f; /* early-out fire */
+		}
+	}
+	if ( pa_vm_charge_seq->value != pa_vmChargeSeqSeen ) {
+		pa_vmChargeSeqSeen = pa_vm_charge_seq->value;
+		pa_vmChargeT = now * 0.001f;
+		pa_vmChargeIdx = idx;
+		pa_vmSwitchFrom = -2;
 	}
 	if ( pa_vm_reload_seq->value != pa_vmReloadSeqSeen ) {
 		pa_vmReloadSeqSeen = pa_vm_reload_seq->value;
 		pa_vmReloadT = now * 0.001f;
 		pa_vmReloadDurCur = pa_vm_reload_dur_active->value;
-		ri.Printf( PRINT_ALL, "PA_ViewModel: reload anim start dur %.2fs\n",
-			pa_vmReloadDurCur );
+		pa_vmReloadIdx = idx;
+		pa_vmReloadKindCur = pa_vm_reload_kind->integer;
+		pa_vmReloadNeedCur = pa_vm_reload_need->integer;
+		pa_vmReloadEmptyCur = pa_vm_reload_empty->integer;
+		pa_vmSwitchFrom = -2;
+		ri.Printf( PRINT_ALL,
+			"PA_ViewModel: reload anim start [%i] dur %.2fs kind %i need %i empty %i\n",
+			idx, pa_vmReloadDurCur, pa_vmReloadKindCur,
+			pa_vmReloadNeedCur, pa_vmReloadEmptyCur );
 	}
-	/* publish authored reload duration for fgame timing */
-	if ( vm->animReload && !vm->animReload->failed ) {
-		pa_vm_reload_dur->value = vm->animReload->duration;
+	/* switch sequence may still be showing the old gun */
+	{
+		int drawIdx = idx;
+		float switchAge = now * 0.001f - pa_vmSwitchT;
+		paVmCache_t *prevVm = NULL;
+		float putDur = 0.0f;
+		if ( pa_vmSwitchFrom >= 0 ) {
+			prevVm = PA_VmLoad( pa_vmSwitchFrom );
+			if ( prevVm && prevVm->animPutaway
+			     && !prevVm->animPutaway->failed ) {
+				putDur = prevVm->animPutaway->duration;
+			}
+			if ( switchAge < putDur ) {
+				drawIdx = pa_vmSwitchFrom;
+			}
+		}
+		vm = PA_VmLoad( drawIdx );
+		if ( !vm ) {
+			return;
+		}
+		/* stash for the anim selection below */
+		pa_vmDrawIdx = drawIdx;
+		pa_vmPutDur = putDur;
 	}
 	{
 		float age = now * 0.001f - pa_vmKickT;
@@ -7581,30 +8208,129 @@ static void PA_ViewModelFrame( void ) {
 		paVmTanRatioY = tanf( tr.refdef.fov_y * (float)M_PI / 360.0f )
 			/ tanf( vmFovY * (float)M_PI / 360.0f );
 	}
-	/* anim state: reload > fire/aim_fire > aim_idle blend > idle */
+	/* anim state: switch putaway/pullout > reload (segmented
+	   phases) > charge hold > fire/fire_last + rechamber >
+	   aim_idle blend > idle_empty > idle */
 	VectorCopy( vm->offset, vmOffset );
 	memcpy( vmAxis, vm->axis, sizeof( vmAxis ) );
 	if ( r_pa_vm_anim->integer && vm->numAnimArmSurfs
 	     && vm->armModel && vm->poseModel && vm->gunBone >= 0 ) {
 		float reloadAge = now * 0.001f - pa_vmReloadT;
-		if ( pa_vmReloadDurCur > 0 && reloadAge >= 0
+		float switchAge = now * 0.001f - pa_vmSwitchT;
+		const paWeaponEntry_t *we = &pa_weapons[pa_vmDrawIdx];
+		if ( pa_vmDrawIdx != idx && vm->animPutaway
+		     && !vm->animPutaway->failed ) {
+			vmAnim = vm->animPutaway;
+			vmAnimT = switchAge;
+		} else if ( pa_vmSwitchFrom >= -1
+		            && switchAge >= pa_vmPutDur
+		            && vm->animPullout
+		            && !vm->animPullout->failed
+		            && switchAge - pa_vmPutDur
+		               < vm->animPullout->duration
+		            && pa_vmReloadDurCur <= 0.0f
+		            && !( pa_vmKickIdx == idx
+		                  && fireAge < 1.0f ) ) {
+			vmAnim = vm->animPullout;
+			vmAnimT = switchAge - pa_vmPutDur;
+		} else if ( pa_vmReloadDurCur > 0 && reloadAge >= 0
 		     && reloadAge < pa_vmReloadDurCur
-		     && vm->animReload && !vm->animReload->failed ) {
-			vmAnim = vm->animReload;
-			/* scale anim to the server reload duration */
-			vmAnimT = reloadAge * vm->animReload->duration
-			          / pa_vmReloadDurCur;
-		} else if ( aimFrac > 0.5f && vm->animAimFire
-		            && !vm->animAimFire->failed
-		            && fireAge < vm->animAimFire->duration ) {
-			vmAnim = vm->animAimFire;
-			vmAnimT = fireAge;
-		} else if ( vm->animFire && !vm->animFire->failed
-		            && fireAge < vm->animFire->duration ) {
-			vmAnim = vm->animFire;
-			vmAnimT = fireAge;
-		} else if ( aimFrac > 0.01f && vm->animAimIdle
-		            && !vm->animAimIdle->failed ) {
+		     && pa_vmReloadIdx == idx ) {
+			if ( pa_vmReloadKindCur == PA_RELOAD_SEGMENTED
+			     && vm->animReloadSingle
+			     && !vm->animReloadSingle->failed ) {
+				float t = reloadAge;
+				if ( t < we->reloadDur ) {
+					vmAnim = vm->animReload;
+					vmAnimT = t * vm->reloadRate;
+				} else if ( t < we->reloadDur
+					+ we->reloadSeg
+					  * pa_vmReloadNeedCur ) {
+					float segT = t - we->reloadDur;
+					segT -= (int)( segT / we->reloadSeg )
+					        * we->reloadSeg;
+					vmAnim = vm->animReloadSingle;
+					vmAnimT = segT * vm->reloadRate;
+				} else if ( vm->animReloadEnd
+				            && !vm->animReloadEnd->failed ) {
+					vmAnim = vm->animReloadEnd;
+					vmAnimT = ( t - we->reloadDur
+						- we->reloadSeg
+						  * pa_vmReloadNeedCur )
+						* vm->reloadRate;
+				}
+			} else if ( pa_vmReloadKindCur == PA_RELOAD_REVOLVER ) {
+				if ( reloadAge < we->reloadDur ) {
+					vmAnim = vm->animReload;
+					vmAnimT = reloadAge;
+				} else if ( pa_vmReloadNeedCur > 3 ) {
+					vmAnim = vm->animReloadEnd;
+					vmAnimT = reloadAge - we->reloadDur;
+				} else {
+					vmAnim = vm->animReloadSingle;
+					vmAnimT = reloadAge - we->reloadDur;
+				}
+			} else {
+				vmAnim = ( !pa_vmReloadEmptyCur
+				           && vm->animReload2
+				           && !vm->animReload2->failed )
+					? vm->animReload2 : vm->animReload;
+				if ( vmAnim && !vmAnim->failed ) {
+					/* scale anim to server duration */
+					vmAnimT = reloadAge
+						* vmAnim->duration
+						/ pa_vmReloadDurCur;
+				}
+			}
+			if ( vmAnim && vmAnim->failed ) {
+				vmAnim = NULL;
+			}
+		} else if ( pa_vm_charge_on->integer
+		            && pa_vmChargeIdx == idx
+		            && vm->animCharge && !vm->animCharge->failed ) {
+			/* grenade pull / satchel charge: play to the
+			   end and hold while charging */
+			vmAnim = vm->animCharge;
+			vmAnimT = ( now * 0.001f - pa_vmChargeT )
+			          * vm->chargeRate;
+			if ( vmAnimT > vmAnim->duration ) {
+				vmAnimT = vmAnim->duration;
+			}
+		} else if ( pa_vmKickIdx == idx && vm->animFire
+		            && !vm->animFire->failed ) {
+			float fireDur = vm->animFire->duration
+			                / vm->fireRate;
+			const paGr2Anim_t *fireAnim = vm->animFire;
+			if ( aimFrac > 0.5f && vm->animAimFire
+			            && !vm->animAimFire->failed ) {
+				fireAnim = vm->animAimFire;
+				fireDur = fireAnim->duration;
+			}
+			if ( fireAge < fireDur ) {
+				vmAnim = fireAnim;
+				vmAnimT = fireAge * vm->fireRate;
+			} else if ( pa_vm_clip->integer > 0
+			            && vm->animRechamber
+			            && !vm->animRechamber->failed ) {
+				/* bolt guns: rechamber after the shot
+				   (aim variant while scoped/ADS) */
+				const paGr2Anim_t *reAnim =
+					( aimFrac > 0.5f
+					  && vm->animAimRechamber
+					  && !vm->animAimRechamber->failed )
+					? vm->animAimRechamber
+					: vm->animRechamber;
+				float reAge = fireAge - fireDur;
+				if ( reAge < reAnim->duration
+				             / vm->rechamberRate ) {
+					vmAnim = reAnim;
+					vmAnimT = reAge
+					          * vm->rechamberRate;
+				}
+			}
+		}
+		if ( !vmAnim && aimFrac > 0.01f && vm->animAimIdle
+		     && !vm->animAimIdle->failed ) {
 			vmAnim = vm->animAimIdle;
 			vmAnimT = 0.0f;
 			vmAnimBlend = aimFrac;
@@ -8068,19 +8794,182 @@ typedef struct {
 	int numSurfs;
 	qboolean init, failed;
 } paBodyTeam_t;
-/* anim states */
+/* anim states (r_pa_bodyanim_force values 0-3 kept; 4 crouch
+   idle, 5 prone idle, 6 reload, 7 jump fall) */
 enum { PA_ANIM_IDLE = 0, PA_ANIM_RUN, PA_ANIM_FIRE, PA_ANIM_DEATH };
-static const char *pa_bodyAnimPaths[4] = {
-	"models/characters/player/3rdperson/mrsai_Aim_Idle.gr2",
-	"models/characters/player/3rdperson/mrsaf_AimRun.gr2",
-	"models/characters/player/3rdperson/mrsai_Aim_Shoot.gr2",
-	"models/characters/animation/AI/xxsxx_Death_FinalShot.gr2"
+/* TP anims load on demand by basename from the retail
+   3rdperson set (anims_*.hag aliases); misses are remembered
+   so a bad name costs one lookup, then falls back. */
+#define PA_BODY_ANIM_CACHE 160
+typedef struct {
+	char name[64];
+	const paGr2Anim_t *anim;
+	qboolean tried;
+} paBodyAnimCache_t;
+static paBodyAnimCache_t pa_bodyAnimCache[PA_BODY_ANIM_CACHE];
+static int pa_bodyAnimCacheNum;
+static const paGr2Anim_t *PA_BodyAnim( const char *name ) {
+	char path[MAX_QPATH];
+	int i;
+	if ( !name ) return NULL;
+	for ( i = 0; i < pa_bodyAnimCacheNum; i++ ) {
+		if ( !Q_stricmp( pa_bodyAnimCache[i].name, name ) ) {
+			return pa_bodyAnimCache[i].anim;
+		}
+	}
+	if ( pa_bodyAnimCacheNum >= PA_BODY_ANIM_CACHE ) return NULL;
+	i = pa_bodyAnimCacheNum++;
+	Q_strncpyz( pa_bodyAnimCache[i].name, name,
+		sizeof( pa_bodyAnimCache[i].name ) );
+	pa_bodyAnimCache[i].tried = qtrue;
+	if ( name[0] == '/' ) {
+		pa_bodyAnimCache[i].anim = PA_Gr2_LoadAnim( name + 1 );
+	} else {
+		Com_sprintf( path, sizeof( path ),
+			"models/characters/player/3rdperson/%s.gr2", name );
+		pa_bodyAnimCache[i].anim = PA_Gr2_LoadAnim( path );
+	}
+	if ( !pa_bodyAnimCache[i].anim
+	     || pa_bodyAnimCache[i].anim->failed ) {
+		ri.Printf( PRINT_WARNING,
+			"PA_BodyAnim: %s failed, fallback anim\n", name );
+		pa_bodyAnimCache[i].anim = NULL;
+	} else {
+		ri.Printf( PRINT_ALL, "PA_BodyAnim: %s %.3fs\n", name,
+			pa_bodyAnimCache[i].anim->duration );
+	}
+	return pa_bodyAnimCache[i].anim;
+}
+#define PA_BODY_DEATH_ANIM "/models/characters/animation/AI/xxsxx_Death_FinalShot.gr2"
+/* Per weapon-class TP sets from anims_*.hag:
+   m[class][stance]..., stance s/c/p, loco direction f/b/l/r.
+   idle/fire/charge/equip indexed stand/crouch/prone,
+   move[stance][dir] dir 0 fwd 1 back 2 left 3 right. */
+typedef struct {
+	const char *idle[3];
+	const char *move[3][4];
+	const char *fire[3];
+	const char *charge[3];
+	const char *equip[3];
+	const char *jumpFall, *jumpTake;
+	float fireRate, chargeRate;
+} paTpClass_t;
+static const paTpClass_t pa_tpClasses[5] = {
+	{ /* PA_TP_RIFLE */
+		{ "mrsai_Aim_Idle", "mrcai_Aim_Idle", "mrpai_Aim_Idle" },
+		{ { "mrsaf_AimRun", "mrsab_AimRun",
+		    "mrsal_AimRun", "mrsar_AimRun" },
+		  { "mrcaf_Crouch_Run_Aim", "mrcab_Crouch_Run_Aim",
+		    "mrcal_Crouch_Run_Aim", "mrcar_Crouch_Run_Aim" },
+		  { "mrpxf_crawl", "mrpxb_crawl",
+		    "mrpxl_crawl", "mrpxr_crawl" } },
+		{ "mrsai_Aim_Shoot", "mrcai_Crouch_Aim_Shoot",
+		  "mrpai_Aim_Shoot" },
+		{ NULL, NULL, NULL },
+		{ "mrsax_Aim_Equip", "mrcax_Aim_Equip", "mrpax_Aim_Equip" },
+		"mrjax_Jump_Fall", "mrjax_Jump_Take_Off", 1.0f, 1.0f },
+	{ /* PA_TP_SMG */
+		{ "mmsai_Aim_Idle", "mmcai_Aim_Idle", "mmpxi_aim_idle" },
+		{ { "mmsaf_AimRun", "mmsab_AimRun",
+		    "mmsal_AimRun", "mmsar_AimRun" },
+		  { "mmcaf_Crouch_Run_Aim", "mmcab_Crouch_Run_Aim",
+		    "mmcal_Crouch_Run_Aim", "mmcar_Crouch_Run_Aim" },
+		  { "mmpxf_crawl", "mmpxb_crawl",
+		    "mmpxl_crawl", "mmpxr_crawl" } },
+		{ "mmsai_Aim_Shoot", "mmcai_Crouch_Aim_Shoot",
+		  "mmpxi_aim_shoot" },
+		{ NULL, NULL, NULL },
+		{ "mmsax_Aim_Equip", "mmcax_Aim_Equip", "mmpax_Aim_Equip" },
+		"mmjxx_Jump_Fall", "mmjxx_Jump_Take_Off", 1.0f, 1.0f },
+	{ /* PA_TP_PISTOL */
+		{ "mpsai_Aim_Idle", "mpcai_Aim_Idle", "mppai_aim_idle" },
+		{ { "mpsaf_AimRun", "mpsab_AimRun",
+		    "mpsal_AimRun", "mpsar_AimRun" },
+		  { "mpcaf_Crouch_Run_Aim", "mpcab_Crouch_Run_Aim",
+		    "mpcal_Crouch_Run_Aim", "mpcar_Crouch_Run_Aim" },
+		  { "mppxf_crawl", "mppxb_crawl",
+		    "mppxl_crawl", "mppxr_crawl" } },
+		{ "mpsai_Aim_shoot", "mpcai_Aim_shoot",
+		  "mppai_Aim_shoot" },
+		{ NULL, NULL, NULL },
+		{ "mpsax_Aim_Equip", "mpcax_Aim_Equip", "mpcax_Aim_Equip" },
+		"mpjxx_Jump_Fall", "mpjxx_Jump_Take_Off", 1.0f, 1.0f },
+	{ /* PA_TP_GRENADE */
+		{ "mgsxi_Idle", "mgcxi_Idle", "mgpxi_Prone_Idle" },
+		{ { "mgsxf_run", "mgsxb_run", "mgsxl_run", "mgsxr_run" },
+		  { "mgcxf_Run", "mgcxb_Run", "mgcxl_Run", "mgcxr_Run" },
+		  { "mgpxf_Prone_Forward", "mgpxb_Prone_Backward",
+		    "mgpxl_Prone_Left", "mgpxr_Prone_Right" } },
+		{ "mgsxx_Throw", "mgcxx_Throw", "mgpxx_Throw" },
+		{ "mgsxx_Pull_Pin", "mgcxx_Pull_Pin", "mgpxx_Pull_Pin" },
+		{ "mgsxx_Equip", "mgcxx_Equip", "mgpxx_Equip" },
+		"mgjxx_Jump_Fall", "mgjxx_Jump_Take_Off", 1.5f, 1.5f },
+	{ /* PA_TP_MISC (axe/sword/satchel/mine) */
+		{ "mxsxi_CS_idle", "mxcxi_CS_Idle", "mxpxi_CS_Prone_Idle" },
+		{ { "mxsxf_CS_Run", "mxsxb_CS_Run",
+		    "mxsxl_CS_Run", "mxsxr_CS_Run" },
+		  { "mxcxf_CS_Run", "mxcxb_CS_Run",
+		    "mxcxl_CS_Run", "mxcxr_CS_Run" },
+		  { "mxpxf_CS_Prone_Forward", "mxpxb_CS_Prone_Backward",
+		    "mxpxl_CS_Prone_Left", "mxpxr_CS_Prone_Right" } },
+		{ "mxsxx_CS_Toss", "mxcxx_CS_Toss", "mxpxx_CS_Toss" },
+		{ "mxsxx_CS_Pull_Pin", "mxcxx_CS_Pull_Pin",
+		  "mxpxx_CS_Pull_Pin" },
+		{ "mxsxx_CS_Equip", "mxcxx_CS_Equip", "mxpxx_CS_Prone_Equip" },
+		"mxjxx_Jump_Fall", "mxjxx_Jump_Take_Off", 1.0f, 1.0f },
 };
-static const char *pa_bodyAnimNames[4] = {
-	"idle", "run", "fire", "death"
-};
-static const paGr2Anim_t *pa_bodyAnims[4];
-static qboolean pa_bodyAnimsInit;
+/* TP reload anim basename for a phase (0 start/full, 1 single,
+   2 end) at a stance; pa_weapons tpReload is the standing
+   name with the stance char at [2].  Segmented inserts
+   _single/_end after _reload, revolver swaps dump_one for
+   one/two, Colt/Nambu not-empty is reload2. */
+static qboolean PA_TpReloadName( int widx, int stance, int phase,
+		qboolean clipEmpty, char *buf, int bufSize ) {
+	const paWeaponEntry_t *we = &pa_weapons[widx];
+	const char *base = we->tpReload;
+	char tmp[64];
+	const char *ins;
+	if ( !base ) {
+		const char *eq = pa_tpClasses[we->tpClass]
+			.equip[stance > 2 ? 0 : stance];
+		if ( !eq ) return qfalse;
+		Q_strncpyz( buf, eq, bufSize );
+		return qtrue;
+	}
+	Q_strncpyz( tmp, base, sizeof( tmp ) );
+	if ( stance == PA_STANCE_CROUCH ) tmp[2] = 'c';
+	else if ( stance == PA_STANCE_PRONE ) tmp[2] = 'p';
+	if ( we->reloadKind == PA_RELOAD_REVOLVER && phase > 0 ) {
+		char *d = Q_stristr( tmp, "dump_one" );
+		if ( d ) {
+			Com_sprintf( buf, bufSize, "%.*s%s%s",
+				(int)( d - tmp ), tmp,
+				phase == 1 ? "one" : "two", d + 8 );
+			return qtrue;
+		}
+	}
+	ins = NULL;
+	if ( we->reloadKind == PA_RELOAD_SEGMENTED && phase == 1 ) {
+		ins = "_single";
+	} else if ( we->reloadKind == PA_RELOAD_SEGMENTED
+	            && phase == 2 ) {
+		ins = "_end";
+	} else if ( phase == 0 && !clipEmpty
+	            && ( widx == 0 || widx == 2 ) ) {
+		ins = "2"; /* reload2 */
+	}
+	if ( ins ) {
+		char *d = Q_stristr( tmp, "_reload" );
+		if ( d ) {
+			int at = (int)( d - tmp ) + 7;
+			Com_sprintf( buf, bufSize, "%.*s%s%s",
+				at, tmp, ins, tmp + at );
+			return qtrue;
+		}
+	}
+	Q_strncpyz( buf, tmp, bufSize );
+	return qtrue;
+}
 static cvar_t *r_pa_bodyanim, *r_pa_bodyanim_force;
 static cvar_t *r_pa_bodyblend;
 static cvar_t *r_pa_rootmotion, *r_pa_animevents;
@@ -8096,18 +8985,36 @@ typedef struct {
 	int fireEndMs;
 	qboolean wasDead, wasFiring, seen;
 	float speed;
-	int state;
-	int locoState;		/* idle/run under the fire partition */
-	int prevLocoState;
+	vec3_t vel;		/* smoothed horizontal velocity */
+	float velZ;
+	int state;		/* coarse PA_ANIM_* for force/log */
+	const paGr2Anim_t *locoAnim;
+	char locoName[64];
+	const paGr2Anim_t *prevLocoAnim;
 	int locoBlendStartMs;
-	float prevLocoTime;	/* frozen (player_transitions.hat) */
-	int prevState;
+	float prevLocoTime;	/* frozen phase actually shown */
+	float lastLocoTime;	/* phase shown last frame */
+	const paGr2Anim_t *prevStateAnim;
 	int blendStartMs;
-	float prevAnimTime;	/* frozen */
+	float prevAnimTime;	/* frozen phase actually shown */
+	float lastStateTime;
+	qboolean locoMoving;
+	int stance;
+	int airSinceMs;
+	qboolean wasReloading, wasAimCharge;
+	int reloadSinceMs, reloadWeapon, reloadNeed;
+	qboolean reloadEmpty;
+	int aimSinceMs;
+	const paGr2Anim_t *upperAnim;
+	char upperName[64];
+	int upperSinceMs, upperEndMs;
+	qboolean upperActive;
+	float lastUpperTime;
+	int weapon;
 	float frameDt;
 	float runPhase;		/* root-motion-matched run clock */
 	float prevEventTime;	/* last loco anim time dispatched */
-	int prevEventAnim;
+	const paGr2Anim_t *prevEventAnim;
 	int stepCount;		/* autosteps dispatched */
 } paBodyEntState_t;
 /* Layer spec before per-model mask resolution:
@@ -8296,22 +9203,11 @@ static paBodyTeam_t *PA_BodyLoad( int team ) {
 				team, part, found );
 		}
 	}
-	if ( !pa_bodyAnimsInit ) {
-		int ai;
-		pa_bodyAnimsInit = qtrue;
-		for ( ai = 0; ai < 4; ai++ ) {
-			pa_bodyAnims[ai] =
-				PA_Gr2_LoadAnim( pa_bodyAnimPaths[ai] );
-			if ( !pa_bodyAnims[ai] ||
-					pa_bodyAnims[ai]->failed ) {
-				ri.Printf( PRINT_WARNING,
-					"PA_BodyAnim: %s (%s) failed, "
-					"bind-pose fallback for that state\n",
-					pa_bodyAnimNames[ai],
-					pa_bodyAnimPaths[ai] );
-			}
-		}
-	}
+	/* warm the common rifle set + death */
+	PA_BodyAnim( pa_tpClasses[PA_TP_RIFLE].idle[0] );
+	PA_BodyAnim( pa_tpClasses[PA_TP_RIFLE].move[0][0] );
+	PA_BodyAnim( pa_tpClasses[PA_TP_RIFLE].fire[0] );
+	PA_BodyAnim( PA_BODY_DEATH_ANIM );
 	return bt;
 }
 
@@ -8353,6 +9249,7 @@ static void PA_PlayerBodiesFrame( void ) {
 		int numSpecs = 0;
 		int team, dead, firing, si, v, ch, state, force;
 		int widx, tpSlot;
+		float paPitch = 0.0f;
 		qboolean haveGun = qfalse;
 		qboolean animated;
 		const paGr2Model_t *matsModel = NULL;
@@ -8364,366 +9261,573 @@ static void PA_PlayerBodiesFrame( void ) {
 		team = e->shaderRGBA[2] ? 1 : 0;
 		dead = ( e->shaderRGBA[3] & 1 ) ? 1 : 0;
 		firing = ( e->shaderRGBA[3] & 2 ) ? 1 : 0;
-		if ( drawnTeam[team] >= PA_BODY_POOL ) {
-			continue;
-		}
-		bt = PA_BodyLoad( team );
-		if ( !bt ) {
-			continue;
-		}
-		/* per-entity anim state from motion/death transitions */
-		es = &pa_bodyEnt[e->entityNumber & 1023];
-		if ( !es->seen ) {
-			es->seen = qtrue;
-			es->state = PA_ANIM_IDLE;
-			es->locoState = PA_ANIM_IDLE;
-			es->prevLocoState = PA_ANIM_IDLE;
-			es->prevState = PA_ANIM_IDLE;
-			es->locoBlendStartMs = now - 1000;
-			es->blendStartMs = now - 1000;
-			es->fireEndMs = now - 1000;
-			es->runPhase = ( e->entityNumber & 15 ) * 0.37f;
-			es->prevEventTime = -1.0f;
-			es->prevEventAnim = -1;
-			es->stepCount = 0;
-			VectorCopy( e->origin, es->lastOrigin );
-			es->lastMs = now;
-		}
-		if ( dead && !es->wasDead ) {
-			es->deadSinceMs = now;
-		}
-		es->wasDead = dead ? qtrue : qfalse;
-		if ( firing && !es->wasFiring ) {
-			es->fireSinceMs = now;
-		}
-		if ( !firing && es->wasFiring ) {
-			es->fireEndMs = now;
-		}
-		es->wasFiring = firing ? qtrue : qfalse;
-		es->frameDt = ( now > es->lastMs &&
-			now - es->lastMs < 1000 ) ?
-			( now - es->lastMs ) * 0.001f : 0.0f;
-		if ( now > es->lastMs && now - es->lastMs < 1000 ) {
-			vec3_t delta;
-			float dt = ( now - es->lastMs ) * 0.001f;
-			float inst;
-			VectorSubtract( e->origin, es->lastOrigin, delta );
-			delta[2] = 0;
-			inst = VectorLength( delta ) / dt;
-			if ( inst > 600.0f ) inst = 0.0f; /* teleport */
-			es->speed += ( inst - es->speed ) *
-				( dt * 8.0f > 1.0f ? 1.0f : dt * 8.0f );
-		}
-		VectorCopy( e->origin, es->lastOrigin );
-		es->lastMs = now;
-		/* Locomotion (idle/run) is the lower-body base;
-		   firing is an upper_body partition overlay, per
-		   include.hag.  State changes cross-blend frozen
-		   over 0.2s (player_transitions.hat default).
-		   r_pa_bodyblend 0 = old hard-switch single anim. */
 		{
-			int loco;
+			int stance = ( e->shaderRGBA[3] >> 3 ) & 3;
+			int reloading = ( e->shaderRGBA[3] & 4 ) ? 1 : 0;
+			int aimCharge = ( e->shaderRGBA[3] & 32 ) ? 1 : 0;
+			int reloadCount = ( e->skinNum & PA_SKIN_COUNT_MASK )
+				>> PA_SKIN_COUNT_SHIFT;
+			qboolean reloadEmpty =
+				( e->skinNum & PA_SKIN_RELOAD_EMPTY )
+				? qtrue : qfalse;
+			const paTpClass_t *tc;
+			const paGr2Anim_t *locoAnim = NULL;
+			const paGr2Anim_t *upperAnim = NULL;
+			char locoName[64] = "", upperName[64] = "";
+			float locoTime = 0.0f, upperTime = 0.0f;
+			qboolean locoLoop = qtrue, upperLoop = qtrue;
+			qboolean upperActive = qfalse, moving = qfalse;
 			float phase = ( e->entityNumber & 15 ) * 0.37f;
-			float locoTime = now * 0.001f + phase;
 			qboolean blend = ( r_pa_bodyblend &&
 				r_pa_bodyblend->integer ) ? qtrue : qfalse;
-			if ( es->speed > 50.0f ) {
-				loco = PA_ANIM_RUN;
-			} else if ( es->speed < 30.0f ) {
-				loco = PA_ANIM_IDLE;
-			} else {
-				loco = es->locoState;
+			int dir = 0, st3;
+			if ( drawnTeam[team] >= PA_BODY_POOL ) {
+				continue;
 			}
-			/* Root motion: advance the run clock at
-			   entity speed / authored cycle speed
-			   (LoopTranslation/duration, ~246 u/s) so
-			   feet match ground travel instead of
-			   wall-clock sliding.  r_pa_rootmotion 0
-			   restores wall-clock phase. */
-			if ( loco == PA_ANIM_RUN &&
-					r_pa_rootmotion &&
-					r_pa_rootmotion->integer &&
-					pa_bodyAnimsInit &&
-					pa_bodyAnims[PA_ANIM_RUN] ) {
-				float rootSpeed = PA_Gr2_AnimRootSpeed(
-					pa_bodyAnims[PA_ANIM_RUN] );
-				if ( rootSpeed > 1.0f ) {
-					float ratio = es->speed /
-						rootSpeed;
-					if ( ratio < 0.4f ) ratio = 0.4f;
-					if ( ratio > 1.8f ) ratio = 1.8f;
-					es->runPhase +=
-						es->frameDt * ratio;
-				} else {
-					es->runPhase += es->frameDt;
+			bt = PA_BodyLoad( team );
+			if ( !bt ) {
+				continue;
+			}
+			widx = ( e->skinNum & PA_SKIN_WEAPON_MASK ) - 1;
+			if ( widx < 0 || widx >= PA_NUM_WEAPONS ) {
+				widx = PA_DEFAULT_WEAPON;
+			}
+			tc = &pa_tpClasses[pa_weapons[widx].tpClass];
+			/* aim pitch: spine/gun follow view pitch
+			   (approximation of retail aim controllers) */
+			{
+				float s = e->axis[0][2];
+				if ( s < -1.0f ) s = -1.0f;
+				if ( s > 1.0f ) s = 1.0f;
+				paPitch = asinf( s );
+				if ( paPitch < -0.9f ) paPitch = -0.9f;
+				if ( paPitch > 0.9f ) paPitch = 0.9f;
+				paPitch *= 0.7f;
+				if ( dead || stance == PA_STANCE_PRONE ) {
+					paPitch = 0.0f;
 				}
-				locoTime = es->runPhase;
 			}
-			if ( loco != es->locoState ) {
-				es->prevLocoState = es->locoState;
-				es->prevLocoTime = locoTime;
-				es->locoBlendStartMs = now;
-				es->locoState = loco;
-				es->prevEventAnim = -1;
+			/* per-entity anim state; reset on first sight,
+			   respawn, teleport or a long unseen gap (map
+			   change reuses entity numbers) */
+			es = &pa_bodyEnt[e->entityNumber & 1023];
+			{
+				vec3_t delta;
+				float dist;
+				VectorSubtract( e->origin, es->lastOrigin,
+					delta );
+				dist = VectorLength( delta );
+				if ( !es->seen || now - es->lastMs > 2000
+				     || dist > 400.0f
+				     || ( es->wasDead && !dead ) ) {
+					memset( es, 0, sizeof( *es ) );
+					es->seen = qtrue;
+					es->state = PA_ANIM_IDLE;
+					es->locoBlendStartMs = now - 1000;
+					es->blendStartMs = now - 1000;
+					es->fireEndMs = now - 1000;
+					es->upperEndMs = now - 1000;
+					es->runPhase = phase;
+					es->prevEventTime = -1.0f;
+					es->weapon = widx;
+					es->stance = stance;
+					VectorCopy( e->origin,
+						es->lastOrigin );
+					es->lastMs = now;
+				}
 			}
-			/* Animation events: Granny text events
-			   (none in PA retail data) plus the .hag
-			   autosteps_run footfalls at half-cycle
-			   boundaries.  Renderer has no sound
-			   access, so dispatch is counted and
-			   optionally logged (r_pa_animevents 1)
-			   for a future cgame sound hook. */
-			if ( pa_bodyAnimsInit &&
-					pa_bodyAnims[loco] &&
-					!pa_bodyAnims[loco]->failed &&
-					es->prevEventAnim == loco &&
-					es->prevEventTime >= 0.0f &&
-					locoTime > es->prevEventTime &&
-					locoTime - es->prevEventTime <
-						2.0f ) {
-				paGr2TextEvent_t evs[8];
-				int nEv = PA_Gr2_AnimEventsBetween(
-					pa_bodyAnims[loco],
-					es->prevEventTime, locoTime,
-					qtrue, evs, 8 );
-				int ei;
-				for ( ei = 0; ei < nEv && ei < 8;
-						ei++ ) {
-					if ( r_pa_animevents &&
-						r_pa_animevents->
-							integer ) {
-						ri.Printf( PRINT_ALL,
-						"PA_BodyAnimEvent: ent %i"
-						" %s %s\n",
-						e->entityNumber,
-						evs[ei].trackName,
-						evs[ei].text );
+			es->frameDt = ( now > es->lastMs &&
+				now - es->lastMs < 1000 ) ?
+				( now - es->lastMs ) * 0.001f : 0.0f;
+			if ( es->frameDt > 0.0f ) {
+				vec3_t delta;
+				float dt = es->frameDt, inst, k;
+				VectorSubtract( e->origin, es->lastOrigin,
+					delta );
+				es->velZ = delta[2] / dt;
+				delta[2] = 0;
+				inst = VectorLength( delta ) / dt;
+				if ( inst > 600.0f ) {
+					inst = 0.0f; /* teleport */
+					VectorClear( es->vel );
+				} else {
+					k = dt * 8.0f > 1.0f ? 1.0f
+						: dt * 8.0f;
+					es->vel[0] += ( delta[0] / dt
+						- es->vel[0] ) * k;
+					es->vel[1] += ( delta[1] / dt
+						- es->vel[1] ) * k;
+					es->vel[2] = 0;
+				}
+				es->speed += ( inst - es->speed ) *
+					( dt * 8.0f > 1.0f ? 1.0f
+						: dt * 8.0f );
+			}
+			VectorCopy( e->origin, es->lastOrigin );
+			es->lastMs = now;
+			/* edges */
+			if ( dead && !es->wasDead ) {
+				es->deadSinceMs = now;
+				es->prevStateAnim = es->locoAnim;
+				es->prevAnimTime = es->lastLocoTime;
+				es->blendStartMs = now;
+			}
+			es->wasDead = dead ? qtrue : qfalse;
+			if ( firing && !es->wasFiring ) {
+				es->fireSinceMs = now;
+			}
+			if ( !firing && es->wasFiring ) {
+				es->fireEndMs = now;
+			}
+			es->wasFiring = firing ? qtrue : qfalse;
+			if ( reloading && !es->wasReloading ) {
+				es->reloadSinceMs = now;
+				es->reloadWeapon = widx;
+				es->reloadNeed = reloadCount;
+				es->reloadEmpty = reloadEmpty;
+			}
+			es->wasReloading = reloading ? qtrue : qfalse;
+			if ( aimCharge && !es->wasAimCharge ) {
+				es->aimSinceMs = now;
+			}
+			es->wasAimCharge = aimCharge ? qtrue : qfalse;
+			if ( stance == PA_STANCE_AIR
+			     && es->stance != PA_STANCE_AIR ) {
+				es->airSinceMs = now;
+			}
+			es->stance = stance;
+			es->weapon = widx;
+			/* direction-aware loco from smoothed velocity
+			   in the facing frame */
+			{
+				float yaw0 = atan2f( e->axis[0][1],
+					e->axis[0][0] );
+				float fc = es->vel[0] * cosf( yaw0 )
+					+ es->vel[1] * sinf( yaw0 );
+				float lc = -es->vel[0] * sinf( yaw0 )
+					+ es->vel[1] * cosf( yaw0 );
+				if ( es->speed > 40.0f ) {
+					if ( fabsf( fc ) >= fabsf( lc ) ) {
+						dir = fc >= 0 ? 0 : 1;
+					} else {
+						dir = lc >= 0 ? 2 : 3;
 					}
 				}
-				if ( loco == PA_ANIM_RUN &&
-						pa_bodyAnims[loco]->
-							duration > 0.0f ) {
-					float half = pa_bodyAnims[loco]->
-						duration * 0.5f;
-					int steps = (int)( locoTime /
-						half ) -
-						(int)( es->
-						prevEventTime / half );
-					if ( steps > 0 && steps < 8 ) {
-						es->stepCount += steps;
-						if ( r_pa_animevents &&
-							r_pa_animevents->
-								integer ) {
-							ri.Printf(
-							PRINT_ALL,
-							"PA_BodyAnimEvent:"
-							" ent %i"
-							" autostep %i"
-							" speed %.0f\n",
+			}
+			st3 = stance > 2 ? 0 : stance;
+			force = r_pa_bodyanim_force->integer;
+			/* ---- locomotion base ---- */
+			if ( dead ) {
+				Q_strncpyz( locoName, "death",
+					sizeof( locoName ) );
+				locoAnim = PA_BodyAnim( PA_BODY_DEATH_ANIM );
+				locoTime = ( now - es->deadSinceMs )
+					* 0.001f;
+				locoLoop = qfalse;
+			} else if ( stance == PA_STANCE_AIR ) {
+				const char *jn = ( es->velZ > 60.0f
+					&& now - es->airSinceMs < 350
+					&& tc->jumpTake )
+					? tc->jumpTake : tc->jumpFall;
+				Q_strncpyz( locoName, jn,
+					sizeof( locoName ) );
+				locoAnim = PA_BodyAnim( jn );
+				locoTime = ( now - es->airSinceMs )
+					* 0.001f;
+				locoLoop = qfalse;
+				moving = qtrue;
+			} else {
+				float on = stance == PA_STANCE_PRONE
+					? 18.0f : stance == PA_STANCE_CROUCH
+					? 40.0f : 50.0f;
+				float off = stance == PA_STANCE_PRONE
+					? 9.0f : stance == PA_STANCE_CROUCH
+					? 22.0f : 30.0f;
+				if ( es->speed > on ) {
+					moving = qtrue;
+				} else if ( es->speed < off ) {
+					moving = qfalse;
+				} else {
+					moving = es->locoMoving;
+				}
+				es->locoMoving = moving;
+				if ( moving ) {
+					const char *mn = tc->move[st3][dir];
+					Q_strncpyz( locoName, mn,
+						sizeof( locoName ) );
+					locoAnim = PA_BodyAnim( mn );
+					if ( !locoAnim ) {
+						locoAnim = PA_BodyAnim(
+							tc->move[st3][0] );
+					}
+					/* root-motion clock: feet
+					   match ground travel */
+					if ( r_pa_rootmotion
+					     && r_pa_rootmotion->integer
+					     && locoAnim ) {
+						float rs = PA_Gr2_AnimRootSpeed(
+							locoAnim );
+						if ( rs > 1.0f ) {
+							float ratio = es->speed
+								/ rs;
+							if ( ratio < 0.4f )
+								ratio = 0.4f;
+							if ( ratio > 1.8f )
+								ratio = 1.8f;
+							es->runPhase +=
+								es->frameDt
+								* ratio;
+						} else {
+							es->runPhase +=
+								es->frameDt;
+						}
+						locoTime = es->runPhase;
+					} else {
+						locoTime = now * 0.001f
+							+ phase;
+					}
+				} else {
+					Q_strncpyz( locoName, tc->idle[st3],
+						sizeof( locoName ) );
+					locoAnim = PA_BodyAnim( tc->idle[st3] );
+					locoTime = now * 0.001f + phase;
+				}
+			}
+			if ( !locoAnim ) { /* class fallback: rifle idle */
+				locoAnim = PA_BodyAnim(
+					pa_tpClasses[PA_TP_RIFLE].idle[st3] );
+			}
+			/* ---- upper-body overlay ---- */
+			if ( !dead && reloading ) {
+				const paWeaponEntry_t *we =
+					&pa_weapons[es->reloadWeapon];
+				float t = ( now - es->reloadSinceMs )
+					* 0.001f;
+				int phaseIdx = 0;
+				float phaseDur = we->reloadDur;
+				float phaseT = t;
+				if ( we->reloadKind == PA_RELOAD_SEGMENTED ) {
+					if ( t < we->reloadDur ) {
+						phaseIdx = 0;
+						phaseDur = we->reloadDur;
+						phaseT = t;
+					} else if ( t < we->reloadDur
+						+ we->reloadSeg
+						  * es->reloadNeed ) {
+						phaseIdx = 1;
+						phaseDur = we->reloadSeg;
+						phaseT = t - we->reloadDur;
+						phaseT -= (int)( phaseT
+							/ phaseDur )
+							* phaseDur;
+					} else {
+						phaseIdx = 2;
+						phaseDur = we->reloadEnd;
+						phaseT = t - we->reloadDur
+							- we->reloadSeg
+							  * es->reloadNeed;
+					}
+				} else if ( we->reloadKind
+				            == PA_RELOAD_REVOLVER ) {
+					if ( t < we->reloadDur ) {
+						phaseIdx = 0;
+						phaseDur = we->reloadDur;
+						phaseT = t;
+					} else {
+						phaseIdx = es->reloadNeed > 3
+							? 2 : 1;
+						phaseDur = es->reloadNeed > 3
+							? we->reloadEnd
+							: we->reloadSeg;
+						phaseT = t - we->reloadDur;
+					}
+				} else if ( !es->reloadEmpty
+				            && we->reloadDur2 > 0 ) {
+					phaseDur = we->reloadDur2;
+				}
+				if ( PA_TpReloadName( es->reloadWeapon,
+						stance, phaseIdx,
+						es->reloadEmpty,
+						upperName,
+						sizeof( upperName ) ) ) {
+					upperAnim = PA_BodyAnim( upperName );
+				}
+				if ( upperAnim && phaseDur > 0.0f ) {
+					upperTime = phaseT
+						* upperAnim->duration
+						/ phaseDur;
+				} else {
+					upperTime = phaseT;
+				}
+				upperLoop = qfalse;
+				upperActive = upperAnim ? qtrue : qfalse;
+			} else if ( !dead && aimCharge
+			            && tc->charge[st3] ) {
+				/* grenade pull-pin / satchel charge */
+				Q_strncpyz( upperName, tc->charge[st3],
+					sizeof( upperName ) );
+				upperAnim = PA_BodyAnim( upperName );
+				upperTime = ( now - es->aimSinceMs )
+					* 0.001f * tc->chargeRate;
+				upperLoop = qfalse;
+				upperActive = upperAnim ? qtrue : qfalse;
+			} else if ( !dead && firing ) {
+				const char *fn = tc->fire[st3];
+				if ( widx == 18 || widx == 19 ) {
+					fn = stance == PA_STANCE_CROUCH
+						? "mrcxx_melee"
+						: "mrsxx_melee";
+				} else if ( widx == 23 ) {
+					fn = stance == PA_STANCE_CROUCH
+						? "mxcxx_CS_Throw_Underhand"
+						: stance == PA_STANCE_PRONE
+						? "mxpxx_CS_Toss"
+						: "mxsxx_CS_Throw_Underhand";
+				} else if ( widx == 17 ) {
+					fn = stance == PA_STANCE_CROUCH
+						? "mmcai_Aim_Shoot_Shotgun"
+						: stance == PA_STANCE_PRONE
+						? "mmpai_Aim_Shoot_Shotgun"
+						: "mmsai_Aim_Shoot_Shotgun";
+				}
+				Q_strncpyz( upperName, fn,
+					sizeof( upperName ) );
+				upperAnim = PA_BodyAnim( fn );
+				if ( !upperAnim ) {
+					upperAnim = PA_BodyAnim( tc->fire[st3] );
+				}
+				upperTime = ( now - es->fireSinceMs )
+					* 0.001f * tc->fireRate;
+				upperLoop = qtrue;
+				upperActive = upperAnim ? qtrue : qfalse;
+			}
+			/* upper fade edges */
+			if ( upperActive && ( !es->upperActive
+			     || es->upperAnim != upperAnim ) ) {
+				es->upperSinceMs = now;
+			}
+			if ( !upperActive && es->upperActive ) {
+				es->upperEndMs = now;
+			}
+			es->upperActive = upperActive;
+			if ( upperActive ) es->upperAnim = upperAnim;
+			/* loco cross-blend from the phase actually
+			   shown last frame (not wall-clock) */
+			if ( locoAnim != es->locoAnim ) {
+				es->prevLocoAnim = es->locoAnim;
+				es->prevLocoTime = es->lastLocoTime;
+				es->locoBlendStartMs = now;
+				es->prevEventAnim = NULL;
+				if ( Q_stricmp( locoName, es->locoName )
+				     || Q_stricmp( upperName,
+						es->upperName ) ) {
+					ri.Printf( PRINT_ALL,
+						"PA_BodyAnim: ent %i team %i loco %s upper %s stance %i speed %.0f dead %i firing %i reloading %i weapon %i\n",
+						e->entityNumber, team,
+						locoName,
+						upperName[0] ? upperName : "-",
+						stance, es->speed, dead,
+						firing, reloading, widx );
+				}
+			} else if ( Q_stricmp( upperName, es->upperName )
+			            && upperName[0] ) {
+				ri.Printf( PRINT_ALL,
+					"PA_BodyAnim: ent %i team %i loco %s upper %s stance %i speed %.0f dead %i firing %i reloading %i weapon %i\n",
+					e->entityNumber, team, locoName,
+					upperName, stance, es->speed, dead,
+					firing, reloading, widx );
+			}
+			Q_strncpyz( es->locoName, locoName,
+				sizeof( es->locoName ) );
+			Q_strncpyz( es->upperName, upperName,
+				sizeof( es->upperName ) );
+			es->locoAnim = locoAnim;
+			es->lastLocoTime = locoTime;
+			es->lastStateTime = locoTime;
+			/* autostep events at half-cycle boundaries */
+			if ( moving && !dead && locoAnim
+			     && locoAnim->duration > 0.0f
+			     && es->prevEventAnim == locoAnim
+			     && es->prevEventTime >= 0.0f
+			     && locoTime > es->prevEventTime
+			     && locoTime - es->prevEventTime < 2.0f ) {
+				float half = locoAnim->duration * 0.5f;
+				int steps = (int)( locoTime / half )
+					- (int)( es->prevEventTime / half );
+				if ( steps > 0 && steps < 8 ) {
+					es->stepCount += steps;
+					if ( r_pa_animevents
+					     && r_pa_animevents->integer ) {
+						ri.Printf( PRINT_ALL,
+							"PA_BodyAnimEvent: ent %i autostep %i speed %.0f\n",
 							e->entityNumber,
 							es->stepCount,
 							es->speed );
-						}
 					}
 				}
 			}
-			es->prevEventAnim = loco;
+			es->prevEventAnim = locoAnim;
 			es->prevEventTime = locoTime;
-			if ( dead ) {
-				state = PA_ANIM_DEATH;
-			} else if ( firing ) {
-				state = PA_ANIM_FIRE;
-			} else {
-				state = loco;
-			}
-			force = r_pa_bodyanim_force->integer;
-			if ( force >= 0 && force <= 3 ) {
-				state = force;
-			}
-			if ( state != es->state ) {
-				ri.Printf( PRINT_ALL,
-					"PA_BodyAnim: ent %i team %i "
-					"%s -> %s speed %.0f dead %i "
-					"firing %i\n",
-					e->entityNumber, team,
-					pa_bodyAnimNames[es->state],
-					pa_bodyAnimNames[state],
-					es->speed, dead, firing );
-				es->prevState = es->state;
-				es->prevAnimTime = locoTime;
-				es->blendStartMs = now;
-				es->state = state;
-			}
+			state = dead ? PA_ANIM_DEATH
+				: firing ? PA_ANIM_FIRE
+				: moving ? PA_ANIM_RUN : PA_ANIM_IDLE;
+			es->state = state;
+			/* ---- build layer specs ---- */
 			animated = qfalse;
-			if ( r_pa_bodyanim->integer &&
-					pa_bodyAnimsInit ) {
-				float bf = 1.0f;
-				if ( blend && now - es->blendStartMs <
-						200 ) {
-					bf = ( now -
-						es->blendStartMs ) /
-						200.0f;
-					bf = bf * bf * ( 3.0f -
-						2.0f * bf );
-				}
-				if ( !blend || dead ||
-						force >= 0 ) {
-					float atime;
-					qboolean aloop = qtrue;
-					if ( state == PA_ANIM_DEATH &&
-							force !=
-							PA_ANIM_DEATH ) {
-						atime = ( now -
-							es->deadSinceMs )
-							* 0.001f;
-						aloop = qfalse;
-					} else if ( state ==
-							PA_ANIM_FIRE &&
-							force !=
-							PA_ANIM_FIRE ) {
-						atime = ( now -
-							es->fireSinceMs )
-							* 0.001f;
-					} else {
-						atime = locoTime;
+			if ( r_pa_bodyanim->integer ) {
+				if ( force >= 0 && force <= 7 ) {
+					const char *fn2 = NULL;
+					float ft = now * 0.001f + phase;
+					qboolean floop = qtrue;
+					char rname[64];
+					switch ( force ) {
+					case 0: fn2 = tc->idle[0]; break;
+					case 1: fn2 = tc->move[0][0]; break;
+					case 2: fn2 = tc->fire[0]; break;
+					case 3: fn2 = PA_BODY_DEATH_ANIM;
+						floop = qfalse; break;
+					case 4: fn2 = tc->idle[1]; break;
+					case 5: fn2 = tc->idle[2]; break;
+					case 6:
+						if ( PA_TpReloadName( widx,
+								0, 0, qtrue,
+								rname,
+								sizeof( rname ) ) ) {
+							fn2 = rname;
+						}
+						break;
+					default: fn2 = tc->jumpFall;
+						floop = qfalse; break;
 					}
-					if ( blend && bf < 1.0f &&
-							es->prevState !=
-							state &&
-							pa_bodyAnims[
-							es->prevState] &&
-							!pa_bodyAnims[
-							es->prevState]->
-							failed ) {
+					if ( fn2 ) {
 						specs[numSpecs].anim =
-							pa_bodyAnims[
-							es->prevState];
-						specs[numSpecs].time =
-							es->prevAnimTime;
-						specs[numSpecs].loop =
-							qfalse;
-						specs[numSpecs].weight =
-							1.0f - bf;
-						specs[numSpecs].maskKind =
-							0;
+							PA_BodyAnim( fn2 );
+						specs[numSpecs].time = ft;
+						specs[numSpecs].loop = floop;
+						specs[numSpecs].weight = 1.0f;
+						specs[numSpecs].maskKind = 0;
 						numSpecs++;
 					}
-					specs[numSpecs].anim =
-						pa_bodyAnims[state];
-					specs[numSpecs].time = atime;
-					specs[numSpecs].loop = aloop;
+				} else if ( dead || !blend ) {
+					float bf = 1.0f;
+					if ( blend && dead
+					     && now - es->blendStartMs < 200
+					     && es->prevStateAnim ) {
+						bf = ( now - es->blendStartMs )
+							/ 200.0f;
+						bf = bf * bf
+							* ( 3.0f - 2.0f * bf );
+						specs[numSpecs].anim =
+							es->prevStateAnim;
+						specs[numSpecs].time =
+							es->prevAnimTime;
+						specs[numSpecs].loop = qfalse;
+						specs[numSpecs].weight =
+							1.0f - bf;
+						specs[numSpecs].maskKind = 0;
+						numSpecs++;
+					}
+					specs[numSpecs].anim = locoAnim;
+					specs[numSpecs].time = locoTime;
+					specs[numSpecs].loop = locoLoop;
 					specs[numSpecs].weight = bf;
 					specs[numSpecs].maskKind = 0;
 					numSpecs++;
-				} else {
-					/* loco base (+ frozen
-					   cross-fade), fire upper */
-					float lf = 1.0f, ff = 0.0f;
-					float fireTime = 0.0f;
-					int baseSpecs, bi;
-					if ( now - es->locoBlendStartMs
-							< 200 ) {
-						lf = ( now -
-							es->locoBlendStartMs )
-							/ 200.0f;
-						lf = lf * lf * ( 3.0f -
-							2.0f * lf );
+					if ( !dead && upperActive ) {
+						specs[numSpecs].anim =
+							upperAnim;
+						specs[numSpecs].time =
+							upperTime;
+						specs[numSpecs].loop =
+							upperLoop;
+						specs[numSpecs].weight = 1.0f;
+						specs[numSpecs].maskKind = 1;
+						numSpecs++;
 					}
-					if ( firing ) {
-						ff = ( now -
-							es->fireSinceMs )
+				} else {
+					/* loco base (+ frozen cross-fade)
+					   with upper partition overlay */
+					float lf = 1.0f, ff = 0.0f;
+					int baseSpecs, bi;
+					if ( now - es->locoBlendStartMs < 200 ) {
+						lf = ( now
+							- es->locoBlendStartMs )
 							/ 200.0f;
-						if ( ff > 1.0f ) {
-							ff = 1.0f;
-						}
-						fireTime = ( now -
-							es->fireSinceMs )
-							* 0.001f;
-					} else if ( now - es->fireEndMs
-							< 200 &&
-							es->fireEndMs >
-							es->fireSinceMs ) {
-						ff = 1.0f - ( now -
-							es->fireEndMs ) /
-							200.0f;
-						fireTime = ( es->fireEndMs -
-							es->fireSinceMs )
-							* 0.001f;
+						lf = lf * lf
+							* ( 3.0f - 2.0f * lf );
+					}
+					if ( upperActive ) {
+						ff = ( now - es->upperSinceMs )
+							/ 150.0f;
+						if ( ff > 1.0f ) ff = 1.0f;
+					} else if ( now - es->upperEndMs < 150
+					            && es->upperAnim ) {
+						ff = 1.0f - ( now
+							- es->upperEndMs )
+							/ 150.0f;
+						upperAnim = es->upperAnim;
+						upperTime = es->lastUpperTime;
+						upperLoop = qfalse;
 					}
 					if ( ff < 0.0f ) ff = 0.0f;
-					if ( lf < 1.0f &&
-							es->prevLocoState !=
-							loco ) {
+					if ( lf < 1.0f && es->prevLocoAnim
+					     && es->prevLocoAnim != locoAnim ) {
 						specs[numSpecs].anim =
-							pa_bodyAnims[
-							es->prevLocoState];
+							es->prevLocoAnim;
 						specs[numSpecs].time =
 							es->prevLocoTime;
-						specs[numSpecs].loop =
-							qfalse;
+						specs[numSpecs].loop = qfalse;
 						specs[numSpecs].weight =
 							1.0f - lf;
 						specs[numSpecs].maskKind =
 							ff > 0.0f ? 2 : 0;
 						numSpecs++;
 					}
-					specs[numSpecs].anim =
-						pa_bodyAnims[loco];
+					specs[numSpecs].anim = locoAnim;
 					specs[numSpecs].time = locoTime;
-					specs[numSpecs].loop = qtrue;
+					specs[numSpecs].loop = locoLoop;
 					specs[numSpecs].weight = lf;
 					specs[numSpecs].maskKind =
 						ff > 0.0f ? 2 : 0;
 					numSpecs++;
 					baseSpecs = numSpecs;
-					if ( ff > 0.0f &&
-							pa_bodyAnims[
-							PA_ANIM_FIRE] &&
-							!pa_bodyAnims[
-							PA_ANIM_FIRE]->
-							failed ) {
-						/* upper: loco fades
-						   out as fire fades in */
+					if ( ff > 0.0f && upperAnim ) {
 						if ( ff < 1.0f ) {
 							for ( bi = 0;
-								bi <
-								baseSpecs;
-								bi++ ) {
-								specs[
-								numSpecs]
-								= specs[bi];
-								specs[
-								numSpecs]
-								.weight *=
-								1.0f - ff;
-								specs[
-								numSpecs]
-								.maskKind
-								= 1;
+							      bi < baseSpecs
+							      && numSpecs < 7;
+							      bi++ ) {
+								specs[numSpecs]
+									= specs[bi];
+								specs[numSpecs]
+									.weight *=
+									1.0f - ff;
+								specs[numSpecs]
+									.maskKind = 1;
 								numSpecs++;
 							}
 						}
 						specs[numSpecs].anim =
-							pa_bodyAnims[
-							PA_ANIM_FIRE];
+							upperAnim;
 						specs[numSpecs].time =
-							fireTime;
+							upperTime;
 						specs[numSpecs].loop =
-							qtrue;
+							upperLoop;
 						specs[numSpecs].weight = ff;
 						specs[numSpecs].maskKind = 1;
 						numSpecs++;
 					}
+					if ( upperActive ) {
+						es->lastUpperTime = upperTime;
+					}
 				}
 				{
 					int si2;
-					for ( si2 = 0; si2 < numSpecs;
-							si2++ ) {
-						if ( specs[si2].anim &&
-							!specs[si2].anim->
-							failed &&
-							specs[si2].weight >
-							0.0f ) {
+					for ( si2 = 0; si2 < numSpecs; si2++ ) {
+						if ( specs[si2].anim
+						     && !specs[si2].anim->failed
+						     && specs[si2].weight
+						        > 0.0f ) {
 							animated = qtrue;
 						}
 					}
@@ -8745,10 +9849,6 @@ static void PA_PlayerBodiesFrame( void ) {
 		   skeleton root scaleShear (1.08) rides in worldAxis
 		   length, and the weapon itself is scale 1.0.  Bind
 		   pose (bodyanim off) uses the bind transform as-is. */
-		widx = e->skinNum - 1;
-		if ( widx < 0 || widx >= PA_NUM_WEAPONS ) {
-			widx = PA_DEFAULT_WEAPON;
-		}
 		tpSlot = drawn;
 		if ( r_pa_tpweapon->integer && bt->models[0] &&
 		     bt->models[0]->numBones <= 1024 ) {
@@ -8881,6 +9981,28 @@ static void PA_PlayerBodiesFrame( void ) {
 					sp = posedPos;
 					sn = posedNrm;
 				}
+				if ( paPitch != 0.0f && !dead ) {
+					/* spine pitch: rotate upper body about
+					   the left axis through z=45, weight
+					   ramping in by height */
+					float wgt = ( sp[2] - 40.0f ) / 30.0f;
+					float a2, ca, sa, px, pz, nx, nz;
+					if ( wgt < 0.0f ) wgt = 0.0f;
+					if ( wgt > 1.0f ) wgt = 1.0f;
+					a2 = paPitch * wgt;
+					ca = cosf( a2 ); sa = sinf( a2 );
+					px = sp[0] * ca - ( sp[2] - 45.0f ) * sa;
+					pz = 45.0f + sp[0] * sa
+						+ ( sp[2] - 45.0f ) * ca;
+					nx = sn[0] * ca - sn[2] * sa;
+					nz = sn[0] * sa + sn[2] * ca;
+					posedPos[0] = px; posedPos[1] = sp[1];
+					posedPos[2] = pz;
+					posedNrm[0] = nx; posedNrm[1] = sn[1];
+					posedNrm[2] = nz;
+					sp = posedPos;
+					sn = posedNrm;
+				}
 				if ( dead && !animated ) {
 					/* pitch back about left axis:
 					   fwd->up, up->-fwd */
@@ -8945,7 +10067,7 @@ static void PA_PlayerBodiesFrame( void ) {
 					ri.Printf( PRINT_ALL,
 						"PA_TpWeapon: ent %i team %i state %s weapon [%i] %s surfs %i JO_gun model (%.1f %.1f %.1f) barrel (%.2f %.2f %.2f)\n",
 						e->entityNumber, team,
-						pa_bodyAnimNames[state],
+						es->locoName,
 						widx,
 						pa_weapons[widx].hag,
 						vm->numSurfs,
@@ -9007,6 +10129,18 @@ static void PA_PlayerBodiesFrame( void ) {
 							  + gunAxis[1][r2] * sn[2];
 						}
 						(void)a;
+						if ( paPitch != 0.0f && !dead ) {
+							float ca = cosf( paPitch );
+							float sa = sinf( paPitch );
+							float px = pp[0] * ca
+								- ( pp[2] - 45.0f ) * sa;
+							float pz = 45.0f + pp[0] * sa
+								+ ( pp[2] - 45.0f ) * ca;
+							float nx = pn[0] * ca - pn[2] * sa;
+							float nz = pn[0] * sa + pn[2] * ca;
+							pp[0] = px; pp[2] = pz;
+							pn[0] = nx; pn[2] = nz;
+						}
 						if ( dead && !animated ) {
 							for ( ch = 0;
 							      ch < 3;

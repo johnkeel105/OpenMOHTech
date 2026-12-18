@@ -398,6 +398,30 @@ movement on the server game.
 // entityState_t->eFlags
 // su44: eFlags used in MoHAA
 #define EF_PA_FIRING  0x00000001 // OpenMOHTech PA: player fired recently (fire-anim trigger; bit 0 was unused, inside the 16-bit net field)
+// OpenMOHTech PA player-body state packing.  eFlags has only
+// two free bits left in its 16-bit net field, so stance/reload
+// ride in skinNum (16-bit, already repurposed on PA maps to
+// carry the PA weapon index+1; no .tik skin exists there):
+//   bits 0-4   weapon index + 1 (0 = unknown)
+//   bits 5-6   stance: PA_STANCE_*
+//   bit  7     reloading (TP reload anim, rising edge = start)
+//   bit  8     aiming (guns) / charging a throw (explosives)
+//   bits 9-12  rounds the reload will add (segmented phases)
+// cgame unpacks these into the 'PB' marker shaderRGBA[3]
+// (bit0 dead, bit1 firing, bit2 reloading, bits3-4 stance,
+// bit5 aim/charge) and passes skinNum through for the count.
+#define PA_SKIN_WEAPON_MASK   0x001F
+#define PA_SKIN_STANCE_SHIFT  5
+#define PA_SKIN_STANCE_MASK   0x0060
+#define PA_SKIN_RELOADING     0x0080
+#define PA_SKIN_AIMCHARGE     0x0100
+#define PA_SKIN_COUNT_SHIFT   9
+#define PA_SKIN_COUNT_MASK    0x1E00
+#define PA_SKIN_RELOAD_EMPTY  0x2000 /* clip was empty (reload vs reload2) */
+#define PA_STANCE_STAND  0
+#define PA_STANCE_CROUCH 1
+#define PA_STANCE_PRONE  2
+#define PA_STANCE_AIR    3
 #define EF_EVERYFRAME 0x00000008
 #define EF_CLIMBWALL  0x00000010
 #define EF_UNARMED    0x00000020 // su44: this player has his weapon holstered

@@ -340,38 +340,35 @@ void UILayout::ProcessCommands(bool bFullLoad)
                 widget->ProcessEvent(ev);
             };
 
-            // Align the retail grey arrow bars with their rows: bars
-            // are authored in 1024x768 (y 156, pitch 54) while text/
-            // boxes are 640x480 (y 100, pitch ~34), and both now
-            // render at the inherited 1024 scale, leaving every row
-            // sitting above its band. Centre each bar (h 34) on its
-            // text row (h 16): bar y = text y - 9.
-            {
-                static const struct {
-                    const char *bar;
-                    const char *y;
-                } bars[] = {
-                    {"SquadCommandsBar", "91"},   {"PlayerBleedingBar", "125"},
-                    {"AimToggleBar", "158"},       {"CrosshairBar", "193"},
-                    {"AlliedIconBar", "226"},      {"HudBar", "260"},
-                    {"InvertMouseBar", "294"},     {"InvertMouseFlightBar", "328"},
-                };
-                for (const auto& b : bars) {
-                    UIWidget *bar = m_currentcontainer->FindWidget(b.bar);
-                    send(bar, "rect", {"43", b.y, "584", "34"});
-                }
-            }
+            // Retail bars need no repositioning: bars are authored
+            // in 1024x768 (virtualdim, y 156, pitch 54) and text/
+            // boxes in 640x480 (y 100, pitch ~34), and with PA
+            // widgets keeping their own authored scale
+            // (SetVirtualScale) the two land on the same physical
+            // row. Injected rows follow the same mixed authoring:
+            // label/box in 640x480, bar virtualdim 1024x768 at
+            // bar y = text y * 1.6 - 4 (retail: 100 -> 156,
+            // 337 -> 534).
+            //
+            // Three injected rows at the retail 33px pitch run to
+            // y 437+16, past the retail Default button (virtualdim
+            // rect 472,675, i.e. 422 in 640 terms), so Default
+            // drops to the panel foot (733/1.6 = 458, ends 478).
+            send(m_currentcontainer->FindWidget("DefaultConfig"), "rect",
+                 {"472", "733", "172", "32"});
 
-            // Injected On/Off rows below the retail rows (33 virtual
-            // px pitch), each with its own grey arrow bar centred on
-            // the row like the retail ones above.
+            // Injected On/Off rows below the retail rows (33px
+            // pitch in 640 terms), each with its own grey arrow
+            // bar centred on the row like the retail ones above.
             auto addRow = [&](const char *name, const char *title,
                               const char *y, const char *cvar,
                               const char *sel0 = "Shell:Off",
                               const char *sel1 = "Shell:On") {
                 UIWidget *bar = makeWidget("UILabel");
                 send(bar, "name", {va("%sBar", name)});
-                send(bar, "rect", {"43", va("%d", atoi(y) - 9), "584", "34"});
+                send(bar, "virtualdim", {"1024", "768"});
+                send(bar, "rect",
+                     {"43", va("%d", (int)(atoi(y) * 1.6f - 4.0f + 0.5f)), "584", "34"});
                 send(bar, "fgcolor", {"1.00", "1.00", "1.00", "1.00"});
                 send(bar, "bgcolor", {"0.50", "0.50", "0.50", "0.00"});
                 send(bar, "borderstyle", {"NONE"});
@@ -415,20 +412,19 @@ void UILayout::ProcessCommands(bool bFullLoad)
             Com_Printf("UI: injected Menu Models (r_pa_bodies) + "
                        "Console (ui_console) + Compass Position "
                        "(ui_compass_position) rows into "
-                       "shell_mainmenu_option_settings, grey bars "
-                       "aligned to rows\n");
+                       "shell_mainmenu_option_settings\n");
         }
     }
-    // Controls page (user: "totally broken", 2026-12-14): same
-    // mixed-coordinate authoring as Settings -- grey bars in
-    // 1024x768 (y 156/210/264), text/boxes/bindlist in 640x480
-    // (y 100/134/168, bindlist 30,212,355,176) -- but everything
-    // renders at the inherited 1024 scale, so rows sat above their
-    // bars and the bind list was a narrow strip in the top half of
-    // the panel with the bottom half empty. Centre bars on rows
-    // (bar y = text y - 9, as Settings) and stretch the bind list
-    // to the bar width and down to the Default button; its columns
-    // stretch to the frame in UIFakkBindList. Retail .inc untouched.
+    // Controls page: same mixed-coordinate authoring as Settings
+    // -- grey bars in 1024x768 (y 156/210/264), text/boxes/
+    // bindlist in 640x480 (y 100/134/168, bindlist 30,212,355,176)
+    // -- and with PA widgets keeping their own authored scale the
+    // retail rows sit on their bars untouched. Only the bind
+    // list is stretched (in 640 terms): to the bars' physical
+    // width (43..627 at 1024 scale = 27..392 at 640) and from
+    // below Always Run (ends 184) down to the Default button
+    // (422 in 640 terms); its columns stretch to the frame in
+    // UIFakkBindList. Retail .inc untouched.
     if (m_currentcontainer
         && !stricmp(m_currentcontainer->getName(),
                     "shell_mainmenu_option_control")) {
@@ -447,27 +443,21 @@ void UILayout::ProcessCommands(bool bFullLoad)
                 ev->AddToken(h);
                 widget->ProcessEvent(ev);
             };
-            sendRect(m_currentcontainer->FindWidget("SmoothMouseBar"),
-                     "43", "91", "584", "34");
-            sendRect(m_currentcontainer->FindWidget("MouseSensitivityBar"),
-                     "43", "125", "584", "34");
-            sendRect(m_currentcontainer->FindWidget("AlwaysRunBar"),
-                     "43", "159", "584", "34");
-            // Height 448 = header + 27 rows at the authored 16px
-            // row height exactly; 458 left a clipped 28th row
-            // spilling over the Default strip.
+            // Height 224 = header + 13 rows at the authored 16px
+            // row height exactly, so no clipped row spills over
+            // the Default strip; the rest scroll.
             sendRect(m_currentcontainer->FindWidget("bindlist"),
-                     "43", "202", "584", "448");
-            Com_Printf("UI: Controls page bars aligned, bindlist "
-                       "stretched to panel\n");
+                     "27", "192", "365", "224");
+            Com_Printf("UI: Controls page bindlist stretched to "
+                       "panel\n");
         }
     }
     // Separate Video settings (user, 2026-12-14): retail Video
     // panel (options_video.inc) only has gamma/brightness/
     // contrast/subtitles; the display options lived in
-    // mohpa_setup.exe / launcher flags. Inject them into the
-    // empty arrow bands below Subtitles (y=371, 33px pitch),
-    // retail .inc untouched. All bind archived engine cvars;
+    // mohpa_setup.exe / launcher flags. Inject them below
+    // Subtitles, compacting the panel to fit (below), retail
+    // .inc untouched. All bind archived engine cvars;
     // most are CVAR_LATCH, so the Apply button vid_restarts.
     // Resolution binds r_mode (modern modes 12-17 in tr_init.c;
     // -1 = launcher/custom size). VSync binds the PA name
@@ -504,29 +494,20 @@ void UILayout::ProcessCommands(bool bFullLoad)
                 }
                 widget->ProcessEvent(ev);
             };
-            // Spacing (user, 2026-12-15): Resolution and below stay
-            // exactly where they are; the whole upper block --
-            // calibration instructions, greyscale bar, and the
-            // gamma/brightness/contrast/subtitles rows -- moves up
-            // with even spacing. Retail authoring mixes scales:
-            // calibration_box and the grey bars are 1024x768
-            // (box y 173 h 217, bars y 426+ pitch 54) while text/
-            // sliders are 640x480 (instructions y 120-182, rows
-            // y 270+ pitch 33), and everything renders at one
-            // scale, so the box sat low with its greyscale strip
-            // (bottom ~20% of the FE_Box_03_Calibration texture)
-            // overlapping the Subtitles row, the instruction
-            // labels (w 100) clipped their text, and a huge empty
-            // box separated the instructions from Gamma. Now:
-            // instructions compact at the top of the panel and
-            // widened so the full text shows, the box shrunk to
-            // h 96 so its strip lands at y ~182-201 just above
-            // Gamma, and the four rows at an even 33px pitch
-            // (220/253/286/319) with each grey bar re-centred on
-            // its row (bar y = text y - 9, as Settings). Retail
+            // Layout in true authored terms (640x480 text/boxes,
+            // 1024x768 virtualdim bars/box; PA widgets keep their
+            // own scale, SetVirtualScale): the retail panel ends
+            // at Subtitles y 371 with Default at 422, leaving no
+            // room for seven injected rows below at the retail
+            // 33px pitch, so the whole panel compacts to a 23px
+            // row pitch -- instructions at the top, calibration
+            // box shrunk (greyscale strip is the bottom ~20% of
+            // its texture, landing at y ~184-192), eleven rows
+            // 200..430, Apply/Default on the panel foot. Bars sit
+            // at bar y = text y * 1.6 - 4 like retail. Retail
             // .inc untouched. The instruction labels all share
             // the name "PopupText", so they are matched by title;
-            // the "Monitor Calibration" title stays in the header.
+            // the "Monitor Calibration" title stays at y 85.
             {
                 static const struct {
                     const char *name;
@@ -535,19 +516,20 @@ void UILayout::ProcessCommands(bool bFullLoad)
                     const char *w;
                     const char *h;
                 } upper[] = {
-                    {"calibration_box", "43", "108", "584", "96"},
-                    {"GammaBar", "43", "211", "584", "34"},
-                    {"GammaText", "45", "220", "100", "16"},
-                    {"GammaSlider", "273", "219", "100", "15"},
-                    {"BrightnessBar", "43", "244", "584", "34"},
-                    {"BrightnessBarText", "45", "253", "100", "16"},
-                    {"BrightnessSlider", "273", "253", "100", "15"},
-                    {"ContrastBar", "43", "277", "584", "34"},
-                    {"ContrastText", "45", "286", "100", "16"},
-                    {"ContrastSlider", "273", "287", "100", "15"},
-                    {"SubtitlesBar", "43", "310", "584", "34"},
-                    {"SubtitlesText", "45", "319", "100", "16"},
-                    {"SubtitlesBox", "262", "319", "118", "15"},
+                    {"calibration_box", "43", "256", "584", "64"},
+                    {"GammaBar", "43", "316", "584", "34"},
+                    {"GammaText", "45", "200", "160", "16"},
+                    {"GammaSlider", "273", "200", "100", "15"},
+                    {"BrightnessBar", "43", "353", "584", "34"},
+                    {"BrightnessBarText", "45", "223", "160", "16"},
+                    {"BrightnessSlider", "273", "223", "100", "15"},
+                    {"ContrastBar", "43", "390", "584", "34"},
+                    {"ContrastText", "45", "246", "160", "16"},
+                    {"ContrastSlider", "273", "246", "100", "15"},
+                    {"SubtitlesBar", "43", "426", "584", "34"},
+                    {"SubtitlesText", "45", "269", "160", "16"},
+                    {"SubtitlesBox", "262", "269", "118", "15"},
+                    {"DefaultConfig", "472", "723", "172", "32"},
                 };
                 for (const auto &u : upper) {
                     send(m_currentcontainer->FindWidget(u.name), "rect",
@@ -559,10 +541,10 @@ void UILayout::ProcessCommands(bool bFullLoad)
                     const char *y;
                     const char *w;
                 } instructions[] = {
-                    {"Shell:AdjustGamma1", "45", "115", "560"},
-                    {"Shell:AdjustGamma2", "60", "129", "545"},
-                    {"Shell:AdjustBrightness", "45", "145", "560"},
-                    {"Shell:AdjustContrast", "45", "161", "560"},
+                    {"Shell:AdjustGamma1", "45", "100", "345"},
+                    {"Shell:AdjustGamma2", "60", "113", "330"},
+                    {"Shell:AdjustBrightness", "45", "126", "345"},
+                    {"Shell:AdjustContrast", "45", "139", "345"},
                 };
                 for (UIWidget *wid = m_currentcontainer->getFirstChild();
                      wid; wid = wid->getNextSibling()) {
@@ -582,12 +564,13 @@ void UILayout::ProcessCommands(bool bFullLoad)
                               std::initializer_list<
                                   std::pair<const char *, const char *>>
                                   selections) {
-                // Own grey arrow bar centred on the row (the retail
-                // bars that used to band these rows moved up with
-                // gamma..subtitles above).
+                // Own grey arrow bar centred on the row, authored
+                // like the retail bars (virtualdim 1024x768).
                 UIWidget *bar = makeWidget("UILabel");
                 send(bar, "name", {va("%sBar", name)});
-                send(bar, "rect", {"43", va("%d", atoi(y) - 9), "584", "34"});
+                send(bar, "virtualdim", {"1024", "768"});
+                send(bar, "rect",
+                     {"43", va("%d", (int)(atoi(y) * 1.6f - 4.0f + 0.5f)), "584", "34"});
                 send(bar, "fgcolor", {"1.00", "1.00", "1.00", "1.00"});
                 send(bar, "bgcolor", {"0.50", "0.50", "0.50", "0.00"});
                 send(bar, "borderstyle", {"NONE"});
@@ -620,7 +603,7 @@ void UILayout::ProcessCommands(bool bFullLoad)
                     send(box, "addselection", {sel.first, sel.second});
                 }
             };
-            addRow("Resolution", "Resolution", "404", "r_mode",
+            addRow("Resolution", "Resolution", "292", "r_mode",
                    {{"Custom", "-1"},
                     {"1024 x 768", "6"},
                     {"1280 x 720", "12"},
@@ -629,31 +612,31 @@ void UILayout::ProcessCommands(bool bFullLoad)
                     {"1920 x 1080", "15"},
                     {"2560 x 1440", "16"},
                     {"3840 x 2160", "17"}});
-            addRow("Fullscreen", "Fullscreen", "437", "r_fullscreen",
+            addRow("Fullscreen", "Fullscreen", "315", "r_fullscreen",
                    {{"Shell:Off", "0"}, {"Shell:On", "1"}});
-            addRow("MSAA", "Anti-Aliasing (MSAA)", "470",
+            addRow("MSAA", "Anti-Aliasing (MSAA)", "338",
                    "r_ext_multisample",
                    {{"Off", "0"}, {"2x", "2"}, {"4x", "4"}, {"8x", "8"}});
-            addRow("TextureQuality", "Texture Quality", "503", "r_picmip",
+            addRow("TextureQuality", "Texture Quality", "361", "r_picmip",
                    {{"High", "0"}, {"Medium", "1"}, {"Low", "2"}});
-            addRow("Anisotropy", "Anisotropic Filtering", "536",
+            addRow("Anisotropy", "Anisotropic Filtering", "384",
                    "r_ext_max_anisotropy",
                    {{"Off", "1"},
                     {"2x", "2"},
                     {"4x", "4"},
                     {"8x", "8"},
                     {"16x", "16"}});
-            addRow("VSync", "VSync", "569", "r_vsync",
+            addRow("VSync", "VSync", "407", "r_vsync",
                    {{"Shell:Off", "0"}, {"Shell:On", "1"}});
             // Show FPS moved here from Settings (cg_drawFPS,
             // default On in cl_main.cpp; applies immediately).
-            addRow("ShowFPS", "Show FPS", "602", "cg_drawFPS",
+            addRow("ShowFPS", "Show FPS", "430", "cg_drawFPS",
                    {{"Shell:Off", "0"}, {"Shell:On", "1"}});
 
             UIWidget *apply = makeWidget("UIButton");
             send(apply, "name", {"pa_video_apply"});
             send(apply, "title", {"Apply"});
-            send(apply, "rect", {"45", "635", "118", "32"});
+            send(apply, "rect", {"45", "452", "118", "20"});
             send(apply, "fgcolor", {"1.00", "1.00", "1.00", "1.00"});
             send(apply, "bgcolor", {"0.00", "0.00", "0.00", "0.00"});
             send(apply, "borderstyle", {"NONE"});

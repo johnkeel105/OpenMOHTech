@@ -1417,15 +1417,18 @@ void UIWidget::LayoutVirtualDim(Event *ev)
     m_virtualDim[1] = ev->GetFloat(2);
     if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
         m_bVirtual = true;
-        // Siblings that omit virtualdim inherit the container's authored
-        // resolution; the container itself keeps the 640x480 scale its
-        // own rect was authored in. Exception: a full-canvas 640-wide
-        // menu (the PA multiplayer screens) authors its widgets in
-        // 640x480 and only the background texture label carries
-        // virtualdim 1024x768 -- inheriting that shrank every MP
-        // widget to 62.5% in the top-left of the panel. Those menus
-        // keep the default 640x480 scale; sub-640 panels (shell
-        // submenus, 441 wide) still inherit.
+        // Record the authored resolution on the container: it sizes
+        // the pillarboxed canvas (MenuCanvasArea) and, on AA data,
+        // siblings that omit virtualdim inherit it in
+        // SetVirtualScale. The container itself keeps the 640x480
+        // scale its own rect was authored in. Exception: a
+        // full-canvas 640-wide menu (the PA multiplayer screens)
+        // authors its widgets in 640x480 and only the background
+        // texture label carries virtualdim 1024x768 -- recording
+        // that shrank every MP widget to 62.5% in the top-left of
+        // the panel. PA widgets never inherit at all (see
+        // SetVirtualScale); sub-640 panels (shell submenus, 441
+        // wide) still record it for the canvas.
         if (m_parent && m_parent->m_frame.size.width < 640.0f) {
             m_parent->m_childVirtualDim[0] = m_virtualDim[0];
             m_parent->m_childVirtualDim[1] = m_virtualDim[1];
@@ -2725,17 +2728,31 @@ void UIWidget::SetVirtualScale(vec2_t out)
         out[0] = uid.vidWidth / minWidth * m_scaleCvar->value;
         out[1] = uid.vidHeight / minHeight * m_scaleCvar->value;
     } else {
-        // Widgets declaring virtualdim (shell 1024x768) and siblings
-        // inheriting it take the same uniform scale as the 640x480
-        // default below. The old per-axis branch here stretched
-        // every virtualdim widget 33% wide at 16:9 (scaleX 1.875 vs
-        // scaleY 1.406 at 1920x1080) and skipped ui_menu_scale, so
-        // the shell left menu rendered super wide and offset right
-        // of its pillarboxed canvas (user report, Windows v.02).
+        // Widgets declaring virtualdim (shell 1024x768) take the
+        // same uniform scale as the 640x480 default below. The old
+        // per-axis branch here stretched every virtualdim widget
+        // 33% wide at 16:9 (scaleX 1.875 vs scaleY 1.406 at
+        // 1920x1080) and skipped ui_menu_scale, so the shell left
+        // menu rendered super wide and offset right of its
+        // pillarboxed canvas (user report, Windows v.02).
+        //
+        // Pacific Assault menus deliberately mix the two authored
+        // resolutions in one panel: the grey bars/background carry
+        // virtualdim 1024x768 (bar y=156, pitch 54) while the
+        // text/boxes beside them omit it and are authored in
+        // 640x480 (text y=100, pitch ~34). 156/1024 and 100/640
+        // land on the same physical row only if each widget keeps
+        // its own authored scale. Inheriting the container's
+        // childVirtualDim shrank every plain sibling to 62.5%
+        // (640/1024) and left rows sitting above their bars, so
+        // PA widgets never inherit; MenuCanvasArea still uses
+        // childVirtualDim to size the pillarboxed canvas. AA
+        // menus keep the inheritance they were authored against.
         if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
             dim[0] = m_virtualDim[0];
             dim[1] = m_virtualDim[1];
-        } else if (m_parent && m_parent->m_childVirtualDim[0] > 0 && m_parent->m_childVirtualDim[1] > 0) {
+        } else if (!Com_PADataMounted() && m_parent && m_parent->m_childVirtualDim[0] > 0
+                   && m_parent->m_childVirtualDim[1] > 0) {
             dim[0] = m_parent->m_childVirtualDim[0];
             dim[1] = m_parent->m_childVirtualDim[1];
         } else {

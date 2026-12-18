@@ -595,19 +595,14 @@ static void PA_SendMessage_f(void)
     if (!message || !*message) {
         return;
     }
-    // MOHAACL chat room (cl_pa_chat.cpp): channel message, or a
-    // whisper to the selected buddy. Connects first if needed.
+    // MOHAACL chat room (cl_pa_chat.cpp): channel message to
+    // #mohaacl, the only room. No buddies section/whisper
+    // (John, 2026-12-18). Connects first if needed.
     {
-        const PABuddy *buddy = PA_Social_Selected();
-        const char    *target = Cvar_VariableIntegerValue("moho_whisper") && buddy
-            ? buddy->name.c_str() : NULL;
-        if (!CL_PA_Chat_Send(message, target)) {
+        if (!CL_PA_Chat_Send(message, NULL)) {
             // Chat disabled/unavailable: echo locally and say so
             // rather than pretending anyone received it.
-            PA_Social_Log(
-                va("%s%s: %s", target ? "(whisper) " : "",
-                   name && *name ? name : "You", message)
-            );
+            PA_Social_Log(va("%s: %s", name && *name ? name : "You", message));
             PA_Social_Log("(not sent - chat disabled or unavailable; pa_chat_enabled)");
         }
     }

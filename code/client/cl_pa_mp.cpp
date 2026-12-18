@@ -501,6 +501,114 @@ static void PA_MP_ApplyWizard5(void)
     Com_Printf("pa_mp: wizard 5 is last page, hid %d Next widget(s)\n", hidden);
 }
 
+/*
+====================
+Community screen without buddies
+
+User decision 2026-12-18: no buddies section -- the chat
+window pulls over the space it occupied (retail mp_buddies.urc:
+ChatBuffer 35,142 392x236, BuddyList 428,142 178x236, so chat
+becomes 571 wide, ending where the buddy list ended). The
+room picker stays visible, but #mohaacl is the only room in
+it: the shared DynamicPulldown widget stuffs server-browser
+choices (LAN/Internet/Bookmarks) into every pulldown, so the
+ChatRoomList popups are rebuilt here with the single room.
+Buddy buttons (Ignore/Remove/Find/Add/Join), the Whisper
+checkbox (it whispered to the selected buddy) and the bottom
+spacers are hidden/disabled on every show, retail .urc
+untouched; Send moves to the Join slot at the bar's right end
+and the message field stretches under the widened chat.
+Disable, not just hide: ShowMenu re-shows enabled widgets.
+Rect scale comes from the untouched chatbox background label
+(authored 574 wide), so re-shows stay idempotent even though
+the chat/field widths change.
+====================
+*/
+void CL_PA_MP_ApplyCommunity(void)
+{
+    Menu *menu = menuManager.FindMenu("mp_buddies");
+    int   i, hidden = 0;
+    float scale = 1.0f;
+
+    Cvar_Set("ui_chat_channel", "#mohaacl");
+    Cvar_Set("pa_chat_channel", "#mohaacl");
+    Cvar_SetValue("moho_whisper", 0);
+    if (!menu) {
+        return;
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget *wid = menu->m_itemlist.ObjectAt(i);
+        if (!Q_stricmp(wid->getName(), "chatbox")) {
+            scale = wid->getFrame().size.width / 574.0f;
+            break;
+        }
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid   = menu->m_itemlist.ObjectAt(i);
+        const char *title = wid->getTitle();
+        const char *cvar  = wid->getCvarName();
+        str         cmd   = wid->getCommand();
+
+        if (!Q_stricmp(wid->getName(), "chatBuffer")
+            || !Q_stricmp(cvar, "moho_chatroom_message")) {
+            // Chat window / message field pulled over the old
+            // buddy-list space.
+            Event *ev = new Event("rect");
+            bool   chat = !Q_stricmp(wid->getName(), "chatBuffer");
+
+            ev->AddFloat((chat ? 35.0f : 34.0f) * scale);
+            ev->AddFloat((chat ? 142.0f : 390.0f) * scale);
+            ev->AddFloat((chat ? 571.0f : 572.0f) * scale);
+            ev->AddFloat((chat ? 236.0f : 16.0f) * scale);
+            wid->ProcessEvent(ev);
+            if (chat) {
+                // ListBox scrollbar is laid out from the frame
+                // width at FrameInitialized; redo it at the
+                // widened width or it strands mid-window.
+                static_cast<UIListBox *>(wid)->FrameInitialized();
+            }
+            wid->Enable();
+            wid->setShow(true);
+        } else if (!Q_stricmp(wid->getName(), "ChatRoomList")
+                   && wid->isSubclassOf(UIPulldownMenuContainer)) {
+            // Picker stays, one room only.
+            UIPulldownMenuContainer *pull =
+                static_cast<UIPulldownMenuContainer *>(wid);
+            Event *ev = new Event("addpopup");
+
+            pull->ClearPopups();
+            ev->AddString("MENU");
+            ev->AddString("#mohaacl");
+            ev->AddString("command");
+            ev->AddString("set ui_chat_channel #mohaacl; set pa_chat_channel #mohaacl");
+            pull->ProcessEvent(ev);
+            wid->Enable();
+            wid->setShow(true);
+        } else if (!Q_stricmp(title, "SHELL:BuddyButtonSend")) {
+            wid->Enable();
+            wid->setShow(true);
+            PA_MP_SetWidgetRect(wid, 84.0f, 524.0f, 432.0f, 84.0f, 21.0f);
+        } else if (!Q_stricmp(wid->getName(), "buddyList")
+                   || !Q_stricmp(title, "SHELL:BuddyButtonIgnore")
+                   || !Q_stricmp(title, "SHELL:BuddyButtonRemove")
+                   || !Q_stricmp(title, "SHELL:BuddyButtonFind")
+                   || !Q_stricmp(title, "SHELL:BuddyButtonAdd")
+                   || !Q_stricmp(title, "SHELL:BuddyButtonJoin")
+                   || !Q_stricmp(title, "SHELL:BuddyCheckBox1")
+                   || !Q_stricmp(cvar, "moho_whisper")
+                   || strstr(cmd.c_str(), "mp_popup_buddy")
+                   || strstr(wid->getMaterialName().c_str(), "box_buttons")
+                   || (!*title && !*cvar && !cmd.length()
+                       && !wid->getMaterialName().length()
+                       && wid->getFrame().size.width <= 8.0f * scale)) {
+            wid->Disable();
+            wid->setShow(false);
+            hidden++;
+        }
+    }
+    Com_Printf("pa_mp: community chat only (#mohaacl), hid %d buddies widget(s)\n", hidden);
+}
+
 static void PA_MP_SwapMenu(const char *name)
 {
     // The stat-tracking/enlist screens never show, however a
@@ -1555,9 +1663,117 @@ void CL_PA_MP_ApplySelectMenu(const char *name)
     if (!*Cvar_VariableString("ui_grenade_count")) {
         Cvar_Set("ui_grenade_count", "2");
     }
+    /* Selected highlight: the class/weapon buttons' selectedshader
+       was never turned on. Seed it from the last click
+       (ui_pa_sel_class/ui_pa_sel_weapon, set in
+       UIButtonBase::Action), defaulting to infantry + the side's
+       first listed gun (garand/japan44, matching ui_desc above
+       and the server's Start-with-no-click default). A stored
+       weapon from the other side is not in this menu, so it
+       falls back to the default. */
+    {
+        Menu       *menu       = menuManager.FindMenu(name);
+        const char *selClass   = Cvar_VariableString("ui_pa_sel_class");
+        const char *selWeapon  = Cvar_VariableString("ui_pa_sel_weapon");
+        const char *defWeapon  = (!Q_stricmp(name, "SelectCombatClass_axis")
+                                  || !Q_stricmp(name, "SelectPrimaryWeapon_axis"))
+                                     ? "japan44"
+                                     : "garand";
+        bool        weaponSeen = false;
+        int         i;
+
+        if (!*selClass) {
+            selClass = "infantry";
+        }
+        if (menu) {
+            for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+                str cmd = menu->m_itemlist.ObjectAt(i)->getCommand();
+                if (!Q_stricmp(cmd.c_str(), va("secondaryselect %s", selWeapon))) {
+                    weaponSeen = true;
+                }
+            }
+            if (!weaponSeen) {
+                selWeapon = defWeapon;
+            }
+            for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+                UIWidget *wid = menu->m_itemlist.ObjectAt(i);
+                str       cmd = wid->getCommand();
+
+                if (!Q_stricmp(cmd.c_str(), va("combatclassselect %s", selClass))
+                    || !Q_stricmp(cmd.c_str(), va("secondaryselect %s", selWeapon))) {
+                    wid->setSelected(true);
+                } else if (!Q_stricmpn(cmd.c_str(), "combatclassselect ", 18)
+                           || !Q_stricmpn(cmd.c_str(), "secondaryselect ", 16)) {
+                    wid->setSelected(false);
+                }
+            }
+        }
+    }
     Com_Printf("pa_select: menu %s gametype %i axis %i\n", name,
                Cvar_VariableIntegerValue("g_gametype"),
                Cvar_VariableIntegerValue("ui_player_team_axis"));
+}
+
+/*====================
+CL_PA_MP_ApplyEscMenu
+
+Esc menu (dm_mainmohpa), its Options submenu (mp_options) and
+the exit dialog (dm_areyousure), on show.
+
+dm_mainmohpa/mp_options declare a 150x300 container but author
+200x400 of content (background 0,0,200,400, buttons to y 275),
+so AlignPosition centring the declared size left the panel
+off-centre by (200-150)/2, (400-300)/2 authored px (+52/+104
+physical at 1920x1080). Resize the container to the content
+size and realign; children are container-relative and the
+resize is in current-scale terms, so re-shows and vid_restart
+stay idempotent.
+
+dm_areyousure's Confirm label ("Return to Base?", Shell:
+ConfirmLoadShell) is authored 267,402,108x16 -- about 120px
+of text in a 108px centred rect, so it clipped/shifted.
+Widen/recentre to 237,402,168x16 (same centre x 321); the
+string is untouched.
+====================*/
+void CL_PA_MP_ApplyEscMenu(const char *name)
+{
+    Menu *menu;
+
+    if (!menuManager.FindMenu("shell_mainmenu")) {
+        return; /* Allied Assault data */
+    }
+    if (!Q_stricmp(name, "dm_mainmohpa") || !Q_stricmp(name, "mp_options")) {
+        menu = menuManager.FindMenu(name);
+        if (menu) {
+            UIWidget *container = menu->GetContainerWidget();
+            if (container) {
+                UIRect2D frame = container->getFrame();
+                float    scale = container->getVirtualScale()[0];
+
+                if (scale > 0) {
+                    frame.size.width  = 200.0f * scale;
+                    frame.size.height = 400.0f * scale;
+                    container->setFrame(frame);
+                    container->Realign();
+                }
+            }
+        }
+    } else if (!Q_stricmp(name, "dm_areyousure")) {
+        menu = menuManager.FindMenu(name);
+        if (menu) {
+            UIWidget *confirm = menu->GetNamedWidget("Confirm");
+            if (confirm) {
+                float  scale = confirm->getVirtualScale()[0];
+                Event *ev    = new Event("rect");
+
+                ev->AddFloat(237.0f * scale);
+                ev->AddFloat(402.0f * scale);
+                ev->AddFloat(168.0f * scale);
+                ev->AddFloat(16.0f * scale);
+                confirm->ProcessEvent(ev);
+            }
+        }
+    }
 }
 
 /* uidescselect: hover/mouseaway command in the class menus.

@@ -395,7 +395,8 @@ void CVAR_Init(void)
 
     // Changed in 2.0
     //  Runspeed is 250 in 1.11 and below
-    sv_runspeed        = gi.Cvar_Get("sv_runspeed", "287", 0);
+    // Retail PA runspeed default is 230, AA 287 (250 no-sprint).
+    sv_runspeed        = gi.Cvar_Get("sv_runspeed", G_PADataMounted() ? "230" : "287", 0);
     sv_walkspeedmult   = gi.Cvar_Get("sv_walkspeedmult", "0.6", 0);
     sv_dmspeedmult     = gi.Cvar_Get("sv_dmspeedmult", "1.1", 0);
     sv_crouchspeedmult = gi.Cvar_Get("sv_crouchspeedmult", "0.6", 0);
@@ -414,11 +415,11 @@ void CVAR_Init(void)
 
     // Added in 2.11-final
     //  When sprint is disabled, revert back to default MOHAA runspeed
-    if (!sv_sprinton->integer && sv_runspeed->integer == 287) {
+    if (!G_PADataMounted() && !sv_sprinton->integer && sv_runspeed->integer == 287) {
         gi.cvar_set("sv_runspeed", "250");
     }
 
-    if (g_target_game >= target_game_e::TG_MOHTA) {
+    if (g_target_game >= target_game_e::TG_MOHTA || G_PADataMounted()) {
         sv_invulnerabletime    = gi.Cvar_Get("sv_invulnerabletime", "3.0", CVAR_ARCHIVE | CVAR_SERVERINFO);
         sv_team_spawn_interval = gi.Cvar_Get("sv_team_spawn_interval", "15", CVAR_ARCHIVE | CVAR_SERVERINFO);
     } else {
@@ -492,7 +493,7 @@ void CVAR_Init(void)
 
     g_teamdamage = gi.Cvar_Get("g_teamdamage", "0", 0);
     g_healthdrop = gi.Cvar_Get("g_healthdrop", "1", 0);
-    if (g_protocol >= protocol_e::PROTOCOL_MOHTA_MIN) {
+    if (g_protocol >= protocol_e::PROTOCOL_MOHTA_MIN || G_PADataMounted()) {
         g_healrate = gi.Cvar_Get("g_healrate", "10", 0);
     } else {
         //
@@ -542,6 +543,14 @@ void CVAR_Init(void)
         }
     }
 
+    // PA gametypes are FFA / Team / Invasion (slot 6, the AA
+    // Liberation slot).  AA-only slots 3-5 clamp to Invasion on
+    // PA data instead of running AA rules under a PA map.
+    if (G_PADataMounted() && g_gametype->integer >= GT_TEAM_ROUNDS && g_gametype->integer <= GT_TOW) {
+        gi.Printf("Pacific Assault: gametype %i does not exist, using Invasion (6)\n", g_gametype->integer);
+        gi.cvar_set("g_gametype", va("%i", GT_LIBERATION));
+    }
+
     switch (g_gametype->integer) {
     default:
     case GT_FFA:
@@ -560,7 +569,7 @@ void CVAR_Init(void)
         gi.cvar_set("g_gametypestring", "Tug-of-War");
         break;
     case GT_LIBERATION:
-        gi.cvar_set("g_gametypestring", "Liberation");
+        gi.cvar_set("g_gametypestring", G_PADataMounted() ? "Invasion" : "Liberation");
         break;
     case GT_SINGLE_PLAYER:
         gi.cvar_set("g_gametypestring", "Multiplayer");

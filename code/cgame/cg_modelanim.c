@@ -1031,9 +1031,13 @@ void CG_ProcessPlayerModel()
    Publish a marker refEntity (RT_PORTALSURFACE draws nothing in
    R_AddEntitySurfaces); the GL1 PA renderer recognises the 'PB'
    shaderRGBA marker and draws the skinned .gr2 body/head/helmet
-   at this origin/axis, team from shaderRGBA[2], dead/firing bits
-   in [3] (bit0 dead, bit1 EF_PA_FIRING).  On AA
-   maps the renderer PA gate is off and the marker is inert. */
+   at this origin/axis, team from shaderRGBA[2], state bits
+   in [3] (bit0 dead, bit1 EF_PA_FIRING, bit2 reloading,
+   bits3-4 PA_STANCE_*, bit5 aiming/charging; stance/reload
+   unpacked from the server's PA_SKIN_* skinNum packing,
+   which also passes through in skinNum for the weapon
+   index + reload round count).  On AA maps the renderer
+   PA gate is off and the marker is inert. */
 static qboolean CG_PA_PlayerBodyMarker(centity_t *cent, qboolean bThirdPerson)
 {
     entityState_t *s1 = &cent->currentState;
@@ -1041,6 +1045,17 @@ static qboolean CG_PA_PlayerBodyMarker(centity_t *cent, qboolean bThirdPerson)
 
     if (s1->eType != ET_PLAYER) {
         return qfalse;
+    }
+    /* Tell the listen server which entnum is the local
+       client, so FP viewmodel bridges (kick/reload/charge)
+       are bumped for that player only, not remote humans. */
+    {
+        static int paLocalEntPublished = -1;
+        if (cg.snap && cg.snap->ps.clientNum != paLocalEntPublished) {
+            paLocalEntPublished = cg.snap->ps.clientNum;
+            cgi.Cvar_Set("pa_local_entnum",
+                         va("%i", paLocalEntPublished));
+        }
     }
     /* Audible footfalls: distance-based at half the authored
        run cycle (163.9u LoopTranslation / 2 = ~82u), matching
@@ -1099,9 +1114,14 @@ static qboolean CG_PA_PlayerBodyMarker(centity_t *cent, qboolean bThirdPerson)
     ent.shaderRGBA[1] = 'B';
     ent.shaderRGBA[2] = (s1->eFlags & EF_AXIS) ? 1 : 0;
     ent.shaderRGBA[3] = ((s1->eFlags & EF_DEAD) ? 1 : 0)
-                      | ((s1->eFlags & EF_PA_FIRING) ? 2 : 0);
-    /* PA weapon index+1 (server packs it in skinNum; 0 = unknown,
-       renderer falls back to the Garand bots spawn with) */
+                      | ((s1->eFlags & EF_PA_FIRING) ? 2 : 0)
+                      | ((s1->skinNum & PA_SKIN_RELOADING) ? 4 : 0)
+                      | (((s1->skinNum & PA_SKIN_STANCE_MASK)
+                          >> PA_SKIN_STANCE_SHIFT) << 3)
+                      | ((s1->skinNum & PA_SKIN_AIMCHARGE) ? 32 : 0);
+    /* Packed PA_SKIN_* (weapon index+1 in the low bits,
+       reload round count above; 0 = unknown, renderer falls
+       back to the Garand bots spawn with) */
     ent.skinNum = s1->skinNum;
     cgi.R_AddRefEntityToScene(&ent, ENTITYNUM_NONE);
     return qtrue;

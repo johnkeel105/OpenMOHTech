@@ -228,6 +228,33 @@ Added in 2.0
 Returns true if the standard BSP file should be used, false if the smaller lightmap BSP file should be used
 ===============
 */
+/*
+================
+CG_PADataMounted / CG_IsShellMap
+
+Pacific Assault runs as TG_MOH; probe a PA-only file (mirrors
+Com_PADataMounted) and test the shell-map prefix.  AA/SH/BT
+never mount the probe, so PA branches stay off there.
+================
+*/
+qboolean CG_PADataMounted(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = cgi.FS_ReadFile("ui/dm_mainmohpa.urc", NULL, qtrue) != -1;
+    }
+    return cached ? qtrue : qfalse;
+}
+
+qboolean CG_IsShellMap(void)
+{
+    const char *base = strrchr(cgs.mapname, '/');
+
+    base = base ? base + 1 : cgs.mapname;
+    return Q_stricmpn(base, "shell_", 6) == 0 ? qtrue : qfalse;
+}
+
 qboolean CG_UseLargeLightmaps(const char* mapName) {
 	char buffer[MAX_QPATH];
 
