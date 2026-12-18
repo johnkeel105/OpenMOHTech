@@ -109,6 +109,12 @@ struct PAWeaponDef {
     float vkRecenter, vkPitchAbs, vkYawAbs, vkScatter;
     char  vkPattern;
     float damage, delay, range, spread, knockback;
+    /* secondary melee (right-click bash): every retail gun
+       .hag authors secondary firetype melee + dm secondary
+       bulletdamage/bulletrange + bulletknockback; the parser
+       used to drop the whole block, so bash was dead. */
+    float bashDamage, bashRange, bashKnockback, bashDelay;
+    bool  hasBash;
     /* retail accuracy model: bulletspread min/max (world-unit
        offset at bulletrange, max at top movement speed),
        crouch/prone variants, firespreadmult add/falloff/cap/
@@ -139,7 +145,8 @@ static void PA_ParseHagFile(const char *path, PAWeaponDef *d, int depth)
 /* dm value wins over sp over unprefixed: track rank per field */
 struct PAFieldRank {
     int damage, delay, range, spread, crouch, prone, fire, startammo,
-        bulletcount, clipsize, projectile, explDamage, explRadius;
+        bulletcount, clipsize, projectile, explDamage, explRadius,
+        bashDamage, bashRange;
 };
 static PAFieldRank pa_rank;
 /* When non-NULL, PA_ParseHagText also fills this projectile def
@@ -244,13 +251,30 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
         const char *key = tok[base];
         const char *val = base + 1 < nt ? tok[base + 1] : "1";
         if (!Q_stricmp(key, "secondary")) {
-            /* only the secondary projectile path is needed
-               (straight throw); its stats parse like primary */
+            /* secondary projectile (straight throw) + secondary
+               melee bash stats; dm wins over sp, realism rows
+               are ignored like primary fields */
             if (!pa_projTarget && !strstr(line, "realism")) {
+                int brank = PA_ModeRank(mode);
                 for (int t = base + 1; t + 1 < nt; t++) {
                     if (!Q_stricmp(tok[t], "projectile")) {
                         Q_strncpyz(d->proj2.path, tok[t + 1],
                                    sizeof(d->proj2.path));
+                    } else if (!Q_stricmp(tok[t], "firetype")
+                               && !Q_stricmp(tok[t + 1], "melee")) {
+                        d->hasBash = true;
+                    } else if (!Q_stricmp(tok[t], "bulletdamage")
+                               && brank >= pa_rank.bashDamage) {
+                        pa_rank.bashDamage = brank;
+                        d->bashDamage = atof(tok[t + 1]);
+                    } else if (!Q_stricmp(tok[t], "bulletrange")
+                               && brank >= pa_rank.bashRange) {
+                        pa_rank.bashRange = brank;
+                        d->bashRange = atof(tok[t + 1]);
+                    } else if (!Q_stricmp(tok[t], "bulletknockback")) {
+                        d->bashKnockback = atof(tok[t + 1]);
+                    } else if (!Q_stricmp(tok[t], "firedelay")) {
+                        d->bashDelay = atof(tok[t + 1]);
                     }
                 }
             }
@@ -424,6 +448,11 @@ static void PA_ParseWeaponDefs()
                    d.sound, d.aimedFov, d.zoomFov, d.vkPitchMin, d.vkYawMin,
                    d.vkRecenter, d.vkPattern ? d.vkPattern : '-', d.tracerfreq,
                    d.cantpartial, d.ok ? "" : " [PARSE FAIL]");
+        if (d.hasBash) {
+            gi.Printf("PA_WeaponDef[%i] %s bash dmg=%.0f range=%.0f kb=%.0f\n",
+                       i, d.name, d.bashDamage, d.bashRange,
+                       d.bashKnockback);
+        }
     }
 }
 struct PAWeaponState {
@@ -473,6 +502,13 @@ struct PAWeaponState {
     int   reloadSoundCount;
     struct { float at; const char *alias; } reloadSounds[24];
     int   fireLoopWeapon; /* auto fire-loop alias playing for this weapon, -1 none */
+    float nextBash;       /* right-click bash cooldown end */
+    int   mgIndex;        /* mounted map MG index, -1 none */
+    float mgReloadDone;
+    int   deathVariant;   /* anims_shared death table index */
+    float bashUntil;      /* bash anim held until (TP/FP) */
+    float respawnAt;      /* PA auto-respawn time, 0 none */
+    int   respawnShown;   /* last countdown second shown */
     char  lastPaWeapon[64]; /* pa_weapon cvar value already applied */
 };
 static PAWeaponState pa_weap[64];
@@ -513,6 +549,13 @@ static PAWeaponState &PA_WeapState(int entnum)
         st.reloadClipEmpty = false;
         st.reloadSoundIdx  = 0;
         st.fireLoopWeapon = -1;
+        st.nextBash = 0;
+        st.mgIndex = -1;
+        st.mgReloadDone = 0;
+        st.deathVariant = 0;
+        st.bashUntil = 0;
+        st.respawnAt = 0;
+        st.respawnShown = -1;
     }
     return st;
 }
@@ -862,6 +905,378 @@ bool PA_RequestReload(Player *player)
     return PA_StartReload(st, player, "manual");
 }
 
+
+/* ---- PA map machine guns (statweapons) ----
+   Retail placement: BSP entity model=models/statweapons/
+   <gun>_base_<stance>.hag, init classname TurretGunBase +
+   spawnturret "<gun>_turret.hag" ... "<stance>"; the turret
+   hag (classname TurretGun) authors damage/delay/clip/
+   tracer/spread/range, turnspeed/pitchcaps/maxyawoffset
+   (ai player), userdistance, viewoffset, fire loop sound.
+   .hag is not TIKI, so SpawnArgs fell back to inert Object
+   for every map MG on every map: visible (wld bake) but
+   unusable, no fire/anim/sound.  Native registry like the
+   PA guns: scan spawned base entities once per map, parse
+   both hags, mount on +use within userdistance, clamp aim
+   to the authored caps, fire BulletAttack from the barrel,
+   loop sound start/stop, clip + reload, HUD clip stats.
+   Turret mesh rotation/fire anim: the baked wld instance
+   is static; renderer draws a dynamic turret at the
+   clamped aim for the mounted gun (pa_mg_* bridge) and
+   suppresses nothing yet, so rotation reads on the
+   dynamic copy.  Heavy firetype (mortar/AA/howitzer) is
+   out of scope here: bullet MGs only. */
+struct PAMg {
+    Vector       origin;
+    float        yaw;
+    PAWeaponDef  def;
+    float        yawCap;     /* maxyawoffset player value */
+    float        pitchUp;    /* pitchcaps[0] (negative) */
+    float        pitchDown;  /* pitchcaps[1] */
+    float        userDist;
+    float        viewOff[3];
+    int          stance;     /* 0 stand 1 crouch 2 prone */
+    int          userEnt;    /* entnum or -1 */
+    int          clip;
+    char         base[96];
+    char         turret[96];
+};
+static PAMg pa_mgs[64];
+static int  pa_mgCount = 0;
+static char pa_mgMap[64] = "";
+
+static float PA_HagKeyFloat(const char *text, const char *key,
+                            float fallback, int which)
+{
+    const char *p = text;
+    while ((p = strstr(p, key)) != NULL) {
+        /* word-ish match at line start (after tabs) */
+        const char *q = p + strlen(key);
+        if (*q == ' ' || *q == '\t') {
+            float a = fallback, b = fallback;
+            while (*q == ' ' || *q == '\t' || *q == '"') q++;
+            int got = sscanf(q, "%f %f", &a, &b);
+            if (got >= 1) {
+                return (which && got > 1) ? b : a;
+            }
+        }
+        p += strlen(key);
+    }
+    return fallback;
+}
+static void PA_ScanMachineGuns()
+{
+    if (!Q_stricmp(pa_mgMap, level.mapname.c_str())) {
+        return;
+    }
+    Q_strncpyz(pa_mgMap, level.mapname.c_str(), sizeof(pa_mgMap));
+    pa_mgCount = 0;
+    for (int i = 0; i < globals.num_entities && pa_mgCount < 64; i++) {
+        gentity_t *e = &g_entities[i];
+        if (!e->inuse || !e->entity) continue;
+        const char *model = e->entity->model.c_str();
+        if (!model || !strstr(model, "statweapons/")
+            || !strstr(model, "_base")) {
+            continue;
+        }
+        char *buf = NULL;
+        if (gi.FS_ReadFile(model, (void **)&buf, qtrue) == -1 || !buf) {
+            continue;
+        }
+        char turret[96] = "", stance[16] = "stand";
+        const char *sp = strstr(buf, "spawnturret");
+        if (sp) {
+            /* spawnturret "path" "turret0" "tag" "stance" */
+            const char *q = sp;
+            char tok[4][96] = {{0}};
+            int nt = 0;
+            while (*q && *q != '\n' && nt < 4) {
+                if (*q == '"') {
+                    q++;
+                    int t = 0;
+                    while (*q && *q != '"' && t < 95) tok[nt][t++] = *q++;
+                    tok[nt][t] = 0;
+                    nt++;
+                }
+                q++;
+            }
+            Q_strncpyz(turret, tok[0], sizeof(turret));
+            if (nt > 3 && tok[3][0]) {
+                Q_strncpyz(stance, tok[3], sizeof(stance));
+            }
+        }
+        gi.FS_FreeFile(buf);
+        if (!turret[0]) continue;
+        PAMg &mg = pa_mgs[pa_mgCount];
+        memset(&mg, 0, sizeof(mg));
+        memset(&pa_rank, 0, sizeof(pa_rank));
+        mg.def.bulletcount = 1;
+        mg.def.knockback   = 25.0f;
+        PA_ParseHagFile(turret, &mg.def, 0);
+        if (Q_stricmp(mg.def.firetype, "bullet")
+            || mg.def.damage <= 0 || mg.def.delay <= 0) {
+            continue; /* mortar/AA/heavy: not an MG */
+        }
+        char *tbuf = NULL;
+        mg.yawCap    = 135.0f;
+        mg.pitchUp   = -30.0f;
+        mg.pitchDown = 30.0f;
+        mg.userDist  = 55.0f;
+        mg.viewOff[0] = -40.0f;
+        mg.viewOff[2] = 17.3f;
+        if (gi.FS_ReadFile(turret, (void **)&tbuf, qtrue) != -1 && tbuf) {
+            mg.yawCap    = PA_HagKeyFloat(tbuf, "maxyawoffset", 135, 1);
+            mg.pitchUp   = PA_HagKeyFloat(tbuf, "pitchcaps", -30, 0);
+            mg.pitchDown = PA_HagKeyFloat(tbuf, "pitchcaps", 30, 1);
+            mg.userDist  = PA_HagKeyFloat(tbuf, "userdistance", 55, 0);
+            if (mg.userDist <= 0) mg.userDist = 55.0f;
+            const char *vo = strstr(tbuf, "viewoffset");
+            if (vo) {
+                sscanf(vo, "viewoffset \"%f %f %f\"",
+                       &mg.viewOff[0], &mg.viewOff[1], &mg.viewOff[2]);
+            }
+            gi.FS_FreeFile(tbuf);
+        }
+        mg.origin  = e->entity->origin;
+        mg.yaw     = e->entity->angles[1];
+        mg.stance  = !Q_stricmp(stance, "crouch") ? 1
+                     : !Q_stricmp(stance, "prone") ? 2 : 0;
+        mg.userEnt = -1;
+        mg.clip    = mg.def.clipsize > 0 ? mg.def.clipsize : 200;
+        Q_strncpyz(mg.base, model, sizeof(mg.base));
+        Q_strncpyz(mg.turret, turret, sizeof(mg.turret));
+        gi.Printf("PA_MG[%i] %s base=%s turret=%s at (%.0f %.0f %.0f) "
+                  "yaw=%.0f stance=%i dmg=%.0f delay=%.3f clip=%i "
+                  "yawCap=%.0f pitch=%.0f..%.0f userDist=%.0f snd=%s\n",
+                  pa_mgCount, mg.def.name, mg.base, mg.turret,
+                  mg.origin.x, mg.origin.y, mg.origin.z, mg.yaw,
+                  mg.stance, mg.def.damage, mg.def.delay, mg.clip,
+                  mg.yawCap, mg.pitchUp, mg.pitchDown, mg.userDist,
+                  mg.def.sound);
+        pa_mgCount++;
+    }
+    gi.Printf("PA_MG: %i usable machine guns on %s\n",
+              pa_mgCount, pa_mgMap);
+}
+static float PA_WrapAngle(float a)
+{
+    while (a > 180.0f) a -= 360.0f;
+    while (a < -180.0f) a += 360.0f;
+    return a;
+}
+/* Returns true while mounted (gun fire suppressed). */
+static float pa_mgTestFireUntil;
+static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
+                              int buttons, int newButtons)
+{
+    PA_ScanMachineGuns();
+    if (pw.mgIndex >= 0) {
+        PAMg &mg = pa_mgs[pw.mgIndex];
+        if ((newButtons & BUTTON_USE) || player->IsDead()) {
+            gi.Printf("PA_MG: %s dismount %s clip=%i\n",
+                      player->client ? player->client->pers.netname : "?",
+                      mg.def.name, mg.clip);
+            if (pw.fireLoopWeapon == -2) {
+                AliasListNode_t *node = NULL;
+                gi.GlobalAlias_FindRandom(mg.def.sound, &node);
+                gi.StopSound(player->entnum,
+                             node ? node->channel : CHAN_WEAPON);
+                if (mg.def.decaySound[0]) {
+                    player->Sound(mg.def.decaySound, CHAN_WEAPON,
+                                  1.0f, 300.0f);
+                }
+                pw.fireLoopWeapon = -1;
+            }
+            mg.userEnt = -1;
+            pw.mgIndex = -1;
+            pw.mgReloadDone = 0;
+            return false;
+        }
+        /* lock to the mount: authored viewoffset x is the
+           camera setback from the turret pivot */
+        float yr = mg.yaw * (float)M_PI / 180.0f;
+        Vector fwd(cosf(yr), sinf(yr), 0);
+        float back = mg.viewOff[0] < 0 ? -mg.viewOff[0] : 40.0f;
+        player->setOrigin(mg.origin - fwd * (back * 0.55f));
+        player->velocity = vec_zero;
+        if (player->client) {
+            player->client->ps.velocity[0] = 0;
+            player->client->ps.velocity[1] = 0;
+            player->client->ps.velocity[2] = 0;
+            player->client->ps.pm_flags |= PMF_TURRET | PMF_NO_PREDICTION;
+            player->client->ps.stats[STAT_CLIPAMMO] = mg.clip;
+            player->client->ps.stats[STAT_MAXCLIPAMMO] =
+                mg.def.clipsize > 0 ? mg.def.clipsize : 200;
+            player->client->ps.stats[STAT_AMMO] = 0;
+        }
+        /* clamp aim to authored caps */
+        {
+            Vector va = player->GetVAngles();
+            float rel = PA_WrapAngle(va[1] - mg.yaw);
+            if (rel > mg.yawCap) rel = mg.yawCap;
+            if (rel < -mg.yawCap) rel = -mg.yawCap;
+            va[1] = mg.yaw + rel;
+            if (va[0] < mg.pitchUp) va[0] = mg.pitchUp;
+            if (va[0] > mg.pitchDown) va[0] = mg.pitchDown;
+            if (va[0] != player->GetVAngles()[0]
+                || PA_WrapAngle(va[1] - player->GetVAngles()[1]) != 0) {
+                player->SetViewAngles(va);
+            }
+        }
+        if (pw.mgReloadDone && level.time >= pw.mgReloadDone) {
+            pw.mgReloadDone = 0;
+            mg.clip = mg.def.clipsize > 0 ? mg.def.clipsize : 200;
+            gi.Printf("PA_MG: %s reloaded clip=%i\n",
+                      mg.def.name, mg.clip);
+        }
+        bool wantFire = (buttons & BUTTON_ATTACKLEFT) != 0
+                        && !pw.mgReloadDone;
+        if (level.time < pa_mgTestFireUntil) {
+            wantFire = !pw.mgReloadDone;
+        }
+        if (pw.fireLoopWeapon == -2 && !wantFire) {
+            AliasListNode_t *node = NULL;
+            gi.GlobalAlias_FindRandom(mg.def.sound, &node);
+            gi.StopSound(player->entnum,
+                         node ? node->channel : CHAN_WEAPON);
+            if (mg.def.decaySound[0]) {
+                player->Sound(mg.def.decaySound, CHAN_WEAPON,
+                              1.0f, 300.0f);
+            }
+            pw.fireLoopWeapon = -1;
+            gi.Printf("PA_MG: fire loop stop %s\n", mg.def.name);
+        }
+        if (wantFire && level.time >= pw.nextFire) {
+            if (mg.clip > 0) {
+                Vector f, r, u;
+                pw.nextFire = level.time + mg.def.delay;
+                mg.clip--;
+                { Vector va2 = player->GetVAngles(); va2.AngleVectors(&f, &r, &u); }
+                Vector barrel = mg.origin + f * 36.0f
+                                + Vector(0, 0, 48.0f + mg.viewOff[2]);
+                float spread = mg.def.spreadMax > 0
+                                   ? mg.def.spreadMax : mg.def.spread;
+                float dealt = BulletAttack(
+                    barrel, barrel, f, r, u,
+                    mg.def.range > 0 ? mg.def.range : 4000.0f,
+                    mg.def.damage, 1, mg.def.knockback, 0, MOD_BULLET,
+                    Vector(spread, spread, 0), 1, player,
+                    mg.def.tracerfreq, &pw.tracerCount,
+                    0, 0, NULL, 0);
+                pw.fireUntil = level.time + 0.367f;
+                pw.lastShotTime = level.time;
+                if (mg.def.sound[0] && PA_IsLoopSound(mg.def)) {
+                    if (pw.fireLoopWeapon != -2) {
+                        player->Sound(mg.def.sound, CHAN_WEAPON,
+                                      1.0f, 600.0f);
+                        pw.fireLoopWeapon = -2;
+                        gi.Printf("PA_MG: fire loop start %s %s\n",
+                                  mg.def.name, mg.def.sound);
+                    }
+                } else if (mg.def.sound[0]) {
+                    player->Sound(mg.def.sound, CHAN_WEAPON,
+                                  1.0f, 600.0f);
+                }
+                gi.Printf("PA_MG: %s fire %s dealt=%.0f clip=%i\n",
+                          player->client
+                              ? player->client->pers.netname : "?",
+                          mg.def.name, dealt, mg.clip);
+                if (mg.clip == 0) {
+                    pw.mgReloadDone = level.time + 3.0f;
+                    if (mg.def.reloadSound[0]) {
+                        player->Sound(mg.def.reloadSound, CHAN_WEAPON,
+                                      1.0f, 300.0f);
+                    }
+                    gi.Printf("PA_MG: %s empty, reloading\n",
+                              mg.def.name);
+                }
+            } else if (!pw.mgReloadDone) {
+                pw.mgReloadDone = level.time + 3.0f;
+                pw.nextFire = level.time + 0.3f;
+            }
+        }
+        /* renderer bridge: dynamic turret aim + hide FP gun */
+        if (PA_IsLocalClient(player)) {
+            struct { const char *name; float v; } mv[] = {
+                {"pa_mg_on", 1.0f},
+                {"pa_mg_yaw", player->GetVAngles()[1]},
+                {"pa_mg_pitch", player->GetVAngles()[0]},
+                {"pa_mg_x", mg.origin.x},
+                {"pa_mg_y", mg.origin.y},
+                {"pa_mg_z", mg.origin.z},
+                {"pa_mg_firing", level.time < pw.fireUntil ? 1.0f : 0.0f},
+            };
+            for (size_t vi = 0; vi < sizeof(mv) / sizeof(mv[0]); vi++) {
+                cvar_t *c = gi.Cvar_Get(mv[vi].name, "0", 0);
+                c->value = mv[vi].v;
+                c->integer = (int)mv[vi].v;
+            }
+            cvar_t *tc = gi.Cvar_Get("pa_mg_turret", "", 0);
+            if (Q_stricmp(tc->string, mg.turret)) {
+                gi.SendConsoleCommand(va("set pa_mg_turret %s\n", mg.turret));
+            }
+        }
+        if (level.time < pw.fireUntil) {
+            player->edict->s.eFlags |= EF_PA_FIRING;
+        } else {
+            player->edict->s.eFlags &= ~EF_PA_FIRING;
+        }
+        return true;
+    }
+    if (PA_IsLocalClient(player)) {
+        cvar_t *c = gi.Cvar_Get("pa_mg_on", "0", 0);
+        if (c->integer) { c->value = 0; c->integer = 0; }
+    }
+    /* dev hook (pa_weapon precedent): pa_mg_test teleports
+       the local player behind MG[0] and mounts it, for
+       headless verify of mount/fire/anim/sound */
+    if (PA_IsLocalClient(player) && pa_mgCount > 0) {
+        cvar_t *tc = gi.Cvar_Get("pa_mg_test", "0", 0);
+        if (tc->integer) {
+            tc->value = 0;
+            tc->integer = 0;
+            PAMg &mg0 = pa_mgs[0];
+            float yr = mg0.yaw * (float)M_PI / 180.0f;
+            Vector behind = mg0.origin
+                - Vector(cosf(yr), sinf(yr), 0) * 30.0f;
+            player->setOrigin(behind);
+            pa_mgTestFireUntil = level.time + 2.0f;
+            gi.Printf("PA_MG: test teleport to %s at "
+                      "(%.0f %.0f %.0f)\n", mg0.def.name,
+                      behind.x, behind.y, behind.z);
+            newButtons |= BUTTON_USE;
+        }
+    }
+    if (!(newButtons & BUTTON_USE)) {
+        return false;
+    }
+    int best = -1;
+    float bestDist = 1e9f;
+    for (int i = 0; i < pa_mgCount; i++) {
+        PAMg &mg = pa_mgs[i];
+        if (mg.userEnt >= 0) continue;
+        float dist = (mg.origin - player->origin).length();
+        if (dist < mg.userDist + 32.0f && dist < bestDist) {
+            bestDist = dist;
+            best = i;
+        }
+    }
+    if (best < 0) {
+        return false;
+    }
+    PAMg &mg = pa_mgs[best];
+    mg.userEnt = player->entnum;
+    pw.mgIndex = best;
+    pw.mgReloadDone = 0;
+    PA_StopFireLoop(pw, player, "mount MG");
+    PA_CancelReload(pw, "mount MG");
+    player->SetViewAngles(Vector(0, mg.yaw, 0));
+    gi.Printf("PA_MG: %s mount %s dist=%.0f clip=%i stance=%i\n",
+              player->client ? player->client->pers.netname : "?",
+              mg.def.name, bestDist, mg.clip, mg.stance);
+    return true;
+}
+
 /* ---- PA grenades / satchel / landmines ----
    Retail behaviour mirrored from the data + AA Weapon/
    Projectile semantics: hold attack to charge (pin pull),
@@ -1099,7 +1514,11 @@ static int PA_ParseSelectWeapon(const char *name)
 /* Team modes on a PA map run the select flow; FFA auto-joins. */
 static bool PA_SelectFlow(void)
 {
-    return PA_IsPacificMap()
+    // Never on shell maps (main menu; MP gametype may still be
+    // latched after Return to Base).
+    const char *base = strrchr(level.mapname.c_str(), '/');
+    base             = base ? base + 1 : level.mapname.c_str();
+    return PA_IsPacificMap() && Q_stricmpn(base, "shell_", 6) != 0
            && (g_gametype->integer == GT_TEAM || g_gametype->integer == GT_LIBERATION);
 }
 
@@ -3925,6 +4344,8 @@ void Player::Respawn(Event *ev)
         }
 
         respawn_time = level.time;
+        PA_WeapState(entnum).respawnAt = 0;
+        PA_WeapState(entnum).respawnShown = -1;
 
         FreeInventory();
 
@@ -4275,7 +4696,11 @@ void Player::Dead(Event *ev)
     }
 
     if (g_gametype->integer != GT_SINGLE_PLAYER) {
-        if (dmManager.AllowRespawn()) {
+        if (PA_IsPacificMap()
+            && PA_WeapState(entnum).respawnAt > 0) {
+            /* click path gated to the retail countdown too */
+            respawn_time = PA_WeapState(entnum).respawnAt;
+        } else if (dmManager.AllowRespawn()) {
             respawn_time = level.time + 1.0f;
         } else {
             respawn_time = level.time + 2.0f;
@@ -4342,6 +4767,84 @@ void Player::Killed(Event *ev)
         static_cast<Player *>(attacker)->KilledPlayerInDeathmatch(this, (meansOfDeath_t)meansofdeath);
     }
 
+    /* PA death: retail anims_shared.hag selects the death
+       anim by stance/speed/hit location/shot direction
+       (front/back/head/arm/leg/crouch/running sets); we
+       played one generic finalshot for every death and
+       the corpse kept the standing bbox, so bodies fell
+       through/hovered and settled wrong.  Pack the variant
+       for the renderer, shrink to a lying bbox, and give
+       the toss body the shot impulse.  PA maps only. */
+    if (g_gametype->integer != GT_SINGLE_PLAYER && PA_IsPacificMap()) {
+        PAWeaponState &dw = PA_WeapState(entnum);
+        Vector dir = ev->GetVector(5);
+        Vector fwd;
+        v_angle.AngleVectors(&fwd, NULL, NULL);
+        float facing = fwd.x * dir.x + fwd.y * dir.y;
+        float speed = velocity.length();
+        int variant;
+        if (m_iMovePosFlags & MPF_POSITION_PRONE) {
+            variant = 14;
+        } else if (m_iMovePosFlags & MPF_POSITION_CROUCHING) {
+            variant = location == HITLOC_HEAD
+                          || location == HITLOC_HELMET ? 12 : 13;
+        } else if (location == HITLOC_HEAD
+                   || location == HITLOC_HELMET
+                   || location == HITLOC_NECK) {
+            variant = 3;
+        } else if (location == HITLOC_L_ARM_UPPER
+                   || location == HITLOC_L_ARM_LOWER
+                   || location == HITLOC_L_HAND) {
+            variant = 4;
+        } else if (location == HITLOC_R_ARM_UPPER
+                   || location == HITLOC_R_ARM_LOWER
+                   || location == HITLOC_R_HAND) {
+            variant = 5;
+        } else if (location == HITLOC_L_LEG_UPPER
+                   || location == HITLOC_L_LEG_LOWER
+                   || location == HITLOC_L_FOOT) {
+            variant = 6;
+        } else if (location == HITLOC_R_LEG_UPPER
+                   || location == HITLOC_R_LEG_LOWER
+                   || location == HITLOC_R_FOOT) {
+            variant = 7;
+        } else if (location == HITLOC_PELVIS) {
+            variant = 8;
+        } else if (speed > 120.0f) {
+            variant = facing > 0 ? 10 : 11;
+        } else if (facing > 0.3f) {
+            variant = 1; /* shot from back */
+        } else if (facing < -0.3f) {
+            variant = 2; /* shot from front */
+        } else {
+            variant = 0; /* generic finalshot */
+        }
+        dw.deathVariant = variant;
+        if (dw.mgIndex >= 0) {
+            pa_mgs[dw.mgIndex].userEnt = -1;
+            dw.mgIndex = -1;
+        }
+        gi.Printf("PA_Death: %s variant=%i loc=%i facing=%.2f "
+                  "speed=%.0f mod=%i\n",
+                  client ? client->pers.netname : "?",
+                  variant, location, facing, speed, meansofdeath);
+        /* Retail auto respawn: g_respawn_time (server cfg
+           default 10, vote options 0/10/20/30/45/60/90/120)
+           counts down from death, then respawns without a
+           click -- player and bots alike.  Was AA click-to-
+           respawn after 1s, so PA deaths sat dead. */
+        {
+            float interval = gi.Cvar_Get("g_respawn_time", "10",
+                                         CVAR_SERVERINFO)->value;
+            if (interval < 0) interval = 0;
+            dw.respawnAt = level.time + interval;
+            dw.respawnShown = -1;
+            gi.Printf("PA_Respawn: %s countdown %.0fs auto at %.1f\n",
+                      client ? client->pers.netname : "?",
+                      interval, dw.respawnAt);
+        }
+    }
+
     deadflag = DEAD_DYING;
     health   = 0;
 
@@ -4374,6 +4877,18 @@ void Player::Killed(Event *ev)
     setContents(CONTENTS_CORPSE);
     setSolidType(SOLID_NOT);
     setMoveType(MOVETYPE_TOSS);
+    if (g_gametype->integer != GT_SINGLE_PLAYER && PA_IsPacificMap()) {
+        /* lying corpse: authored death anims end prone/
+           supine ~16u thick; standing 92u bbox made the
+           toss body snag/float on terrain and props */
+        setSize(Vector(-16, -16, 0), Vector(16, 16, 24));
+        Vector dir = ev->GetVector(5);
+        float kb = ev->GetInteger(7);
+        if (kb > 0 && dir.length() > 0.01f) {
+            velocity += dir * (kb * 0.35f);
+            if (velocity.z < 40.0f) velocity.z = 40.0f;
+        }
+    }
 
     angles.x = 0;
     angles.z = 0;
@@ -5960,6 +6475,43 @@ void Player::Think(void)
         TickInvulnerable();
         TickTeamSpawn();
 
+        /* PA retail respawn countdown + auto respawn */
+        if (PA_IsPacificMap() && deadflag != DEAD_NO) {
+            PAWeaponState &rw = PA_WeapState(entnum);
+            if (rw.respawnAt > 0) {
+                float remain = rw.respawnAt - level.time;
+                if (remain > 0) {
+                    int secs = (int)(remain + 0.999f);
+                    if (secs != rw.respawnShown
+                        && !G_IsBot(edict)) {
+                        rw.respawnShown = secs;
+                        if (secs == 1) {
+                            gi.centerprintf(
+                                edict, "Respawn in 1 second");
+                        } else {
+                            gi.centerprintf(
+                                edict, "Respawn in %i seconds",
+                                secs);
+                        }
+                    }
+                } else if (deadflag == DEAD_DEAD
+                           && dmManager.AllowRespawn()
+                           && AllowTeamRespawn()
+                           && !m_fSpawnTimeLeft) {
+                    rw.respawnAt = 0;
+                    rw.respawnShown = -1;
+                    gi.Printf("PA_Respawn: %s auto respawn\n",
+                              client ? client->pers.netname
+                                     : "?");
+                    if (!G_IsBot(edict)) {
+                        gi.centerprintf(edict, " ");
+                    }
+                    EndSpectator();
+                    PostEvent(EV_Player_Respawn, 0);
+                }
+            }
+        }
+
         if (deadflag == DEAD_DEAD && level.time > respawn_time) {
             if (dmManager.AllowRespawn() && AllowTeamRespawn()) {
                 if (((server_new_buttons & BUTTON_ATTACKLEFT) || (server_new_buttons & BUTTON_ATTACKRIGHT))
@@ -6104,6 +6656,13 @@ void Player::Think(void)
         PAWeaponState &pw = PA_WeapState(entnum);
         PA_InitWeaponAmmo(pw, pw.cur);
         PA_TickExplosives();
+        /* map MG mount/fire; while mounted the personal
+           gun (fire/bash/reload/select) is suppressed */
+        if (PA_TickMachineGun(this, pw, buttons,
+                              server_new_buttons)) {
+            server_new_buttons &= ~BUTTON_USE;
+            return;
+        }
         /* pa_weapon cvar: select by name substring (listen/test);
            per-player and never for bots, so a test thrower is the
            human and bot loadouts stay untouched */
@@ -6347,7 +6906,43 @@ void Player::Think(void)
             && level.time >= pw.nextFire) {
             PA_CancelReload(pw, "early-out fire");
         }
+        /* Right-click bash (retail secondary melee on every
+           gun; axe/sword primary is already melee, explosives
+           keep secondary throw/defuse above).  Was dead: the
+           parser dropped the secondary block and no code read
+           BUTTON_ATTACKRIGHT for guns.  Hit at the authored
+           dm range/damage/knockback, MOD_BASH; FP arms play
+           the fps *_melee anim (pa_vm_bash_seq), TP upper
+           plays the class melee via PA_SKIN_BASH. */
+        if (!explosive && def.hasBash && !pw.reloadDone
+            && (server_new_buttons & BUTTON_ATTACKRIGHT)
+            && level.time >= pw.nextBash
+            && level.time >= pw.nextFire) {
+            Vector fwd, right, up;
+            float  delay = def.bashDelay > 0.2f ? def.bashDelay : 0.85f;
+            v_angle.AngleVectors(&fwd, &right, &up);
+            pw.nextBash  = level.time + delay;
+            pw.nextFire  = level.time + delay * 0.7f;
+            pw.bashUntil = level.time + delay;
+            PA_StopFireLoop(pw, this, "bash");
+            float dealt = BulletAttack(
+                EyePosition(), EyePosition() + fwd * 24.0f,
+                fwd, right, up,
+                def.bashRange > 0 ? def.bashRange : 72.0f,
+                def.bashDamage, 1, def.bashKnockback, 0, MOD_BASH,
+                Vector(0, 0, 0), 1, this, 0, NULL, 0, 0, NULL, 0
+            );
+            Sound("melee_rifleswing_npc01", CHAN_WEAPON, 1.0f, 300.0f);
+            if (dealt > 0) {
+                Sound("melee_dirt01", CHAN_WEAPON, 1.0f, 300.0f);
+            }
+            PA_BumpLocalSeq(this, "pa_vm_bash_seq");
+            gi.Printf("PA_Weapon: %s bash %s dealt=%.0f range=%.0f\n",
+                      client ? client->pers.netname : "?",
+                      def.name, dealt, def.bashRange);
+        }
         bool wantFire = !explosive
+                        && level.time >= pw.bashUntil
                         && (def.semiauto
                                 ? (server_new_buttons & BUTTON_ATTACKLEFT) != 0
                                 : (buttons & BUTTON_ATTACKLEFT) != 0);
@@ -9227,6 +9822,24 @@ void Player::UpdateStats(void)
             if (pw.aiming || pw.chargeStart) {
                 packed |= PA_SKIN_AIMCHARGE;
             }
+            if (level.time < pw.bashUntil) {
+                packed |= PA_SKIN_BASH;
+            }
+            if (pw.mgIndex >= 0) {
+                packed |= PA_SKIN_MG;
+                /* MG clip on the HUD bullet stack */
+                client->ps.stats[STAT_CLIPAMMO] =
+                    pa_mgs[pw.mgIndex].clip;
+                client->ps.stats[STAT_MAXCLIPAMMO] =
+                    pa_mgs[pw.mgIndex].def.clipsize > 0
+                        ? pa_mgs[pw.mgIndex].def.clipsize : 200;
+                client->ps.stats[STAT_AMMO] = 0;
+            }
+            if (IsDead() || deadflag != DEAD_NO) {
+                packed &= ~PA_SKIN_COUNT_MASK;
+                packed |= (pw.deathVariant & 15)
+                          << PA_SKIN_COUNT_SHIFT;
+            }
             edict->s.skinNum = packed;
         }
         /* FP viewmodel state for the local client only:
@@ -11413,6 +12026,12 @@ void Player::Auto_Join_DM_Team(Event *ev)
     }
 
     ProcessEvent(event);
+    if (G_IsBot(edict)) {
+        gi.Printf("PA_Bot: %s auto-joined %s (gametype %i, team now %i, spectator %i)\n",
+                  client->pers.netname,
+                  autoTeam == TEAM_AXIS ? "axis" : "allies",
+                  g_gametype->integer, (int)GetTeam(), (int)IsSpectator());
+    }
 }
 
 teamtype_t Player::GetTeam() const

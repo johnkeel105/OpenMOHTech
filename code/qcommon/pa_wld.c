@@ -840,13 +840,13 @@ static void PA_Walk( const paNode_t *node, paStats_t *stats ) {
 /*                                                                     */
 /* Leaf patches are located by the same counts triple the renderer    */
 /* uses (1536 indices, 289 verts, 3072 index bytes; TER_FORMAT.md)    */
-/* and rasterized into a 513x513 height grid over the terrain         */
+/* and rasterized into a 1025x1025 height grid over the terrain         */
 /* extents.  Where LOD patches overlap, the finest patch wins.        */
 /* This is ground collision only: props/buildings still collide via   */
 /* BSP brushes, and there is no Havok (physics-off strategy).          */
 /* ------------------------------------------------------------------ */
 
-#define PA_HF_N 513
+#define PA_HF_N 1025
 static float *pa_hfHeights;		/* PA_HF_N * PA_HF_N, world z */
 static float pa_hfMins[2];
 static float pa_hfCell;			/* world units per grid step */

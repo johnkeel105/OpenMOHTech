@@ -1036,13 +1036,24 @@ void G_ClientBegin(gentity_t *ent, usercmd_t *cmd)
         //    is pushed, join_team opens SelectCombatClass
         //    [_axis], Start (classselectiondone) spawns.
         //  - Bots always auto-join (no menus), every mode.
-        if (player && !level.intermissiontime
+        if (player && !level.intermissiontime && !G_IsShellMap()
             && (g_gametype->integer == GT_FFA || g_gametype->integer == GT_TEAM
                 || g_gametype->integer == GT_LIBERATION)) {
+            // Shell maps excluded: returning to base reloads
+            // shell_start with the MP gametype still latched, and
+            // the shell .wld made this push team/class selection
+            // over the main shell menu.
             char wldPath[MAX_QPATH];
             Com_sprintf(wldPath, sizeof(wldPath), "maps/%s.wld", level.mapname.c_str());
             if (gi.FS_ReadFile(wldPath, NULL, qtrue) != -1) {
-                if (g_gametype->integer == GT_FFA || G_IsBot(ent)) {
+                // SVF_BOT, not G_IsBot: the bot controller is
+                // created in G_BotBegin AFTER G_ClientBegin, so
+                // G_IsBot was false here and TDM/Invasion bots
+                // were sent into the human team/class select flow
+                // (spectating forever, never joining a team).
+                // FFA masked it via the gametype check. SVF_BOT
+                // is set in G_BotConnect, before ClientBegin.
+                if (g_gametype->integer == GT_FFA || (ent->r.svFlags & SVF_BOT)) {
                     if (!ent->client->pers.dm_primary[0]) {
                         Q_strncpyz(ent->client->pers.dm_primary, "rifle",
                             sizeof(ent->client->pers.dm_primary));

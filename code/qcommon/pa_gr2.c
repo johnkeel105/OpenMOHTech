@@ -1141,6 +1141,7 @@ typedef struct {
 	char diffuse[PA_GR2_MAX_PATH];
 	char lightmap[PA_GR2_MAX_PATH];
 	char env[PA_GR2_MAX_PATH];
+	char normal[PA_GR2_MAX_PATH];
 	float specular;
 	int alphaBlend;
 	int alphaTest;
@@ -1343,6 +1344,21 @@ static int PA_ParseXMats( const char *xml, paXMat_t *xmats, int max,
 				strstr( xm->diffuse, "_nm." ) ||
 				strstr( xm->diffuse, "/nm/" ) ) {
 			xm->diffuse[0] = '\0';
+		}
+		/* Normal stage (0 for bump/metallic/default_lit
+		   two-stage): carried so the renderer can give
+		   authored bump surfaces their sun gloss; GL1
+		   has no per-pixel normal pass. */
+		for ( i = 0; i < nStages; i++ ) {
+			if ( stageId[i] == 0 &&
+			     ( strstr( stageTex[i], "_nm" ) ||
+			       strstr( xm->metamaterial, "bump" ) ||
+			       strstr( xm->metamaterial, "metallic" ) ||
+			       !Q_stricmp( xm->metamaterial,
+					"default_lit" ) ) ) {
+				Q_strncpyz( xm->normal, stageTex[i],
+					sizeof( xm->normal ) );
+			}
 		}
 		if ( strstr( xm->metamaterial, "lightmap" ) ) {
 			for ( i = 0; i < nStages; i++ ) {
@@ -2144,6 +2160,8 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 					sizeof( mesh->metamaterial ) );
 				Q_strncpyz( mesh->envTex, xm->env,
 					sizeof( mesh->envTex ) );
+				Q_strncpyz( mesh->normalTex, xm->normal,
+					sizeof( mesh->normalTex ) );
 				mesh->specular = xm->specular;
 				mesh->alphaBlend = xm->alphaBlend;
 				mesh->alphaTest = xm->alphaTest;
@@ -2186,6 +2204,10 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 							sizeof( mesh->envTex ) );
 						mesh->specular = ext->specular;
 					}
+					if ( !mesh->normalTex[0] )
+						Q_strncpyz( mesh->normalTex,
+							ext->normal,
+							sizeof( mesh->normalTex ) );
 					mesh->uvScroll[0] = ext->uvScroll[0];
 					mesh->uvScroll[1] = ext->uvScroll[1];
 					mesh->uvRotateSpeed = ext->uvRotateSpeed;
@@ -2223,6 +2245,8 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 						sizeof( bind->metamaterial ) );
 					Q_strncpyz( bind->envTex, mesh->envTex,
 						sizeof( bind->envTex ) );
+				Q_strncpyz( bind->normalTex, mesh->normalTex,
+					sizeof( bind->normalTex ) );
 					bind->specular = mesh->specular;
 					bind->alphaBlend = mesh->alphaBlend;
 					bind->alphaTest = mesh->alphaTest;
@@ -2258,6 +2282,8 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 						sizeof( bind->metamaterial ) );
 					Q_strncpyz( bind->envTex, xm->env,
 						sizeof( bind->envTex ) );
+				Q_strncpyz( bind->normalTex, xm->normal,
+					sizeof( bind->normalTex ) );
 					bind->specular = xm->specular;
 					bind->alphaBlend = xm->alphaBlend;
 					bind->alphaTest = xm->alphaTest;
@@ -2284,6 +2310,8 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 						bind->fogEnable = ext->fogEnable;
 						Q_strncpyz( bind->envTex, ext->env,
 							sizeof( bind->envTex ) );
+				Q_strncpyz( bind->normalTex, ext->normal,
+					sizeof( bind->normalTex ) );
 						bind->specular = ext->specular;
 						bind->uvScroll[0] = ext->uvScroll[0];
 						bind->uvScroll[1] = ext->uvScroll[1];

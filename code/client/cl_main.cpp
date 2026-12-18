@@ -1292,6 +1292,18 @@ void CL_Disconnect_f( void ) {
 		}
 	}
 
+	if (Com_PADataMounted()) {
+		// Pacific Assault Return to Base (dm_areyousure Yes ->
+		// disconnect): the Esc/exit dialogs are still on the menu
+		// stack, and CL_Frame's disconnected branch only enters
+		// the shell when no menu is active -- so the player was
+		// stuck on the loading splash with the quit dialog over
+		// it, never reaching the PA main shell. Clear every menu;
+		// CL_Frame then devmaps shell_start next frame.
+		UI_ForceMenuOff(qtrue);
+		Com_Printf("Pacific Assault: disconnect, returning to shell\n");
+	}
+
 	UI_FocusMenuIfExists();
 
 	if (bConsoleState) {

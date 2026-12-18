@@ -173,6 +173,7 @@ protected:
     fonthorzjustify_t     m_iFontAlignmentHorizontal;
     fontvertjustify_t     m_iFontAlignmentVertical;
     qboolean              m_bVirtual;
+    bool                  m_fullscreenMenu; // container declared fullscreen 1
     str                   m_enabledCvar;
     //
     // Added in 2.0
@@ -410,6 +411,11 @@ public:
     // Pillarboxed/letterboxed authored-canvas area for this
     // widget's menu (full screen when not virtual).
     void MenuCanvasArea(float& areaX, float& areaY, float& areaW, float& areaH) const;
+    // PA fullscreen (loading/credits) menus: full-canvas background
+    // art cover-crops to the screen; foreground fits height.
+    bool IsPAFullscreenMenu(void) const;
+    bool IsPACoverBackground(void) const;
+    void CenterPACoverBackground(void);
 };
 
 class UIWidgetContainer : public UIWidget

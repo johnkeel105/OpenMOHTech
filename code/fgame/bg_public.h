@@ -418,6 +418,10 @@ movement on the server game.
 #define PA_SKIN_COUNT_SHIFT   9
 #define PA_SKIN_COUNT_MASK    0x1E00
 #define PA_SKIN_RELOAD_EMPTY  0x2000 /* clip was empty (reload vs reload2) */
+#define PA_SKIN_BASH          0x4000 /* right-click bash upper anim */
+#define PA_SKIN_MG            0x8000 /* mounted on a map machine gun */
+/* When dead, count bits carry the death variant instead
+   (anims_shared.hag directional death table, renderer). */
 #define PA_STANCE_STAND  0
 #define PA_STANCE_CROUCH 1
 #define PA_STANCE_PRONE  2

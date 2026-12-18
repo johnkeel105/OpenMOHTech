@@ -145,6 +145,8 @@ static const paWeaponEntry_t pa_weapons[] = {
 #define PA_SKIN_COUNT_SHIFT   9
 #define PA_SKIN_COUNT_MASK    0x1E00
 #define PA_SKIN_RELOAD_EMPTY  0x2000
+#define PA_SKIN_BASH          0x4000
+#define PA_SKIN_MG            0x8000
 #define PA_STANCE_STAND  0
 #define PA_STANCE_CROUCH 1
 #define PA_STANCE_PRONE  2

@@ -167,6 +167,19 @@ void UILayout::ProcessCommands(bool bFullLoad)
                 widget = (UIWidget *)cls->newInstance();
 
                 token = m_script->GetToken(true);
+                if (*token != '{') {
+                    // Empty resource block with no body (retail PA
+                    // mp_create_wizard_4_teamdm.urc has three bare
+                    // "resource Label" lines): the token just read
+                    // is the next resource's keyword. Eating it
+                    // desynced every following widget in the menu
+                    // (blocks applied to the previous widget), so
+                    // the TDM wizard page rendered off-screen /
+                    // unreadable. Put it back and drop the widget.
+                    m_script->UnGetToken();
+                    delete widget;
+                    continue;
+                }
                 if (*token == '{') {
                     widget->InitFrame(m_currentcontainer, 0, 0, 128, 64, -1, "verdana-12");
 
