@@ -1,8 +1,8 @@
 set(PROJECT_NAME openmohaa)
 # OpenMOHTech has its own version line, distinct from upstream OpenMoHAA (0.83.x).
 # Display form is the release name (v.01, v.02, ...); numeric form for CMake.
-set(PROJECT_VERSION 0.5.0)
-set(PRODUCT_VERSION_DISPLAY "v.05")
+set(PROJECT_VERSION 0.6.0)
+set(PRODUCT_VERSION_DISPLAY "v.06")
 
 set(SERVER_NAME omohaaded)
 set(CLIENT_NAME openmohaa)
