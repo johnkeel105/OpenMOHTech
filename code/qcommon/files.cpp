@@ -5064,7 +5064,12 @@ void FS_InitFilesystem( void ) {
 	// busted and error out now, rather than getting an unreadable
 	// graphics screen when the font fails to load
 	if ( FS_ReadFile( "default.cfg", NULL ) <= 0 ) {
-		Com_Error( ERR_FATAL, "Couldn't load default.cfg" );
+		Com_Error( ERR_FATAL,
+			"No game data found (couldn't load default.cfg).\n"
+			"Put this executable in your Medal of Honor install folder "
+			"(Pacific Assault: main/pak*.rez beside it; Allied Assault: "
+			"main/pak*.pk3), or start it with +set fs_basepath <install folder>.\n"
+			"Searched base path: %s", fs_basepath->string );
 	}
 
 	Q_strncpyz(lastValidBase, fs_basepath->string, sizeof(lastValidBase));
@@ -5112,7 +5117,12 @@ void FS_Restart( int checksumFeed ) {
 			Com_Error( ERR_DROP, "Invalid game folder\n" );
 			return;
 		}
-		Com_Error( ERR_FATAL, "Couldn't load default.cfg" );
+		Com_Error( ERR_FATAL,
+			"No game data found (couldn't load default.cfg).\n"
+			"Put this executable in your Medal of Honor install folder "
+			"(Pacific Assault: main/pak*.rez beside it; Allied Assault: "
+			"main/pak*.pk3), or start it with +set fs_basepath <install folder>.\n"
+			"Searched base path: %s", fs_basepath->string );
 	}
 
 	if ( Q_stricmp(fs_gamedirvar->string, lastValidGame) ) {

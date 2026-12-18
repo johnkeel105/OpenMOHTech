@@ -710,10 +710,65 @@ StateMap::StateMap(const char *file_name, Condition<Class> *conditions, Containe
         // default), and its conditions are not implemented yet. Spawn
         // with a built-in minimal STAND statemap instead of dropping
         // the server; real PA statemap support is character work.
-        static const char *minimal = "state STAND\n{\n}\n";
+        // Legs get the movement states retail player_legs.st
+        // drives (jump 56, crouch/prone heights + moveposflags,
+        // fall/land); torso stays STAND so entry commands such
+        // as jump never run twice.  CROUCH is the held
+        // +movedown, CROUCH_TOGGLE/PRONE/STAND are the retail
+        // +crouch/+prone/+stand edge commands (pa_stance).
+        // No legs anims: PA bodies are posed by the renderer.
+        static const char *minimalLegs =
+            "state STAND\n{\n"
+            " entrycommands {\n  modheight \"stand\"\n  moveposflags \"standing\"\n }\n"
+            " states {\n"
+            "  JUMP : +JUMP ONGROUND\n"
+            "  FALL : FALLING\n"
+            "  PRONE_IDLE : PRONE ONGROUND CHECK_HEIGHT \"prone\"\n"
+            "  CROUCH_IDLE : CROUCH_TOGGLE ONGROUND\n"
+            "  CROUCH_HOLD : CROUCH ONGROUND\n"
+            " }\n}\n"
+            "state JUMP\n{\n"
+            " entrycommands {\n  modheight \"jumpstart\"\n  moveposflags \"standing\"\n  jump 56\n }\n"
+            " states {\n  FALL : FALLING\n  FALL : !ONGROUND\n }\n}\n"
+            "state FALL\n{\n"
+            " entrycommands {\n  modheight \"stand\"\n  moveposflags \"offground\" \"falling\"\n }\n"
+            " states {\n  LAND : ONGROUND\n }\n}\n"
+            "state LAND\n{\n"
+            " entrycommands {\n  modheight \"stand\"\n  moveposflags \"standing\"\n }\n"
+            " states {\n  STAND : !JUMP\n }\n}\n"
+            "state CROUCH_IDLE\n{\n"
+            " entrycommands {\n  modheight \"duck\"\n  moveposflags \"crouching\"\n }\n"
+            " states {\n"
+            "  FALL : FALLING\n"
+            "  PRONE_IDLE : CROUCH_TOGGLE CHECK_HEIGHT \"prone\"\n"
+            "  PRONE_IDLE : PRONE CHECK_HEIGHT \"prone\"\n"
+            "  STAND : STAND CHECK_HEIGHT \"stand\"\n"
+            "  STAND : +JUMP CHECK_HEIGHT \"stand\"\n"
+            " }\n}\n"
+            "state CROUCH_HOLD\n{\n"
+            " entrycommands {\n  modheight \"duck\"\n  moveposflags \"crouching\"\n }\n"
+            " states {\n"
+            "  FALL : FALLING\n"
+            "  PRONE_IDLE : PRONE CHECK_HEIGHT \"prone\"\n"
+            "  STAND : !CROUCH CHECK_HEIGHT \"stand\"\n"
+            " }\n}\n"
+            "state PRONE_IDLE\n{\n"
+            " entrycommands {\n  modheight \"prone\"\n  moveposflags \"prone\"\n }\n"
+            " states {\n"
+            "  FALL : FALLING\n"
+            "  CROUCH_IDLE : CROUCH_TOGGLE CHECK_HEIGHT \"duck\"\n"
+            "  CROUCH_IDLE : +JUMP CHECK_HEIGHT \"duck\"\n"
+            "  STAND : STAND CHECK_HEIGHT \"stand\"\n"
+            "  STAND : PRONE CHECK_HEIGHT \"stand\"\n"
+            " }\n}\n";
+        static const char *minimalTorso = "state STAND\n{\n}\n";
+        const bool         isLegs       = strstr(filename.c_str(), "Legs") != NULL
+                                  || strstr(filename.c_str(), "legs") != NULL;
+        const char        *minimal      = isLegs ? minimalLegs : minimalTorso;
         gi.Printf(
-            "StateMap: %s not found, using built-in minimal STAND statemap\n",
-            filename.c_str()
+            "StateMap: %s not found, using built-in minimal %s statemap\n",
+            filename.c_str(),
+            isLegs ? "legs (jump/fall/crouch/prone)" : "STAND"
         );
         script.LoadFile(filename.c_str(), (int)strlen(minimal), minimal);
     } else {

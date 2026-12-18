@@ -98,7 +98,7 @@ struct PAWeaponDef {
     char  type[16];
     char  firetype[16];
     char  sound[64];
-    char  reloadSound[64], pingSound[64], lastSound[64];
+    char  reloadSound[64], pingSound[64], lastSound[64], decaySound[64];
     /* aimedfov (iron sights) / zoom (sniper scope) + authored
        entry viewkick scatter pattern (see .hag comment):
        pitch/yaw min/max, recentering fraction/s, pattern T/V,
@@ -198,12 +198,22 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
                 Q_strncpyz(d->reloadSound, tok[2], sizeof(d->reloadSound));
             } else if (strstr(tok[2], "ping")) {
                 Q_strncpyz(d->pingSound, tok[2], sizeof(d->pingSound));
+            } else if (strstr(tok[2], "decay")) {
+                Q_strncpyz(d->decaySound, tok[2], sizeof(d->decaySound));
             } else if (strstr(tok[2], "lastshot")) {
                 Q_strncpyz(d->lastSound, tok[2], sizeof(d->lastSound));
             } else if (strstr(tok[2], "_snd_fire") || strstr(tok[2], "_loop")
                        || !d->sound[0]) {
                 Q_strncpyz(d->sound, tok[2], sizeof(d->sound));
             }
+            continue;
+        }
+        /* framed decay: "3 sound_if_not_firing thompson_snd_decay"
+           / "6 sound_if_firing bar_snd_decay" in the fire anim */
+        if (nt > 2 && (!Q_stricmp(tok[1], "sound_if_not_firing")
+                       || !Q_stricmp(tok[1], "sound_if_firing"))
+            && strstr(tok[2], "decay")) {
+            Q_strncpyz(d->decaySound, tok[2], sizeof(d->decaySound));
             continue;
         }
         if (!Q_stricmp(tok[0], "entry") && nt > 2
@@ -446,6 +456,7 @@ struct PAWeaponState {
     int   tracerCount;  /* BulletAttack tracer cadence counter */
     bool  aiming;       /* +playeraim held (BUTTON_AIM) */
     int   reloadWeapon; /* weapon index the reload belongs to */
+    int   fireLoopWeapon; /* auto fire-loop alias playing for this weapon, -1 none */
     char  lastPaWeapon[64]; /* pa_weapon cvar value already applied */
 };
 static PAWeaponState pa_weap[64];
@@ -480,6 +491,7 @@ static PAWeaponState &PA_WeapState(int entnum)
         st.tracerCount  = 0;
         st.aiming       = false;
         st.reloadWeapon = -1;
+        st.fireLoopWeapon = -1;
     }
     return st;
 }
@@ -501,6 +513,39 @@ static void PA_InitWeaponAmmo(PAWeaponState &st, int idx)
     st.reserve[idx] = start - st.clip[idx];
     if (st.reserve[idx] < 0) st.reserve[idx] = 0;
 }
+/* Retail auto guns: entry soundnostomp <gun>_snd_loop starts an
+   infinite loop sample; framed stopaliaschannel + *_snd_decay
+   ends it when firing stops.  We played the loop alias per shot
+   and never stopped it, so it droned on after trigger release.
+   Start once per burst, stop + decay on release/reload/switch/
+   death.  Entity::Sound argstype 0 plays on the alias's own
+   ubersound channel, so stop that channel (looked up), not just
+   CHAN_WEAPON. */
+static bool PA_IsLoopSound(const PAWeaponDef &d)
+{
+    return strstr(d.sound, "_loop") != NULL;
+}
+static void PA_StopFireLoop(PAWeaponState &st, Entity *owner, const char *why)
+{
+    if (st.fireLoopWeapon < 0) {
+        return;
+    }
+    const PAWeaponDef &d = pa_defs[st.fireLoopWeapon];
+    st.fireLoopWeapon    = -1;
+    if (!owner) {
+        return;
+    }
+    AliasListNode_t *node = NULL;
+    gi.GlobalAlias_FindRandom(d.sound, &node);
+    gi.StopSound(owner->entnum, node ? node->channel : CHAN_WEAPON);
+    gi.StopSound(owner->entnum, CHAN_WEAPON);
+    if (d.decaySound[0]) {
+        owner->Sound(d.decaySound, CHAN_WEAPON, 1.0f, 300.0f);
+    }
+    gi.Printf("PA_Weapon: fire loop stop %s decay=%s (%s)\n",
+              d.name, d.decaySound[0] ? d.decaySound : "-", why);
+}
+
 static void PA_SelectWeapon(PAWeaponState &st, int idx, const char *why)
 {
     if (idx < 0 || idx >= PA_NUM_WEAPONS || !pa_defs[idx].ok) return;
@@ -556,6 +601,7 @@ static bool PA_StartReload(PAWeaponState &st, Entity *owner, const char *why)
         dur = rd->value;
         src = "arms reload anim";
     }
+    PA_StopFireLoop(st, owner, "reload");
     st.reloadDone   = level.time + dur;
     st.reloadWeapon = st.cur;
     st.chargeStart  = 0;
@@ -3057,6 +3103,7 @@ Player::Player()
 
     m_fLastSprintTime = 0;
     m_bHasJumped      = false;
+    m_iPAStancePending = 0;
 
     m_fLastInvulnerableTime      = 0;
     m_iInvulnerableTimeRemaining = -1;
@@ -4667,6 +4714,15 @@ void Player::SetMoveInfo(pmove_t *pm, usercmd_t *ucmd)
 
     pm->protocol = g_protocol;
 
+    if (PA_IsPacificMap()) {
+        // PA-gated: retail terrain (Bataan median slope 24deg,
+        // 11% past AA's 45.6deg walk limit) needs a steeper
+        // walk limit and a taller step; AA maps keep 0.7/18.
+        // Cvars so John can A/B the feel against retail.
+        pm->walkNormal = gi.Cvar_Get("pa_walk_normal", "0.45", 0)->value;
+        pm->stepSize   = gi.Cvar_Get("pa_step_size", "32", 0)->value;
+    }
+
     // Added in OPM
     //  Initialize the ground entity
     pm->ps->groundEntityNum = ENTITYNUM_NONE;
@@ -5005,6 +5061,10 @@ void Player::ClientMove(usercmd_t *ucmd)
 
         if (m_iMovePosFlags & MPF_POSITION_CROUCHING) {
             client->ps.speed = (float)client->ps.speed * sv_crouchspeedmult->value;
+        } else if (m_iMovePosFlags & MPF_POSITION_PRONE) {
+            // PA prone crawl: slower than crouch (tunable).
+            client->ps.speed = (float)client->ps.speed
+                               * gi.Cvar_Get("pa_pronespeedmult", "0.35", 0)->value;
         }
 
         pWeap = GetActiveWeapon(WEAPON_MAIN);
@@ -5636,6 +5696,9 @@ void Player::Think(void)
         if (!(client->ps.pm_flags & PMF_FROZEN)) {
             EvaluateState();
         }
+        // PA stance commands are edges: consumed (or lost, like
+        // retail +PRONE) after one state evaluation.
+        m_iPAStancePending = 0;
     }
 
     oldvelocity = velocity;
@@ -6024,6 +6087,13 @@ void Player::Think(void)
                         && (def.semiauto
                                 ? (server_new_buttons & BUTTON_ATTACKLEFT) != 0
                                 : (buttons & BUTTON_ATTACKLEFT) != 0);
+        /* trigger released / weapon switched / reloading: end the
+           loop with its decay, like retail's framed stopalias */
+        if (pw.fireLoopWeapon >= 0
+            && (pw.fireLoopWeapon != pw.cur || pw.reloadDone
+                || !(buttons & BUTTON_ATTACKLEFT))) {
+            PA_StopFireLoop(pw, this, "release");
+        }
         if (wantFire && level.time >= pw.nextFire && !pw.reloadDone && def.ok) {
             pw.nextFire = level.time + def.delay;
             bool melee  = !Q_stricmp(def.firetype, "melee");
@@ -6077,7 +6147,16 @@ void Player::Think(void)
                 }
                 if (pw.fireMult < 0) pw.fireMult = 0;
                 if (!melee && pw.clip[pw.cur] == 0 && def.lastSound[0]) {
+                    PA_StopFireLoop(pw, this, "last shot");
                     Sound(def.lastSound, CHAN_WEAPON, 1.0f, 300.0f);
+                } else if (def.sound[0] && PA_IsLoopSound(def)) {
+                    if (pw.fireLoopWeapon != pw.cur) {
+                        PA_StopFireLoop(pw, this, "switch");
+                        Sound(def.sound, CHAN_WEAPON, 1.0f, 300.0f);
+                        pw.fireLoopWeapon = pw.cur;
+                        gi.Printf("PA_Weapon: fire loop start %s %s\n",
+                                  def.name, def.sound);
+                    }
                 } else if (def.sound[0]) {
                     Sound(def.sound, CHAN_WEAPON, 1.0f, 300.0f);
                 }
@@ -6122,6 +6201,10 @@ void Player::Think(void)
         } else {
             edict->s.eFlags &= ~EF_PA_FIRING;
         }
+    } else if (g_gametype->integer != GT_SINGLE_PLAYER && PA_IsPacificMap()) {
+        // Dead / spectating / weapon entity took over: a loop
+        // started while alive must not outlive the burst.
+        PA_StopFireLoop(PA_WeapState(entnum), this, "death");
     }
 
     if (g_logstats->integer) {

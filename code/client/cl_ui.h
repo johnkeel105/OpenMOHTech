@@ -78,6 +78,7 @@ void     UI_ActivateView3D(void);
 void     UI_MenuEscape(const char *name);
 void     UI_CreateScoreboard(void);
 qboolean UI_MenuActive(void);
+qboolean UI_PA_ShellDataPresent(void);
 qboolean UI_MenuUp(void);
 void     UI_FocusMenuIfExists(void);
 void     UI_DrawConnect(void);

@@ -41,6 +41,54 @@ struct pchar {
     friend bool operator==(const pchar& l, const pchar& r) { return !strcmp(l.m_Value, r.m_Value); }
 };
 
+/* PA model paths: backslashes and a doubled "models/models/"
+ * prefix (entity model already carried "models/" and a caller
+ * prepended it again) made every such .hag fail to load.
+ * Also .tik names whose PA twin is a .hag (binoculars,
+ * m2frag_grenade, american_army).  Normalize once here so all
+ * registration paths (game, client, renderer) agree. */
+static void TIKI_NormalizePath(char *filename, int size)
+{
+    char *p;
+    for (p = filename; *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+    while (!Q_stricmpn("models/models/", filename, 14)) {
+        memmove(filename, filename + 7, strlen(filename + 7) + 1);
+    }
+    {
+        int len = (int)strlen(filename);
+        if (len > 4 && !Q_stricmp(filename + len - 4, ".tik")) {
+            char alt[1024];
+            void *buf = NULL;
+            Q_strncpyz(alt, filename, sizeof(alt));
+            Q_strncpyz(alt + len - 4, ".hag", sizeof(alt) - (len - 4));
+            if (FS_ReadFile(alt, &buf) > 0 && buf) {
+                FS_FreeFile(buf);
+                if (FS_ReadFile(filename, &buf) <= 0 || !buf) {
+                    Q_strncpyz(filename, alt, size);
+                } else {
+                    FS_FreeFile(buf);
+                }
+            }
+        }
+        if (!Q_stricmp(filename, "models/player/american_army.tik")
+            || !Q_stricmp(filename, "models/player/american_army.hag")) {
+            Q_strncpyz(filename,
+                       "models/characters/player/american_army.hag", size);
+        }
+        if (!Q_stricmp(filename, "models/mission5/naturals/grass/grass_group_a.gr2")) {
+            /* truly absent from the paks (only its .dds ships);
+             * the sibling clump is the same family/scale */
+            Q_strncpyz(filename,
+                       "models/mission5/naturals/grass/grass_group01.gr2",
+                       size);
+        }
+    }
+}
+
 con_map<pchar, dtikianim_t *> *tikianimcache;
 con_map<pchar, dtiki_t *>     *tikicache;
 static skeletor_c             *skel_entity_cache[TIKI_MAX_ENTITY_CACHE];
@@ -102,6 +150,7 @@ dtiki_t *TIKI_FindTiki(const char *path)
 
         Q_strncpyz(filename, path, sizeof(filename));
         FS_CanonicalFilename(filename);
+        TIKI_NormalizePath(filename, sizeof(filename));
 
         t = tikicache->find(filename);
         if (t) {
@@ -124,6 +173,7 @@ dtikianim_t *TIKI_RegisterTikiAnimFlags(const char *path, qboolean use)
 
     Q_strncpyz(filename, path, sizeof(filename));
     FS_CanonicalFilename(filename);
+    TIKI_NormalizePath(filename, sizeof(filename));
 
     if (tikianimcache) {
         dtikianim_t **t;
@@ -225,6 +275,7 @@ dtiki_t *TIKI_RegisterTikiFlags(const char *path, qboolean use)
 
     Q_strncpyz(filename, name, sizeof(filename));
     FS_CanonicalFilename(filename);
+    TIKI_NormalizePath(filename, sizeof(filename));
     Q_strcat(full_filename, sizeof(full_filename), filename);
 
     if (!tikicache) {

@@ -259,6 +259,16 @@ float CL_KeyState( kbutton_t *key ) {
 void IN_UpDown(void) {IN_KeyDown(&in_up);}
 void IN_UpUp(void) {IN_KeyUp(&in_up);}
 void IN_DownDown(void) {IN_KeyDown(&in_down);}
+// Retail PA stance keys are edges (x/z/c): forward once on press.
+static void IN_PAStanceDown(const char *stance) {
+	if (clc.state == CA_ACTIVE) {
+		CL_AddReliableCommand(va("pa_stance %s", stance), qfalse);
+	}
+}
+void IN_CrouchDown(void) { IN_PAStanceDown("crouch"); }
+void IN_ProneDown(void) { IN_PAStanceDown("prone"); }
+void IN_StandDown(void) { IN_PAStanceDown("stand"); }
+void IN_StanceUp(void) {}
 void IN_DownUp(void) {IN_KeyUp(&in_down);}
 void IN_LeftDown(void) {IN_KeyDown(&in_left);}
 void IN_LeftUp(void) {IN_KeyUp(&in_left);}
@@ -1647,6 +1657,12 @@ void CL_InitInput( void ) {
 	Cmd_AddCommand("+moveup", IN_UpDown);
 	Cmd_AddCommand("-moveup", IN_UpUp);
 	Cmd_AddCommand("+movedown", IN_DownDown);
+	Cmd_AddCommand("+crouch", IN_CrouchDown);
+	Cmd_AddCommand("-crouch", IN_StanceUp);
+	Cmd_AddCommand("+prone", IN_ProneDown);
+	Cmd_AddCommand("-prone", IN_StanceUp);
+	Cmd_AddCommand("+stand", IN_StandDown);
+	Cmd_AddCommand("-stand", IN_StanceUp);
 	Cmd_AddCommand("-movedown", IN_DownUp);
 	Cmd_AddCommand("+left", IN_LeftDown);
 	Cmd_AddCommand("-left", IN_LeftUp);
@@ -1736,6 +1752,12 @@ void CL_ShutdownInput(void)
 	Cmd_RemoveCommand("+moveup");
 	Cmd_RemoveCommand("-moveup");
 	Cmd_RemoveCommand("+movedown");
+	Cmd_RemoveCommand("+crouch");
+	Cmd_RemoveCommand("-crouch");
+	Cmd_RemoveCommand("+prone");
+	Cmd_RemoveCommand("-prone");
+	Cmd_RemoveCommand("+stand");
+	Cmd_RemoveCommand("-stand");
 	Cmd_RemoveCommand("-movedown");
 	Cmd_RemoveCommand("+left");
 	Cmd_RemoveCommand("-left");

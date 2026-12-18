@@ -40,6 +40,8 @@ typedef struct paGr2MaterialBinding_s {
 	char			diffuseTex[PA_GR2_MAX_PATH];
 	char			lightmapTex[PA_GR2_MAX_PATH];
 	char			metamaterial[64];
+	char			envTex[PA_GR2_MAX_PATH];
+	float			specular;	// authored specular prop
 	int				alphaBlend;
 	int				alphaTest;
 	int				alphaRef;
@@ -75,6 +77,8 @@ typedef struct paGr2Mesh_s {
 	char			diffuseTex[PA_GR2_MAX_PATH];
 	char			lightmapTex[PA_GR2_MAX_PATH];
 	char			metamaterial[64];
+	char			envTex[PA_GR2_MAX_PATH]; // authored env/reflect stage, empty = none
+	float			specular;	// authored specular prop (Garand: 0)
 	int				alphaBlend;		// embedded alpha_blend_func
 	int				alphaTest;		// embedded alpha_test_enable
 	int				alphaRef;		// embedded alpha_ref (0-255)
@@ -262,6 +266,7 @@ int PA_Gr2_GroupBindingIndex( const paGr2Mesh_t *mesh,
 // Cached load through the rez-aware filesystem.  Never returns NULL.
 const paGr2Model_t *PA_Gr2_LoadModel( const char *path );
 void PA_Gr2_ClearCache( void );
+int PA_Gr2_CacheCount( void );
 
 // Cached animation load (transform tracks only).  Never NULL.
 const paGr2Anim_t *PA_Gr2_LoadAnim( const char *path );

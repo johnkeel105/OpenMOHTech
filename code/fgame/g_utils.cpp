@@ -1527,11 +1527,27 @@ void G_SetConstantLight(int *constantlight, float *red, float *green, float *blu
 char *CanonicalTikiName(const char *szInName)
 {
     static char filename[1024];
+    char        norm[1024];
+    char       *p;
 
-    if (*szInName && Q_stricmpn("models/", szInName, 7)) {
-        Com_sprintf(filename, sizeof(filename), "models/%s", szInName);
+    // Pacific Assault entity models use backslashes
+    // ("models\shell\...\shell_tent_start.hag"): the prefix test
+    // below used to miss those and prepend a second "models/",
+    // so every such .hag failed to load.
+    Q_strncpyz(norm, szInName, sizeof(norm));
+    for (p = norm; *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+    while (!Q_stricmpn("models/models/", norm, 14)) {
+        memmove(norm, norm + 7, strlen(norm + 7) + 1);
+    }
+
+    if (*norm && Q_stricmpn("models/", norm, 7)) {
+        Com_sprintf(filename, sizeof(filename), "models/%s", norm);
     } else {
-        Q_strncpyz(filename, szInName, sizeof(filename));
+        Q_strncpyz(filename, norm, sizeof(filename));
     }
 
     gi.FS_CanonicalFilename(filename);

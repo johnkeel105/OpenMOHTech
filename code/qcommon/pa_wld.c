@@ -778,6 +778,15 @@ static void PA_Walk( const paNode_t *node, paStats_t *stats ) {
 			stats->modelRefs++;
 			PA_FillCommon( node, inst );
 			PA_PropString( node, "model_name", inst->model, sizeof( inst->model ) );
+			/* WaterObjectDesc carries no model; its surface
+			   material (shell_start_ocean, wake_envmap, ...)
+			   and type live in these props.  world_pos is the
+			   volume CENTRE, not the surface: Wake's volume
+			   is 15484 tall, centre z=-7674, surface near
+			   worldMax. */
+			PA_PropString( node, "material_name", inst->material,
+				sizeof( inst->material ) );
+			inst->waterType = PA_PropInt( node, "water_type", 0 );
 			inst->matrix[12] = inst->origin[0];
 			inst->matrix[13] = inst->origin[1];
 			inst->matrix[14] = inst->origin[2];
@@ -1049,7 +1058,13 @@ qboolean PA_Terrain_HeightAt( float x, float y, float *height ) {
 	if ( !pa_hfValid ) return qfalse;
 	fx = ( x - pa_hfMins[0] ) / pa_hfCell;
 	fy = ( y - pa_hfMins[1] ) / pa_hfCell;
-	/* clamp to extent edge instead of no-ground outside it */
+	/* Outside the terrain extent there is no heightfield
+	   ground: clamping manufactured an invisible floor past
+	   the edge (55 Bataan spawns east of the extent stood on
+	   it).  BSP/COL floors carry movement out there.  One
+	   cell of grace so edge samples still resolve. */
+	if ( fx < -1 || fy < -1 ||
+		fx > PA_HF_N || fy > PA_HF_N ) return qfalse;
 	if ( fx < 0 ) fx = 0;
 	if ( fy < 0 ) fy = 0;
 	if ( fx > PA_HF_N - 1 ) fx = PA_HF_N - 1;
@@ -1080,8 +1095,9 @@ qboolean PA_Terrain_HeightAt( float x, float y, float *height ) {
 	return qtrue;
 }
 
-/* Ground height under a box footprint: 3x3 samples at 0.7x
-   half-extents (inside the r=15 capsule pmove traces with).
+/* Ground height under a box footprint: 3x3 samples at 0.55x
+   half-extents (inside the r=15 capsule pmove traces with;
+   0.7x let the uphill corner sample snag on steep PA slopes).
    contact (optional) receives the argmax sample point: the
    surface actually touched, whose gradient is the hit normal. */
 static qboolean PA_Terrain_GroundUnder( float x, float y,
@@ -1094,9 +1110,9 @@ static qboolean PA_Terrain_GroundUnder( float x, float y,
 		for ( ix = -1; ix <= 1; ix++ ) {
 			float h;
 			float sx = x + ( ix < 0 ? mins[0] :
-				ix > 0 ? maxs[0] : 0 ) * 0.7f;
+				ix > 0 ? maxs[0] : 0 ) * 0.55f;
 			float sy = y + ( iy < 0 ? mins[1] :
-				iy > 0 ? maxs[1] : 0 ) * 0.7f;
+				iy > 0 ? maxs[1] : 0 ) * 0.55f;
 			if ( PA_Terrain_HeightAt( sx, sy, &h ) ) {
 				any = qtrue;
 				if ( h > best ) { best = h; bx = sx; by = sy; }
@@ -1112,7 +1128,11 @@ static qboolean PA_Terrain_GroundUnder( float x, float y,
 
 static void PA_Terrain_NormalAt( float px, float py, float ground,
 		float normal[3] ) {
-	float hx0, hx1, hy0, hy1, e = 4.0f, inv;
+	float hx0, hx1, hy0, hy1, inv;
+	/* 16u baseline (was 4u): cell=8 heightfield noise made
+	   4u gradients far steeper than the walked surface, so
+	   pmove read walkable PA slopes as walls. */
+	float e = pa_hfCell > 16.0f ? pa_hfCell : 16.0f;
 	if ( !PA_Terrain_HeightAt( px - e, py, &hx0 ) ) hx0 = ground;
 	if ( !PA_Terrain_HeightAt( px + e, py, &hx1 ) ) hx1 = ground;
 	if ( !PA_Terrain_HeightAt( px, py - e, &hy0 ) ) hy0 = ground;

@@ -335,6 +335,10 @@ movement on the server game.
         // Openmohaa addition
         //
         int   protocol;
+        // Pacific Assault movement (0 = AA defaults): PA terrain
+        // is far steeper than AA's, so walk-normal/step relax.
+        float walkNormal;
+        float stepSize;
         float leanSpeed;
         float leanRecoverSpeed;
         float leanAdd;

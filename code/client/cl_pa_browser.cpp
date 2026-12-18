@@ -1030,6 +1030,27 @@ static void PA_Browser_Bookmark_f(void)
     PA_Browser_ToggleBookmark();
 }
 
+// Retail dm_mainmohpa Esc menu Bookmark button
+// (stuffcommand "bookmarkthisserver"): bookmark the server we
+// are connected to, by the address we connected with.
+static void PA_Browser_BookmarkThisServer_f(void)
+{
+    str address = clc.servername;
+
+    if (clc.state <= CA_DISCONNECTED || !address.length()
+        || !Q_stricmp(address.c_str(), "localhost")) {
+        Com_Printf("pa_browser: no remote server to bookmark\n");
+        PA_Browser_SetStatus("No remote server to bookmark.");
+        return;
+    }
+    if (!strchr(address.c_str(), ':')) {
+        address += va(":%d", PORT_SERVER);
+    }
+    PA_Browser_SetBookmarked(address.c_str(), true);
+    Com_Printf("pa_browser: bookmarked %s\n", address.c_str());
+    PA_Browser_SetStatus(va("Bookmarked %s", address.c_str()));
+}
+
 static void PA_Browser_Status_f(void)
 {
     size_t i;
@@ -1095,6 +1116,7 @@ void CL_PA_Browser_InitCommands(void)
     Cmd_AddCommand("pa_browser_add", PA_Browser_Add_f);
     Cmd_AddCommand("pa_browser_status", PA_Browser_Status_f);
     Cmd_AddCommand("bookmark", PA_Browser_Bookmark_f);
+    Cmd_AddCommand("bookmarkthisserver", PA_Browser_BookmarkThisServer_f);
     Cmd_AddCommand("pa_master_refresh", PA_Master_Refresh_f);
     Cmd_AddCommand("pa_master_status", PA_Master_Status_f);
 }

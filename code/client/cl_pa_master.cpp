@@ -70,6 +70,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include <string.h>
 #include <stdlib.h>
+#include <atomic>
+#include <thread>
 
 // GameSpy SDK helpers (code/gamespy/gutil.c, linked with client).
 extern "C" {
@@ -173,6 +175,7 @@ static bool PA_SocketsInit(void)
 
 enum PAMasterPhase {
     PA_MASTER_IDLE,
+    PA_MASTER_RESOLVING, // DNS on a worker thread, UI never blocks
     PA_MASTER_CONNECTING,
     PA_MASTER_WAIT_SECURE,
     PA_MASTER_WAIT_LIST,
@@ -196,6 +199,14 @@ static pa_socket_t g_udp = PA_INVALID_SOCKET;
 static pa_crypt_key g_crypt;
 #endif
 static std::vector<int> g_sentAt; // per-server UDP send time, 0 = not sent
+static std::vector<int> g_attempts; // per-server UDP \status\ sends
+// Nonblocking DNS: worker thread resolves, Poll picks the result
+// up.  Generation guards against a stale thread from an earlier
+// query landing in a later one.
+static std::atomic<int> g_dnsState(0); // 0 idle 1 running 2 done 3 failed
+static std::atomic<int> g_dnsDoneGen(0);
+static int              g_dnsGen = 0;
+static std::string      g_dnsAddr; // written before g_dnsState=2
 
 static bool PA_Master_SetStatus(const char *status)
 {
@@ -231,7 +242,8 @@ void CL_PA_Master_Defaults(void)
 
 bool CL_PA_Master_Active(void)
 {
-    return g_phase == PA_MASTER_CONNECTING || g_phase == PA_MASTER_WAIT_SECURE
+    return g_phase == PA_MASTER_RESOLVING || g_phase == PA_MASTER_CONNECTING
+        || g_phase == PA_MASTER_WAIT_SECURE
         || g_phase == PA_MASTER_WAIT_LIST || g_phase == PA_MASTER_QUERYING;
 }
 
@@ -298,6 +310,7 @@ static void PA_Master_AddServer(const char *ip, int queryPort)
     server.gameType    = 0;
     g_servers.push_back(server);
     g_sentAt.push_back(0);
+    g_attempts.push_back(0);
 }
 
 // Parse plain list data: "\ip\<ip:port>" text, or bare 6-byte
@@ -436,6 +449,25 @@ static bool PA_Master_SendValidate(const char *challenge)
     return PA_Master_SendAll(g_tcp, request, (int)strlen(request));
 }
 
+static void PA_Master_SendStatusQuery(size_t i)
+{
+    std::string        address = g_servers[i].address;
+    size_t             colon   = address.rfind(':');
+    struct sockaddr_in addr;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = htons((unsigned short)atoi(address.c_str() + colon + 1));
+    addr.sin_addr.s_addr = inet_addr(address.substr(0, colon).c_str());
+    if (addr.sin_addr.s_addr == INADDR_NONE) {
+        return;
+    }
+    if (sendto(g_udp, "\\status\\", 8, 0, (struct sockaddr *)&addr, sizeof(addr)) >= 0) {
+        g_sentAt[i] = cls.realtime;
+        g_attempts[i]++;
+    }
+}
+
 static void PA_Master_BeginUdpQueries(void)
 {
     size_t i;
@@ -457,20 +489,7 @@ static void PA_Master_BeginUdpQueries(void)
     }
     PA_SetNonBlocking(g_udp);
     for (i = 0; i < g_servers.size(); i++) {
-        std::string        address = g_servers[i].address;
-        size_t             colon   = address.rfind(':');
-        struct sockaddr_in addr;
-
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family      = AF_INET;
-        addr.sin_port        = htons((unsigned short)atoi(address.c_str() + colon + 1));
-        addr.sin_addr.s_addr = inet_addr(address.substr(0, colon).c_str());
-        if (addr.sin_addr.s_addr == INADDR_NONE) {
-            continue;
-        }
-        if (sendto(g_udp, "\\status\\", 8, 0, (struct sockaddr *)&addr, sizeof(addr)) >= 0) {
-            g_sentAt[i] = cls.realtime;
-        }
+        PA_Master_SendStatusQuery(i);
     }
     PA_Master_SetStatus(
         va("Internet master: %d server(s) listed, querying...", (int)g_servers.size())
@@ -555,6 +574,8 @@ static bool PA_Master_PollUdp(void)
     return changed;
 }
 
+static bool PA_Master_Connect(struct sockaddr_in addr);
+
 bool CL_PA_Master_Start(void)
 {
     const char        *host;
@@ -582,6 +603,7 @@ bool CL_PA_Master_Start(void)
     }
     g_servers.clear();
     g_sentAt.clear();
+    g_attempts.clear();
     g_buffer.clear();
     g_cryptReady = false;
     g_startTime  = cls.realtime;
@@ -607,16 +629,49 @@ bool CL_PA_Master_Start(void)
     addr.sin_port        = htons((unsigned short)port);
     addr.sin_addr.s_addr = inet_addr(host);
     if (addr.sin_addr.s_addr == INADDR_NONE) {
-        struct hostent *hent = gethostbyname(host);
-        if (!hent || !hent->h_addr_list[0]) {
-            g_phase = PA_MASTER_FAILED;
-            PA_Master_SetStatus(
-                va("Internet master %s:%d: DNS lookup failed; LAN/bookmarks only", host, port)
-            );
-            return false;
-        }
-        addr.sin_addr.s_addr = *(unsigned long *)hent->h_addr_list[0];
+        // Resolve on a worker thread: gethostbyname on a dead
+        // host used to freeze the UI for the DNS timeout.
+        std::string hostCopy = host;
+        int         gen      = ++g_dnsGen;
+
+        g_dnsState.store(1);
+        g_phase = PA_MASTER_RESOLVING;
+        PA_Master_SetStatus(
+            va("Querying Internet master %s:%d gamename %s (no login)...",
+               host, port, Cvar_VariableString("pa_master_gamename"))
+        );
+        std::thread([hostCopy, gen]() {
+            struct addrinfo hints;
+            struct addrinfo *res = NULL;
+            char             ip[64] = "";
+
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family   = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            if (getaddrinfo(hostCopy.c_str(), NULL, &hints, &res) == 0 && res) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+                Q_strncpyz(ip, inet_ntoa(sin->sin_addr), sizeof(ip));
+                freeaddrinfo(res);
+            }
+            if (ip[0]) {
+                g_dnsAddr = ip;
+                g_dnsDoneGen.store(gen);
+                g_dnsState.store(2);
+            } else {
+                g_dnsDoneGen.store(gen);
+                g_dnsState.store(3);
+            }
+        }).detach();
+        return true;
     }
+    return PA_Master_Connect(addr);
+}
+
+static bool PA_Master_Connect(struct sockaddr_in addr)
+{
+    const char *host = Cvar_VariableString("pa_master_host");
+    int         port = Cvar_VariableIntegerValue("pa_master_port");
+
     g_tcp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (g_tcp == PA_INVALID_SOCKET) {
         g_phase = PA_MASTER_FAILED;
@@ -666,6 +721,28 @@ bool CL_PA_Master_Poll(void)
             ) || changed;
         }
         return PA_Master_Fail("timed out") || changed;
+    }
+
+    if (g_phase == PA_MASTER_RESOLVING) {
+        int state = g_dnsState.load();
+
+        if (state == 1 || g_dnsDoneGen.load() != g_dnsGen) {
+            return false; // still resolving (overall timeout above)
+        }
+        if (state != 2) {
+            return PA_Master_Fail("DNS lookup failed; LAN/bookmarks only");
+        }
+        {
+            struct sockaddr_in addr;
+
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family      = AF_INET;
+            addr.sin_port        = htons(
+                (unsigned short)Cvar_VariableIntegerValue("pa_master_port")
+            );
+            addr.sin_addr.s_addr = inet_addr(g_dnsAddr.c_str());
+            return PA_Master_Connect(addr);
+        }
     }
 
     if (g_phase == PA_MASTER_CONNECTING) {
@@ -761,7 +838,17 @@ bool CL_PA_Master_Poll(void)
     }
 
     if (g_phase == PA_MASTER_QUERYING) {
+        size_t i;
+
         changed = PA_Master_PollUdp();
+        // UDP is lossy: resend \status\ to silent servers, up to
+        // 3 attempts 800ms apart, inside the 3s query window.
+        for (i = 0; i < g_servers.size(); i++) {
+            if (g_servers[i].clients < 0 && g_attempts[i] < 3
+                && cls.realtime - g_sentAt[i] >= 800) {
+                PA_Master_SendStatusQuery(i);
+            }
+        }
         // Give UDP replies up to 3s (within the overall budget).
         if (cls.realtime - g_queryStart > 3000) {
             PA_Master_CloseSockets();

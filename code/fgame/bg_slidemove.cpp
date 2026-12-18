@@ -248,7 +248,7 @@ void PM_StepSlideMove(qboolean gravity)
     }
 
     VectorCopy(start_o, down);
-    down[2] -= STEPSIZE;
+    down[2] -= (pm->stepSize > 0 ? pm->stepSize : STEPSIZE);
     pm->trace(&trace, start_o, pm->mins, pm->maxs, down, pm->ps->clientNum, pm->tracemask, qtrue, qfalse);
     VectorSet(up, 0, 0, 1);
 
@@ -257,14 +257,14 @@ void PM_StepSlideMove(qboolean gravity)
         return;
     }
 
-    if (pml.groundPlane && pml.groundTrace.plane.normal[2] >= MIN_WALK_NORMAL) {
+    if (pml.groundPlane && pml.groundTrace.plane.normal[2] >= (pm->walkNormal > 0 ? pm->walkNormal : MIN_WALK_NORMAL)) {
         bWasOnGoodGround = true;
     } else {
         bWasOnGoodGround = false;
     }
 
     VectorCopy(start_o, up);
-    up[2] += STEPSIZE;
+    up[2] += (pm->stepSize > 0 ? pm->stepSize : STEPSIZE);
 
     // test the player position if they were a stepheight higher
     pm->trace(&trace, up, pm->mins, pm->maxs, up, pm->ps->clientNum, pm->tracemask, qtrue, qfalse);
@@ -287,7 +287,7 @@ void PM_StepSlideMove(qboolean gravity)
 
     // push down the final amount
     VectorCopy(pm->ps->origin, down);
-    down[2] -= STEPSIZE;
+    down[2] -= (pm->stepSize > 0 ? pm->stepSize : STEPSIZE);
 
     pm->trace(&trace, pm->ps->origin, pm->mins, pm->maxs, down, pm->ps->clientNum, pm->tracemask, qtrue, qfalse);
     if (!trace.allsolid) {
