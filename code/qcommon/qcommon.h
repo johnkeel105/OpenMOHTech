@@ -1067,6 +1067,8 @@ extern	cvar_t	*com_maxfpsMinimized;
 extern	cvar_t	*com_altivec;
 extern	cvar_t	*com_standalone;
 extern	cvar_t	*com_gamename;
+qboolean Com_PADataMounted(void);
+const char *Com_MasterGameName(void);
 extern	cvar_t	*com_basegame;
 extern	cvar_t	*com_homepath;
 extern	cvar_t	*com_altivec;

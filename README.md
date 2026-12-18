@@ -54,6 +54,14 @@ You still need your own copy of the original games. OpenMOHTech replaces only th
 
 ## Getting started
 
+**Pacific Assault:** put the executable in your Pacific Assault install
+folder (next to `main/pak*.rez`) and run it — no launcher `.bat` or
+command-line arguments needed. It boots straight into the shell menu at
+1920x1080 with 16x anisotropic filtering on first launch; change either
+in Options and it persists. (A `.bat` that passes `+set` video options
+will override your saved settings on every launch — remove those.)
+
+
 - 📦 [Installing (OpenMoHAA guide)](docs/markdown/01-intro/01-installation.md)
 - ▶️ [How to play: Launching the game, expansions & file locations](docs/markdown/02-running/01-running.md)
 - ❓ [FAQ & Troubleshooting](docs/markdown/02-running/03-faq.md)

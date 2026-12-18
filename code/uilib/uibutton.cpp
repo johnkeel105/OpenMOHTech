@@ -123,6 +123,30 @@ void UIButtonBase::MouseEntered(Event *ev)
     m_hovermaterial_active = qtrue;
     uWinMan.ActivateControl(this);
 
+    // Hover latch: 1px boundary jitter (common right after Apply /
+    // vid_restart rescales the panel under a stationary mouse)
+    // used to replay the hover sound and re-run the hover command
+    // on every crossing, so menu noises kept playing after
+    // changing settings. Suppress a re-entry of the same widget
+    // within 350 ms near the same spot; a real move onto another
+    // widget, or back after a pause, still sounds.
+    {
+        static const UIButtonBase *lastWidget = NULL;
+        static int                 lastTime   = -10000;
+        static float               lastX = 0, lastY = 0;
+        const float                dx = uid.mouseX - lastX;
+        const float                dy = uid.mouseY - lastY;
+
+        if (lastWidget == this && uid.time - lastTime < 350
+            && dx * dx + dy * dy < 64.0f) {
+            return;
+        }
+        lastWidget = this;
+        lastTime   = uid.time;
+        lastX      = uid.mouseX;
+        lastY      = uid.mouseY;
+    }
+
     if (m_hoverSound.length()) {
         uii.Snd_PlaySound(m_hoverSound.c_str());
     }
@@ -210,7 +234,11 @@ void UIButton::DrawPressed(void)
         clientFrame,
         m_iFontAlignmentHorizontal,
         m_iFontAlignmentVertical,
-        Sys_LV_CL_ConvertString(m_title.c_str()),
+        Sys_LV_CL_ConvertString(
+            m_title.length() || !m_cvarname.length()
+                ? m_title.c_str()
+                : uii.Cvar_GetString(m_cvarname, "")
+        ),
         getVirtualScale()
     );
 }
@@ -226,7 +254,11 @@ void UIButton::DrawUnpressed(void)
         clientFrame,
         m_iFontAlignmentHorizontal,
         m_iFontAlignmentVertical,
-        Sys_LV_CL_ConvertString(m_title.c_str()),
+        Sys_LV_CL_ConvertString(
+            m_title.length() || !m_cvarname.length()
+                ? m_title.c_str()
+                : uii.Cvar_GetString(m_cvarname, "")
+        ),
         getVirtualScale()
     );
 }

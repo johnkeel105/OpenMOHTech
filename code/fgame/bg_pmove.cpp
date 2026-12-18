@@ -916,7 +916,7 @@ static void PM_GroundTrace(void)
     }
 
     // slopes that are too steep will not be considered onground
-    if (trace.plane.normal[2] < MIN_WALK_NORMAL) {
+    if (trace.plane.normal[2] < (pm->walkNormal > 0 ? pm->walkNormal : MIN_WALK_NORMAL)) {
         vec3_t oldvel;
         float  d;
 
@@ -1475,7 +1475,7 @@ void PmoveSingle(pmove_t *pmove)
 
         point[0] = pm->ps->origin[0];
         point[1] = pm->ps->origin[1];
-        point[2] = pm->ps->origin[2] - STEPSIZE;
+        point[2] = pm->ps->origin[2] - (pm->stepSize > 0 ? pm->stepSize : STEPSIZE);
 
         pm->trace(&trace, pm->ps->origin, pm->mins, pm->maxs, point, pm->ps->clientNum, pm->tracemask, qtrue, qfalse);
         if ((trace.fraction < 1.0f) && (!trace.allsolid)) {

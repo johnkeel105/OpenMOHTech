@@ -175,6 +175,7 @@ static const char *target_game_names[] =
 };
 
 void Com_WriteConfig_f( void );
+void Com_WriteConfiguration( void );
 void CIN_CloseAllVideos(void);
 
 void Com_InitTargetGame();
@@ -638,6 +639,11 @@ void Com_Quit_f( void ) {
 	// don't try to shutdown if we are in a recursive error
 	char *p = Cmd_Args( );
 	if ( !com_errorEntered ) {
+		// Persist archived cvars/key bindings now: Com_Frame's
+		// per-frame Com_WriteConfiguration never runs again once
+		// quit executes, so settings changed in the same batch
+		// (e.g. Options -> Quit) used to revert on relaunch.
+		Com_WriteConfiguration();
 		// Some VMs might execute "quit" command directly,
 		// which would trigger an unload of active VM error.
 		// Sys_Quit will kill this process anyways, so
@@ -2011,6 +2017,34 @@ void Com_Init( char *commandLine ) {
 	// if any archived cvars are modified after this, we will trigger a writing
 	// of the config file
 	cvar_modifiedFlags &= ~CVAR_ARCHIVE;
+
+	// Pacific Assault first-launch defaults (John, 2026-12-17):
+	// 1920x1080 (r_mode 15) + 16x anisotropic filtering + clean
+	// textures (no roundImagesDown, 4x MSAA, full texture detail).
+	// Seeded exactly once per profile via pa_defaults_ver, so
+	// existing installs with the old frozen defaults (desktop-native
+	// res, AF gate archived 0, roundImagesDown 1, MSAA 0) get the
+	// fix once and every later user change persists untouched.
+	// Command-line +set still wins: Com_StartupVariable runs again
+	// after this. PA data only (shell map present in the .rez set);
+	// Allied Assault profiles are not migrated.
+	if ( FS_ReadFile( "maps/shell_start.bsp", NULL ) > 0 ) {
+#define PA_DEFAULTS_VERSION 1
+		cvar_t *ver = Cvar_Get( "pa_defaults_ver", "0", CVAR_ARCHIVE );
+
+		if ( ver->integer < PA_DEFAULTS_VERSION ) {
+			Com_Printf( "Pacific Assault: seeding first-launch defaults "
+				"(1920x1080, 16x AF, clean textures)\n" );
+			Cvar_Set( "r_mode", "15" );
+			Cvar_Set( "r_ext_texture_filter_anisotropic", "1" );
+			Cvar_Set( "r_ext_max_anisotropy", "16" );
+			Cvar_Set( "r_roundImagesDown", "0" );
+			Cvar_Set( "r_ext_multisample", "4" );
+			Cvar_Set( "r_picmip", "0" );
+			Cvar_Set( "pa_defaults_ver", va( "%d", PA_DEFAULTS_VERSION ) );
+			cvar_modifiedFlags |= CVAR_ARCHIVE; // save them to the config
+		}
+	}
 
 #ifdef __vita__
 	// Text Language: a player who never chose one starts in the Vita's system language
@@ -3719,6 +3753,46 @@ int QDECL Com_strCompare( const void *a, const void *b )
     const char **pa = (const char **)a;
     const char **pb = (const char **)b;
     return strcmp( *pa, *pb );
+}
+
+/*
+==================
+Com_PADataMounted
+
+Pacific Assault data has no target-game enum (it runs as
+TG_MOH with .rez data), so PA-only behaviour gates on a file
+only PA ships.  Cached: data mounts do not change mid-run.
+Call only after FS startup (heartbeat / info packet / browser).
+==================
+*/
+qboolean Com_PADataMounted(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = FS_ReadFile("ui/dm_mainmohpa.urc", NULL) != -1;
+    }
+    return cached ? qtrue : qfalse;
+}
+
+/*
+==================
+Com_MasterGameName
+
+GameSpy/LAN gamename to register and accept: retail PA used
+"mohpa", AA/SH/BT use com_gamename.  pa_master_gamename
+overrides (community masters); client query and server
+heartbeat must agree, so both sides call this.
+==================
+*/
+const char *Com_MasterGameName(void)
+{
+    const char *override = Cvar_VariableString("pa_master_gamename");
+
+    if (override && *override) {
+        return override;
+    }
+    return Com_PADataMounted() ? "mohpa" : com_gamename->string;
 }
 
 void Com_InitTargetGameWithType(target_game_e target_game, qboolean bIsDemo)

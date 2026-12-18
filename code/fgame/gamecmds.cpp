@@ -38,6 +38,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "g_phys.h"
 #include "pa_invasion.h"
 
+qboolean G_PAStanceCommand(gentity_t *ent);
+
 typedef struct {
     const char *command;
     qboolean (*func)(gentity_t *ent);
@@ -75,6 +77,7 @@ consolecmd_t G_ConsoleCmds[] = {
     {"addbot",          G_AddBotCommand,      qfalse},
     {"pa_bottest",      G_PABotTestCommand,   qtrue},
     {"pa_obj_status",   PA_ObjStatusCommand,  qtrue},
+    {"pa_stance",       G_PAStanceCommand,    qtrue},
     {"pa_obj_complete", PA_ObjCompleteCommand, qfalse},
     {"pa_obj_reset",    PA_ObjResetCommand,   qfalse},
     {"addbotnamed",     G_AddBotNamedCommand, qfalse},
@@ -125,6 +128,7 @@ void G_InitConsoleCommands(void)
     gi.AddCommand("secondaryselect", NULL);
     gi.AddCommand("classselectiondone", NULL);
     gi.AddCommand("secondarydmweapon", NULL);
+    gi.AddCommand("pa_stance", NULL);
     gi.AddCommand("dmmessage", NULL);
 
     for (cmds = G_ConsoleCmds; cmds->command != NULL; cmds++) {
@@ -700,6 +704,33 @@ qboolean G_PABotTestCommand(gentity_t *ent)
     return qtrue;
 }
 
+// Retail PA stance keys (+crouch x / +prone z / +stand c in
+// default.cfg) are edge commands, not held buttons: the client
+// forwards them as pa_stance and the legs statemap conditionals
+// (CROUCH_TOGGLE/PRONE/STAND) consume the pending edge.
+qboolean G_PAStanceCommand(gentity_t *ent)
+{
+    Player     *player;
+    const char *arg;
+
+    if (!ent || !ent->entity || !ent->entity->IsSubclassOfPlayer()) {
+        return qfalse;
+    }
+    player = (Player *)ent->entity;
+    arg    = gi.Argc() > 1 ? gi.Argv(1) : "";
+    if (!Q_stricmp(arg, "crouch")) {
+        player->m_iPAStancePending = 1;
+    } else if (!Q_stricmp(arg, "prone")) {
+        player->m_iPAStancePending = 2;
+    } else if (!Q_stricmp(arg, "stand")) {
+        player->m_iPAStancePending = 3;
+    } else {
+        gi.Printf("Usage: pa_stance crouch|prone|stand\n");
+        return qfalse;
+    }
+    return qtrue;
+}
+
 qboolean G_AddBotCommand(gentity_t *ent)
 {
     unsigned int numbots;
@@ -717,9 +748,17 @@ qboolean G_AddBotCommand(gentity_t *ent)
         return qfalse;
     }
 
-    totalnumbots = Q_min(numbots + sv_numbots->integer, sv_maxbots->integer);
+    // sv_maxbots 0 used to make addbot a silent no-op; free
+    // client slots are the real bound (game.maxclients).
+    totalnumbots = numbots + sv_numbots->integer;
+    if (sv_maxbots->integer > 0) {
+        totalnumbots = Q_min(totalnumbots, (unsigned int)sv_maxbots->integer);
+    }
+    totalnumbots = Q_min(totalnumbots, (unsigned int)game.maxclients);
 
     gi.cvar_set("sv_numbots", va("%d", totalnumbots));
+    gi.Printf("addbot: sv_numbots %u (sv_maxbots %i)\n",
+              totalnumbots, sv_maxbots->integer);
     return qtrue;
 }
 
@@ -737,7 +776,10 @@ qboolean G_AddBotNamedCommand(gentity_t *ent)
 
     name = gi.Argv(1);
 
-    totalnumbots = Q_min(sv_numbots->integer + 1, sv_maxbots->integer);
+    totalnumbots = sv_numbots->integer + 1;
+    if (sv_maxbots->integer > 0) {
+        totalnumbots = Q_min(totalnumbots, (unsigned int)sv_maxbots->integer);
+    }
 
     gi.cvar_set("sv_numbots", va("%d", totalnumbots));
 

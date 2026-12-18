@@ -498,10 +498,32 @@ qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean fo
 
     size = FS_FOpenFileRead(fileName, &file_handle, qfalse, qtrue);
     if (size <= 0) {
+        /* PA aliases name .wav where only .mp3 ships
+         * (sound/menu/radio_on.wav -> radio_on.mp3) and the
+         * reverse; try the twin extension before giving up. */
+        char alt[MAX_SOUND_NAME + 1];
+        int  alen = (int)strlen(fileName);
         if (file_handle) {
             FS_FCloseFile(file_handle);
+            file_handle = 0;
         }
-        return qfalse;
+        if (alen > 4 && (!Q_stricmp(fileName + alen - 4, ".wav")
+                         || !Q_stricmp(fileName + alen - 4, ".mp3"))) {
+            Q_strncpyz(alt, fileName, sizeof(alt));
+            Q_strncpyz(alt + alen - 4,
+                       Q_stricmp(fileName + alen - 4, ".wav") ? ".wav" : ".mp3",
+                       sizeof(alt) - (alen - 4));
+            if (strstr(alt, ".mp3")) {
+                return S_LoadMP3(alt, sfx);
+            }
+            size = FS_FOpenFileRead(alt, &file_handle, qfalse, qtrue);
+        }
+        if (size <= 0) {
+            if (file_handle) {
+                FS_FCloseFile(file_handle);
+            }
+            return qfalse;
+        }
     }
 
     sfx->data = (byte *)Z_TagMalloc(size, TAG_SOUND);
@@ -510,6 +532,35 @@ qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean fo
     FS_FCloseFile(file_handle);
     sfx->info = GetWavinfo(fileName, sfx->data, size);
 
+    if (sfx->info.channels == 2 && !streamed
+        && sfx->info.dataofs > 0
+        && (sfx->info.width == 1 || sfx->info.width == 2)) {
+        /* PA weapon/ambience wavs are stereo; retail plays them
+         * positional.  Downmix to mono in place instead of
+         * rejecting (80 "missing" Wake sounds were this). */
+        byte *src = sfx->data + sfx->info.dataofs;
+        byte *dst = src;
+        int   frames = sfx->info.samples / 2;
+        int   i;
+        if (sfx->info.width == 2) {
+            for (i = 0; i < frames; i++) {
+                int l = (short)(src[i * 4] | (src[i * 4 + 1] << 8));
+                int r = (short)(src[i * 4 + 2] | (src[i * 4 + 3] << 8));
+                int m = (l + r) / 2;
+                dst[i * 2]     = (byte)(m & 0xff);
+                dst[i * 2 + 1] = (byte)((m >> 8) & 0xff);
+            }
+        } else {
+            for (i = 0; i < frames; i++) {
+                dst[i] = (byte)(((int)src[i * 2] + src[i * 2 + 1]) / 2);
+            }
+        }
+        sfx->info.samples  = frames;
+        sfx->info.channels = 1;
+        sfx->info.datasize = sfx->info.dataofs + frames * sfx->info.width;
+        Com_DPrintf("%s: stereo wav downmixed to mono (%i frames)\n",
+                    fileName, frames);
+    }
     if (sfx->info.channels != 1 && !streamed) {
         Com_Printf("%s is a stereo wav file\n", fileName);
         Z_Free(sfx->data);

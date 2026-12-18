@@ -366,7 +366,9 @@ void UILayout::ProcessCommands(bool bFullLoad)
             // px pitch), each with its own grey arrow bar centred on
             // the row like the retail ones above.
             auto addRow = [&](const char *name, const char *title,
-                              const char *y, const char *cvar) {
+                              const char *y, const char *cvar,
+                              const char *sel0 = "Shell:Off",
+                              const char *sel1 = "Shell:On") {
                 UIWidget *bar = makeWidget("UILabel");
                 send(bar, "name", {va("%sBar", name)});
                 send(bar, "rect", {"43", va("%d", atoi(y) - 9), "584", "34"});
@@ -398,15 +400,21 @@ void UILayout::ProcessCommands(bool bFullLoad)
                 send(box, "clicksound", {"sound/menu/apply.wav"});
                 send(box, "font", {"Arial-12"});
                 send(box, "selectioncvar", {cvar});
-                send(box, "addselection", {"Shell:Off", "0"});
-                send(box, "addselection", {"Shell:On", "1"});
+                send(box, "addselection", {sel0, "0"});
+                send(box, "addselection", {sel1, "1"});
             };
             addRow("MenuModels", "Menu Models", "371", "r_pa_bodies");
             // Console: ui_console, default On (cl_ui.cpp); Off hides
             // the tilde console (MP chat unaffected).
             addRow("Console", "Console", "404", "ui_console");
+            // Compass corner (John, 2026-12-17): retail is fixed
+            // top-left; ui_compass_position 1 moves it top-right,
+            // applied live (cl_ui.cpp) and archived.
+            addRow("CompassPos", "Compass Position", "437",
+                   "ui_compass_position", "Top-Left", "Top-Right");
             Com_Printf("UI: injected Menu Models (r_pa_bodies) + "
-                       "Console (ui_console) rows into "
+                       "Console (ui_console) + Compass Position "
+                       "(ui_compass_position) rows into "
                        "shell_mainmenu_option_settings, grey bars "
                        "aligned to rows\n");
         }

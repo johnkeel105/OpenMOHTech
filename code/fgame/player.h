@@ -325,6 +325,7 @@ public:
     static ScriptDelegate scriptDelegate_textMessage;
 
 public:
+    int m_iPAStancePending; // PA +crouch/+prone/+stand edge: 0 none 1 crouch 2 prone 3 stand
     int m_iNumObjectives;
     int m_iObjectivesCompleted;
 
@@ -446,6 +447,9 @@ public:
     qboolean CondStrafeRight(Conditional& condition);
     qboolean CondJump(Conditional& condition);
     qboolean CondCrouch(Conditional& condition);
+    qboolean CondCrouchToggle(Conditional& condition);
+    qboolean CondProne(Conditional& condition);
+    qboolean CondStand(Conditional& condition);
     qboolean CondJumpFlip(Conditional& condition);
     qboolean CondAnimDoneLegs(Conditional& condition);
     qboolean CondAnimDoneTorso(Conditional& condition);

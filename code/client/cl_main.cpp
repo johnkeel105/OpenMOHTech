@@ -172,6 +172,7 @@ int serverStatusCount;
 static int noGameRestart = qfalse;
 
 extern void SV_BotFrame( int time );
+extern "C" void Cbuf_InsertText( const char *text );
 void CL_CheckForResend( void );
 void CL_ShowIP_f(void);
 void CL_ServerStatus_f(void);
@@ -2693,11 +2694,18 @@ void CL_Frame ( int msec ) {
 		return;
 	}
 
+	// One menu/shell attempt per disconnect episode (see the
+	// CA_DISCONNECTED branch below).
+	static qboolean menuAttempted = qfalse;
+
 	// Pacific Assault server browser: advance LAN/Internet master
 	// queries every frame, not only while the list widget draws.
 	{
 		extern void CL_PA_Browser_Frame(void);
 		CL_PA_Browser_Frame();
+		// Community chat (MOHAACL IRC room): poll the socket.
+		extern void CL_PA_Chat_Frame(void);
+		CL_PA_Chat_Frame();
 	}
 
 	// r_pa_bodies is a user-facing performance setting (archived,
@@ -2748,12 +2756,43 @@ void CL_Frame ( int msec ) {
 
 	if (CL_FinishedIntro()) {
 		if (clc.state == CA_DISCONNECTED) {
-			if (!UI_MenuActive() && !com_sv_running->integer) {
-				// if disconnected, bring up the menu
-				S_StopAllSounds2(qtrue);
-				S_TriggeredMusic_PlayIntroMusic();
-				UI_MenuEscape("main");
+			// Bring up the menu once per disconnect episode. The
+			// latch resets when a menu is actually up (so closing
+			// it re-opens it once) or when we connect again; a
+			// menu that does not exist in the mounted data must
+			// not be re-pushed every frame (that froze a bare
+			// Pacific Assault exe on a black screen: PA has no
+			// AA "main" menu, so the push never took and the
+			// intro music restarted per frame).
+
+			if (UI_MenuActive()) {
+				menuAttempted = qfalse;
+			} else if (!menuAttempted && !com_sv_running->integer) {
+				menuAttempted = qtrue;
+				if (UI_PA_ShellDataPresent()) {
+					// Pacific Assault: the shell scene is the
+					// main menu. A bare exe double-click (no
+					// +devmap from a launcher .bat) and an MP
+					// disconnect both land here; enter the
+					// shell, whose root menu is pushed on
+					// entry by UI_PA_PollShellCvars.
+					Com_Printf("Pacific Assault: entering shell menu (shell_start)\n");
+					// Insert, not append: a queued wait/exec
+					// must not delay entering the shell.
+					Cbuf_InsertText("devmap shell_start\n");
+				} else {
+					// if disconnected, bring up the menu
+					S_StopAllSounds2(qtrue);
+					S_TriggeredMusic_PlayIntroMusic();
+					UI_MenuEscape("main");
+				}
 			}
+		} else {
+			// Connected (or connecting): arm the menu attempt
+			// for the next disconnect.
+			menuAttempted = qfalse;
+		}
+		if (clc.state == CA_DISCONNECTED) {
 
             CL_VerifyUpdate();
 		} else if (clc.state == CA_CINEMATIC) {
@@ -4062,7 +4101,9 @@ void CL_ServerInfoPacket( netadr_t from, msg_t *msg ) {
 		gameMismatch = qfalse;
 	else
 #endif
-		gameMismatch = !*gamename || strcmp(gamename, com_gamename->string) != 0;
+		// PA servers answer "mohpa"; AA/SH/BT answer com_gamename.
+		// Accept the name this install would register itself.
+		gameMismatch = !*gamename || strcmp(gamename, Com_MasterGameName()) != 0;
 
 	if (gameMismatch)
 	{

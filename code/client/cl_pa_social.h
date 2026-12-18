@@ -6,3 +6,8 @@
 // commands (findBuddy, sendMessage, joinbuddy, ...) plus
 // pa_buddy_*/pa_stat_* console commands.
 void CL_PA_Social_InitCommands(void);
+// Chat buffer sink + ignore list, shared with the MOHAACL chat
+// client (cl_pa_chat.cpp): its lines land in the Community
+// screen's ChatBuffer, and ignored call signs are suppressed.
+void PA_Social_Log(const char *line);
+bool PA_Social_IsIgnored(const char *name);

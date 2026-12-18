@@ -1140,6 +1140,8 @@ typedef struct {
 	char metamaterial[64];
 	char diffuse[PA_GR2_MAX_PATH];
 	char lightmap[PA_GR2_MAX_PATH];
+	char env[PA_GR2_MAX_PATH];
+	float specular;
 	int alphaBlend;
 	int alphaTest;
 	int alphaRef;
@@ -1271,6 +1273,8 @@ static int PA_ParseXMats( const char *xml, paXMat_t *xmats, int max,
 			sizeof( xm->metamaterial ) );
 		{
 			char buf[32];
+			if ( PA_XmlProp( p, end, "specular", buf, sizeof( buf ) ) )
+				xm->specular = (float)atof( buf );
 			if ( PA_XmlProp( p, end, "alpha_blend_func", buf, sizeof( buf ) ) )
 				xm->alphaBlend = atoi( buf );
 			if ( PA_XmlProp( p, end, "alpha_test_enable", buf, sizeof( buf ) ) )
@@ -1319,6 +1323,20 @@ static int PA_ParseXMats( const char *xml, paXMat_t *xmats, int max,
 		if ( diffuseStage >= 0 )
 			Q_strncpyz( xm->diffuse, stageTex[diffuseStage],
 				sizeof( xm->diffuse ) );
+		/* Env/reflect stage is authored data, not a template
+		   implication: metallic_lit_20 Garand ships
+		   normal(0)+env(1 sunset_cubemap)+diffuse(3),
+		   specular 0 -- reflection is that env texture,
+		   not an invented white sheen.
+		   Stage 1 is env for metallic and eyes (pa_xmat.h). */
+		if ( !Q_stricmp( xm->metamaterial, "metallic_lit_20" ) ||
+				!Q_stricmp( xm->metamaterial, "metallic_lit_11" ) ||
+				!Q_stricmp( xm->metamaterial, "eyes" ) ) {
+			for ( i = 0; i < nStages; i++ )
+				if ( stageId[i] == 1 )
+					Q_strncpyz( xm->env, stageTex[i],
+						sizeof( xm->env ) );
+		}
 		/* placeholder / normal-map diffuse (NPC skins are swapped
 		   in at runtime via .hag): flat fallback beats purple */
 		if ( strstr( xm->diffuse, "notexture" ) ||
@@ -2124,6 +2142,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 					sizeof( mesh->lightmapTex ) );
 				Q_strncpyz( mesh->metamaterial, xm->metamaterial,
 					sizeof( mesh->metamaterial ) );
+				Q_strncpyz( mesh->envTex, xm->env,
+					sizeof( mesh->envTex ) );
+				mesh->specular = xm->specular;
 				mesh->alphaBlend = xm->alphaBlend;
 				mesh->alphaTest = xm->alphaTest;
 				mesh->alphaRef = xm->alphaRef;
@@ -2160,6 +2181,11 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 							ext->cullMode : 0;
 					}
 					mesh->fogEnable = ext->fogEnable;
+					if ( !xm ) {
+						Q_strncpyz( mesh->envTex, ext->env,
+							sizeof( mesh->envTex ) );
+						mesh->specular = ext->specular;
+					}
 					mesh->uvScroll[0] = ext->uvScroll[0];
 					mesh->uvScroll[1] = ext->uvScroll[1];
 					mesh->uvRotateSpeed = ext->uvRotateSpeed;
@@ -2195,6 +2221,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 					Q_strncpyz( bind->metamaterial,
 						mesh->metamaterial,
 						sizeof( bind->metamaterial ) );
+					Q_strncpyz( bind->envTex, mesh->envTex,
+						sizeof( bind->envTex ) );
+					bind->specular = mesh->specular;
 					bind->alphaBlend = mesh->alphaBlend;
 					bind->alphaTest = mesh->alphaTest;
 					bind->alphaRef = mesh->alphaRef;
@@ -2227,6 +2256,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 					Q_strncpyz( bind->metamaterial,
 						xm->metamaterial,
 						sizeof( bind->metamaterial ) );
+					Q_strncpyz( bind->envTex, xm->env,
+						sizeof( bind->envTex ) );
+					bind->specular = xm->specular;
 					bind->alphaBlend = xm->alphaBlend;
 					bind->alphaTest = xm->alphaTest;
 					bind->alphaRef = xm->alphaRef;
@@ -2250,6 +2282,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 						bind->cullMode = ext->cullMode > 0 ?
 							ext->cullMode : 0;
 						bind->fogEnable = ext->fogEnable;
+						Q_strncpyz( bind->envTex, ext->env,
+							sizeof( bind->envTex ) );
+						bind->specular = ext->specular;
 						bind->uvScroll[0] = ext->uvScroll[0];
 						bind->uvScroll[1] = ext->uvScroll[1];
 						bind->uvRotateSpeed =
@@ -2276,6 +2311,9 @@ static qboolean PA_Gr2_Extract( paGr2File_t *gf, paGr2Model_t *model,
 					Q_strncpyz( bind->metamaterial,
 						b0->metamaterial,
 						sizeof( bind->metamaterial ) );
+					Q_strncpyz( bind->envTex, b0->envTex,
+						sizeof( bind->envTex ) );
+					bind->specular = b0->specular;
 				}
 			}
 		}
@@ -2543,6 +2581,8 @@ static void PA_Gr2_FreeModel( paGr2Model_t *model ) {
 
 static void PA_Gr2_ClearAnimCache( void );
 
+int PA_Gr2_CacheCount( void ) { return pa_cacheCount; }
+
 void PA_Gr2_ClearCache( void ) {
 	int i;
 	for ( i = 0; i < pa_cacheCount; i++ ) PA_Gr2_FreeModel( pa_cache[i] );
@@ -2550,12 +2590,28 @@ void PA_Gr2_ClearCache( void ) {
 	PA_Gr2_ClearAnimCache();
 }
 
-const paGr2Model_t *PA_Gr2_LoadModel( const char *path ) {
+const paGr2Model_t *PA_Gr2_LoadModel( const char *pathIn ) {
 	int i;
 	paGr2Model_t *model;
 	void *buf = NULL;
 	long len;
 	paGr2File_t gf;
+	char norm[PA_GR2_MAX_PATH];
+	const char *path = norm;
+	char *p;
+	Q_strncpyz( norm, pathIn, sizeof( norm ) );
+	for ( p = norm; *p; p++ ) if ( *p == '\\' ) *p = '/';
+	while ( !Q_stricmpn( "models/models/", norm, 14 ) ) {
+		memmove( norm, norm + 7, strlen( norm + 7 ) + 1 );
+	}
+	if ( !Q_stricmp( norm,
+		"models/mission5/naturals/grass/grass_group_a.gr2" ) ) {
+		/* absent from every pak (only grass_group_a.dds ships);
+		   72 tarawa instances referenced it */
+		Q_strncpyz( norm,
+			"models/mission5/naturals/grass/grass_group01.gr2",
+			sizeof( norm ) );
+	}
 
 	for ( i = 0; i < pa_cacheCount; i++ ) {
 		if ( !Q_stricmp( pa_cache[i]->path, path ) ) return pa_cache[i];
@@ -3569,11 +3625,16 @@ const paGr2Anim_t *PA_Gr2_LoadAnim( const char *path ) {
    + pak census of track structure).  That counting is not a
    textbook B-spline (controls == knots - degree - 1), so:
    - textbook counting: exact de Boor B-spline;
-   - PA counting, degree 2: quadratic Hermite through the
-     controls with neighbour-difference tangents (C1, exact
-     at knots, exact for quadratics on uniform knots);
-   - degree 1: linear; degree 3 PA counting: Catmull-Rom
-     cubic Hermite; degree 0: constant.
+   - PA counting, degree 2/3: Catmull-Rom cubic Hermite
+     through the controls with local neighbour-difference
+     tangents (C1, exact at knots).  The previous degree-2
+     quadratic-spline recurrence (deriv = 2*delta - deriv,
+     seeded at knot 0) oscillated: measured on Frank's
+     shell situp cycle it backtracked inside 85% of segments
+     for 3.98x the authored angular travel (10-15Hz wobble,
+     John's "very shaky" guys) and cost O(nk) per evaluation.
+     Local tangents measure 1.02-1.10x travel, O(1) per eval;
+   - degree 1: linear; degree 0: constant.
    Orientation (dim 4) is sign-aligned before interpolation
    and renormalised after.  Exact Granny basis semantics are
    unproven without an oracle; this replaces piecewise-linear
@@ -3649,8 +3710,15 @@ static qboolean PA_EvalCurve( const paGr2Curve_t *curve, float t,
 			PA_CurveControl( curve, nc - 1, NULL, out );
 			return qtrue;
 		}
-		i = 0;
-		while ( i < n - 2 && curve->knots[i + 1] < t ) i++;
+		{	/* binary search: knots[i] <= t < knots[i+1] */
+			int lo = 0, hi = n - 2;
+			while ( lo < hi ) {
+				int mid = ( lo + hi + 1 ) >> 1;
+				if ( curve->knots[mid] <= t ) lo = mid;
+				else hi = mid - 1;
+			}
+			i = lo;
+		}
 		if ( i >= nc - 1 ) i = nc - 2;
 		span = curve->knots[i + 1] - curve->knots[i];
 		u = span > 0.0f ? ( t - curve->knots[i] ) / span : 0.0f;
@@ -3679,62 +3747,12 @@ static qboolean PA_EvalCurve( const paGr2Curve_t *curve, float t,
 				tp[k] = dtp > 0.0f ?
 					( cp[k] - c0[k] ) / dtp * span : 0.0f;
 			}
-			if ( curve->degree == 2 ) {
-				/* Quadratic spline interpolant: segment
-				   P(u)=c0 + d*span*u + (c1-c0-d*span)*u^2
-				   with knot derivatives from the C1
-				   recurrence d' = 2*delta/span - d,
-				   seeded by the quadratic through the
-				   first three controls.  Exact at knots,
-				   C1, reproduces quadratics exactly. */
-				float d0[9], deriv[9];
-				float u2 = u * u;
-				int j;
-				if ( nc >= 3 && n >= 3 ) {
-					float h0 = curve->knots[1] -
-						curve->knots[0];
-					float h1 = curve->knots[2] -
-						curve->knots[1];
-					{
-						float f0[9], f1[9], f2[9];
-						PA_CurveControl( curve, 0, NULL, f0 );
-						PA_CurveControl( curve, 1, f0, f1 );
-						PA_CurveControl( curve, 2, f1, f2 );
-						for ( k = 0; k < dim; k++ ) {
-							float a = h0 > 0.0f ?
-								( f1[k] - f0[k] ) / h0 : 0.0f;
-							float b = h1 > 0.0f ?
-								( f2[k] - f1[k] ) / h1 : a;
-							d0[k] = a - ( b - a ) *
-								( h0 + h1 > 0.0f ?
-								h0 / ( h0 + h1 ) : 0.5f );
-						}
-					}
-				} else {
-					for ( k = 0; k < dim; k++ )
-						d0[k] = span > 0.0f ?
-							( c1[k] - c0[k] ) / span : 0.0f;
-				}
-				for ( k = 0; k < dim; k++ ) deriv[k] = d0[k];
-				for ( j = 0; j < i; j++ ) {
-					float hj = curve->knots[j + 1] -
-						curve->knots[j];
-					float aj[9], bj[9];
-					PA_CurveControl( curve, j, NULL, aj );
-					PA_CurveControl( curve, j + 1, aj, bj );
-					for ( k = 0; k < dim; k++ ) {
-						float delta = hj > 0.0f ?
-							( bj[k] - aj[k] ) / hj : deriv[k];
-						deriv[k] = 2.0f * delta - deriv[k];
-					}
-				}
-				for ( k = 0; k < dim; k++ ) {
-					float m = deriv[k] * span;
-					out[k] = c0[k] + m * u +
-						( c1[k] - c0[k] - m ) * u2;
-				}
-			} else {
-				/* degree >=3: cubic Hermite */
+			{
+				/* Catmull-Rom cubic Hermite with the
+				   local neighbour tangents above, for
+				   degree 2 and 3 alike (see header
+				   comment: the old degree-2 quadratic
+				   recurrence backtracked/shook). */
 				float u2 = u * u, u3 = u2 * u;
 				float h00 = 2*u3 - 3*u2 + 1;
 				float h10 = u3 - 2*u2 + u;

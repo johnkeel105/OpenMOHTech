@@ -264,20 +264,19 @@ void UISlider::MouseDragged(Event *ev)
         return;
     }
 
-    if ((!m_prev_arrow_depressed && m_prev_arrow_region.contains(xpos, ypos))
-        || (!m_next_arrow_depressed && m_next_arrow_region.contains(xpos, ypos))) {
-        Pressed(ev);
-    }
+    // No arrow re-press while dragging back into an arrow region:
+    // MouseExited cleared the depressed flags, and re-pressing here
+    // kept stepping the cvar on re-hover with the button held.
 }
 
 void UISlider::MouseEntered(Event *ev)
 {
-    int buttons = ev->GetInteger(3);
     uWinMan.ActivateControl(this);
-    if (buttons & 1) // left mouse button
-    {
-        Pressed(ev);
-    }
+    // Arrow latch: entering with the button already held (dragging
+    // back over the slider, or the panel rescaling under the mouse
+    // after Apply) must not press an arrow and keep stepping the
+    // cvar. Stepping starts only from a real mouse-down on the
+    // slider (Pressed via W_LeftMouseDown).
 }
 
 void UISlider::UpdateData(void)

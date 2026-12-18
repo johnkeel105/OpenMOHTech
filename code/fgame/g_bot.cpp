@@ -853,7 +853,14 @@ static unsigned int G_GetNumBotsToSpawn()
         //
         numBotsToSpawn = Q_min(numBotsToSpawn, maxclients->integer - numClients + sv_maxbots->integer);
     } else {
-        numBotsToSpawn = Q_min(numBotsToSpawn, sv_maxbots->integer);
+        // addbot raises sv_numbots past a zero sv_maxbots; the
+        // cap must not then veto the bots it just asked for.
+        // game.maxclients (humans + maxbots at init) still bounds
+        // the roster through free client slots.
+        unsigned int cap = sv_maxbots->integer > sv_numbots->integer
+                               ? (unsigned int)sv_maxbots->integer
+                               : (unsigned int)sv_numbots->integer;
+        numBotsToSpawn = Q_min(numBotsToSpawn, cap);
     }
 
     return numBotsToSpawn;
@@ -1044,6 +1051,24 @@ void G_SpawnBots()
     if (level.time - botInitTime < g_bot_initial_spawn_delay->value && !sv_numbots->modified) {
         // Wait before spawning all bots
         return;
+    }
+
+    // sv_maxbots alone spawns bots: it is the only bot cvar a
+    // server admin (or +set on the command line) should need.
+    // Seed sv_numbots from it once per map when neither an
+    // explicit count nor fill-to-minPlayers was configured
+    // (the create wizard sets those itself, so it is unaffected;
+    // removebot to zero on the same map stays removed).
+    {
+        static char seededMap[64] = "";
+        if (sv_maxbots->integer > 0 && sv_numbots->integer == 0
+            && sv_minPlayers->integer == 0
+            && Q_stricmp(seededMap, level.mapname.c_str())) {
+            Q_strncpyz(seededMap, level.mapname.c_str(), sizeof(seededMap));
+            gi.cvar_set("sv_numbots", va("%d", sv_maxbots->integer));
+            gi.Printf("PA_Bot: sv_maxbots %i alone: seeding sv_numbots %i\n",
+                      sv_maxbots->integer, sv_maxbots->integer);
+        }
     }
 
     numBotsToSpawn = G_GetNumBotsToSpawn();

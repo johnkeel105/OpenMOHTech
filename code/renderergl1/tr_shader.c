@@ -3501,6 +3501,43 @@ shader_t* R_FindShader(const char* name, int lightmapIndex, qboolean mipRawImage
 	}
 
 	if ( !image ) {
+		/* Pacific Assault: AA shader names (oceanspray.spr,
+		   textures/menu/presskey, ...) have no image at that
+		   path, but the same basename ships under PA texture
+		   dirs as .dds/.tga.  Try those before defaulting
+		   (92 unique missing images in the v.06 sweep). */
+		static const char *paDirs[] = {
+			"textures/effects/", "textures/sprites/",
+			"textures/decals/", "textures/common/",
+			"textures/mohmenu/", "textures/shell/multiplayer/",
+			"textures/vfx/impacts/", "textures/vfx/explosion/",
+			"textures/vfx/environmental/", "textures/vfx/weapons/",
+			"textures/vfx/", "textures/vfx/tko/",
+			"textures/fx/strafe/", NULL
+		};
+		const char *base = strrchr( name, '/' );
+		char stem[MAX_QPATH];
+		int d;
+		base = base ? base + 1 : name;
+		Q_strncpyz( stem, base, sizeof( stem ) );
+		{ char *dot = strrchr( stem, '.' );
+		  if ( dot ) *dot = '\0'; }
+		for ( d = 0; paDirs[d] && !image; d++ ) {
+			char cand[MAX_QPATH];
+			Com_sprintf( cand, sizeof( cand ), "%s%s.tga",
+				paDirs[d], stem );
+			image = R_FindImageFileOld( cand, mipRawImage,
+				picmip, qfalse,
+				wrapx ? GL_REPEAT : GL_CLAMP,
+				wrapy ? GL_REPEAT : GL_CLAMP );
+			if ( image ) {
+				ri.Printf( PRINT_DEVELOPER,
+					"PA shader image %s -> %s\n",
+					name, cand );
+			}
+		}
+	}
+	if ( !image ) {
 		ri.Printf( PRINT_WARNING, "Couldn't find image for shader %s\n", name );
 		shader.defaultShader = qtrue;
 		return FinishShader();
@@ -3958,7 +3995,7 @@ static void CreateInternalShaders( void ) {
 // the authored stop; two-sided here filled the default menu frame
 // with shaded exterior canvas (near-black, 2026-12-14).
 shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
-		image_t *lightmap, qboolean blend, qboolean alphaTest,
+		image_t *lightmap, image_t *env, qboolean blend, qboolean alphaTest,
 		qboolean nofog, int cullMode, float specular,
 		float uvScrollS, float uvScrollT, float uvRotateSpeed,
 		qboolean throb ) {
@@ -4048,14 +4085,17 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 			GLS_DSTBLEND_ZERO | GLS_DEPTHFUNC_EQUAL;
 	}
 	if ( specular > 0.0f && !blend ) {
-		/* Fresnel env sheen standing in for the authored
-		   bump/metallic specular (normal maps discarded):
-		   white env, CGEN_ONE_MINUS_DOT gives grazing-angle
-		   lift so jeep/DUKW/weapons read as painted metal
-		   instead of flat diffuse.  Additive at equal
-		   depth, after diffuse/lightmap stages. */
+		/* Fresnel reflection of the AUTHORED env stage
+		   (Garand: textures/ocean/sunset_cubemap, mean
+		   118/119/127 -- not white; the white stand-in was
+		   the whitish viewmodel wash).  CGEN_ONE_MINUS_DOT
+		   gives the grazing-angle fresnel term; normal-map
+		   perturbation is the GL1 approximation left.
+		   Additive at equal depth, after diffuse stages.
+		   No env image (specular-only material) falls back
+		   to white, scaled by the authored specular. */
 		int s = lightmap ? 2 : 1;
-		unfoggedStages[s].bundle[0].image[0] = tr.whiteImage;
+		unfoggedStages[s].bundle[0].image[0] = env ? env : tr.whiteImage;
 		unfoggedStages[s].bundle[0].tcGen =
 			TCGEN_ENVIRONMENT_MAPPED;
 		unfoggedStages[s].active = qtrue;

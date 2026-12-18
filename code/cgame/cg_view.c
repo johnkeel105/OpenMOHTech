@@ -543,6 +543,15 @@ pa_fov_done:;
             paAimFracCvar = cgi.Cvar_Get("pa_aim_frac", "0", 0);
         }
         paAimFracCvar->value = paAimFrac;
+        /* authored aimedfov for the retail first-person
+           projection in the renderer (PA_VmProject) */
+        {
+            static cvar_t *paAimFovCvar;
+            if (!paAimFovCvar) {
+                paAimFovCvar = cgi.Cvar_Get("pa_aim_fov", "0", 0);
+            }
+            paAimFovCvar->value = target;
+        }
         if (paAimFrac > 0.0f && target > 10.0f) {
             float eased = paAimFrac * paAimFrac * (3.0f - 2.0f * paAimFrac);
             fov_x = fov_x + (target - fov_x) * eased;

@@ -1507,7 +1507,11 @@ static void GLimp_InitExtensions( qboolean fixedFunction )
 	textureFilterAnisotropic = qfalse;
 	if ( SDL_GL_ExtensionSupported( "GL_EXT_texture_filter_anisotropic" ) )
 	{
-		if ( r_ext_texture_filter_anisotropic->integer ) {
+		// The Options AF row sets r_ext_max_anisotropy only, so a
+		// legacy archived gate of 0 must not keep AF off forever:
+		// max > 1 enables, max == 1 (Options "Off") disables.
+		if ( r_ext_texture_filter_anisotropic->integer
+			|| r_ext_max_anisotropy->integer > 1 ) {
 			qglGetIntegerv( GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, (GLint *)&maxAnisotropy );
 			if ( maxAnisotropy <= 0 ) {
 				ri.Printf( PRINT_ALL, "...GL_EXT_texture_filter_anisotropic not properly supported!\n" );

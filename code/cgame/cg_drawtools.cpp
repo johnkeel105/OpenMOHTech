@@ -369,7 +369,14 @@ static void CG_DrawServerLag()
         return;
     }
 
-    handle = cgi.R_RegisterShader("gfx/2d/slowserver");
+    /* Pacific Assault ships its own slow-server HUD icon; the
+     * AA gfx/2d/slowserver in PA data is a cyan text card that
+     * reads as a stray debug label in MP. */
+    if (cgi.Cvar_Get("pa_world_active", "0", 0)->integer) {
+        handle = cgi.R_RegisterShaderNoMip("textures/hud/server/icon_slowserver");
+    } else {
+        handle = cgi.R_RegisterShader("gfx/2d/slowserver");
+    }
     w      = (float)cgi.R_GetShaderWidth(handle) * cgs.uiHiResScale[0] / 4;
     h      = (float)cgi.R_GetShaderHeight(handle) * cgs.uiHiResScale[1] / 4;
     x      = ((float)cgs.glconfig.vidWidth - w) / 2;
@@ -1599,6 +1606,18 @@ CG_Draw2D
 */
 void CG_Draw2D(void)
 {
+    // Pacific Assault shell maps are the main menu, not gameplay:
+    // no cgame HUD there. Entering the shell with an MP gametype
+    // latched (e.g. after an FFA match) used to draw the crosshair
+    // over the shell scene; the UI HUD was already shell-gated.
+    {
+        const char *base = COM_SkipPath(cgs.mapname);
+
+        if (!Q_stricmpn(base, "shell_", 6)) {
+            return;
+        }
+    }
+
     CG_UpdateCountdown();
     CG_DrawZoomOverlay();
     CG_DrawLagometer();

@@ -2835,7 +2835,16 @@ void UIWidgetContainer::AlignPosition(void)
 
         m_frame.pos.x = authoredWidth < 640.0f ? 0.0f : areaX;
     } else if (m_align & WA_RIGHT) {
-        m_frame.pos.x = areaX + areaW - m_frame.size.width;
+        // Mirror the left hug for small right-edge panels (e.g.
+        // the compass at ui_compass_position 1): hug the screen's
+        // right edge instead of floating at the pillarboxed
+        // canvas edge. Full-canvas menus stay canvas-aligned, as
+        // on the left; large right panels (settings, whose art
+        // extends past the container) are >= 640 authored.
+        const float authoredWidth = m_vVirtualScale[0] > 0 ? m_frame.size.width / m_vVirtualScale[0] : 640.0f;
+
+        m_frame.pos.x = authoredWidth < 640.0f ? uid.vidWidth - m_frame.size.width
+                                               : areaX + areaW - m_frame.size.width;
     } else {
         // default to center
         m_frame.pos.x = areaX + (areaW - m_frame.size.width) * 0.5;

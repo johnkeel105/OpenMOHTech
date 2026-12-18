@@ -43,6 +43,11 @@ typedef struct {
     float pos[2];
     bool  hasPos;
     bool  completed;
+    // Retail scripts also publish positions from entity origins
+    // (Bataan: $obj2_codebook_1, $obj3_escape_trigger); the
+    // targetname is parsed from the script and resolved against
+    // spawned entities until it lands.
+    char  posTarget[MAX_QPATH];
 } pa_objective_t;
 
 static bool           pa_active;
@@ -57,6 +62,8 @@ static float          pa_holdProgress;
 static float          pa_lastTick;
 static pa_objective_t pa_objectives[PA_MAX_OBJECTIVES];
 static char           pa_statusText[PA_MAX_STATUS][MAX_QPATH];
+
+static void PA_ResolveObjectivePositions(void);
 
 static int PA_AttackerTeam(void)
 {
@@ -109,12 +116,16 @@ static void PA_Publish(void)
         const pa_objective_t *obj = (i <= pa_numObjectives) ? &pa_objectives[i - 1] : NULL;
 
         // Retail mp_invader.scr only fills the current objective's
-        // attacker/defender strings; keep all of them filled so the
-        // scoreboard can show progress, same names/values.
+        // attacker/defender strings.  Filling all of them (plus the
+        // allied/axis duplicates below) overflowed the 1350-byte
+        // serverinfo and dropped g_gametype; the only consumer
+        // (cl_ui objective line) reads the current objective, and
+        // the scoreboard reads the allied/axis texts.  Empty
+        // values are dropped from the info string entirely.
         Com_sprintf(name, sizeof(name), "g_obj%d_attackers", i);
-        PA_SetCvar(name, obj ? obj->attackerText : "");
+        PA_SetCvar(name, (obj && i == pa_current) ? obj->attackerText : "");
         Com_sprintf(name, sizeof(name), "g_obj%d_defenders", i);
-        PA_SetCvar(name, obj ? obj->defenderText : "");
+        PA_SetCvar(name, (obj && i == pa_current) ? obj->defenderText : "");
         Com_sprintf(name, sizeof(name), "g_obj_alliedtext%d", i);
         PA_SetCvar(
             name,
@@ -129,27 +140,19 @@ static void PA_Publish(void)
         // hud_objective.urc / hud_objective_status.urc flag labels.
         Com_sprintf(name, sizeof(name), "cg_show_dmobj%d", i);
         PA_SetCvar(name, obj ? "1" : "0");
+        // One-char flag codes, expanded client-side in
+        // CG_ParseServerinfo: the full texture paths (4 x ~70
+        // bytes) were a third of the serverinfo overflow.
+        // a/x = allies/axis flag, A/X = current objective (_bam).
         Com_sprintf(name, sizeof(name), "invader_obj%d_flag", i);
         if (!obj) {
             PA_SetCvar(name, "");
         } else if (obj->completed) {
-            PA_SetCvar(
-                name,
-                pa_alliedAttackers ? "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_allies1"
-                                   : "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_axis1"
-            );
+            PA_SetCvar(name, pa_alliedAttackers ? "a" : "x");
         } else if (i == pa_current) {
-            PA_SetCvar(
-                name,
-                pa_alliedAttackers ? "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_axis1_bam"
-                                   : "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_allies1_bam"
-            );
+            PA_SetCvar(name, pa_alliedAttackers ? "X" : "A");
         } else {
-            PA_SetCvar(
-                name,
-                pa_alliedAttackers ? "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_axis1"
-                                   : "textures/hud/HUDMap_ObjectiveIcons/scoreboard_flag_allies1"
-            );
+            PA_SetCvar(name, pa_alliedAttackers ? "x" : "a");
         }
         if (obj && obj->hasPos) {
             Com_sprintf(name, sizeof(name), "com_inv_obj_%d", i);
@@ -171,11 +174,9 @@ static void PA_Publish(void)
         hudText[0] = 0;
     }
     PA_SetCvar("ui_hud_objective", hudText);
-    PA_SetCvar("ui_scoreboard_objective", hudText);
-    PA_SetCvar(
-        "ui_scoreboard_team_icon",
-        pa_alliedAttackers ? "textures/hud/scoreboard_allies" : "textures/hud/scoreboard_axis"
-    );
+    // ui_scoreboard_objective duplicates hudText; cgame mirrors
+    // it client-side instead of spending serverinfo bytes twice.
+    PA_SetCvar("ui_scoreboard_team_icon", pa_alliedAttackers ? "a" : "x");
 
     // Compass/current-objective configstrings (existing AA path).
     for (i = 0; i < pa_numObjectives && i < MAX_OBJECTIVES; i++) {
@@ -354,6 +355,28 @@ static void PA_ParseMapScript(const char *mapname)
                 }
             }
         }
+        if (!pa_objectives[i - 1].hasPos) {
+            // local.Obj3Origin = "" + $obj3_escape_trigger.origin[0]
+            // + " " + $obj3_escape_trigger.origin[1]
+            // setcvar "com_inv_obj_3" local.Obj3Origin
+            char        objNeedle[32];
+            const char *p;
+
+            Com_sprintf(objNeedle, sizeof(objNeedle), "Obj%dOrigin", i);
+            p = text;
+            while ((p = strstr(p, objNeedle)) != NULL) {
+                const char *dollar = strchr(p, '$');
+                const char *dot    = dollar ? strstr(dollar, ".origin") : NULL;
+                int         len    = (dollar && dot) ? (int)(dot - (dollar + 1)) : 0;
+
+                if (len > 0 && len < MAX_QPATH && dot - p < 128) {
+                    memcpy(pa_objectives[i - 1].posTarget, dollar + 1, len);
+                    pa_objectives[i - 1].posTarget[len] = 0;
+                    break;
+                }
+                p += strlen(objNeedle);
+            }
+        }
         if (!*pa_objectives[i - 1].attackerText) {
             Com_sprintf(
                 pa_objectives[i - 1].attackerText,
@@ -409,6 +432,7 @@ void PA_Invasion_Init(void)
 
     PA_ParseMapScript(mapname);
     pa_active    = true;
+    PA_ResolveObjectivePositions();
     pa_startTime = level.time;
 
     for (i = 0; i < pa_numObjectives; i++) {
@@ -489,6 +513,33 @@ bool PA_Invasion_CompleteCurrent(const char *why)
     return true;
 }
 
+static void PA_ResolveObjectivePositions(void)
+{
+    int i;
+
+    for (i = 0; i < pa_numObjectives; i++) {
+        Entity *ent;
+
+        if (pa_objectives[i].hasPos || !pa_objectives[i].posTarget[0]) {
+            continue;
+        }
+        ent = G_FindTarget(NULL, pa_objectives[i].posTarget);
+        if (ent) {
+            pa_objectives[i].pos[0] = ent->origin.x;
+            pa_objectives[i].pos[1] = ent->origin.y;
+            pa_objectives[i].hasPos = true;
+            gi.Printf(
+                "PA_Invasion: objective %d pos (%.0f %.0f) from $%s.origin\n",
+                i + 1,
+                pa_objectives[i].pos[0],
+                pa_objectives[i].pos[1],
+                pa_objectives[i].posTarget
+            );
+            PA_Publish();
+        }
+    }
+}
+
 bool PA_Invasion_Tick(void)
 {
     float dt;
@@ -497,6 +548,7 @@ bool PA_Invasion_Tick(void)
     if (!pa_active || pa_finished) {
         return false;
     }
+    PA_ResolveObjectivePositions();
     dt          = level.time - pa_lastTick;
     pa_lastTick = level.time;
     if (dt < 0 || dt > 1.0f) {

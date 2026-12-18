@@ -701,12 +701,16 @@ static void PA_MP_ChooseCreate_f(void)
 }
 
 // Community tab: buddy list/chat screen. It was an EA account
-// service; the screen opens, there is no backend behind it.
+// service; chat now runs on the MOHAACL chat room code (plain
+// IRC, #mohaacl on GameSurge, no login -- cl_pa_chat.cpp), the
+// same room as the MOHAACL launcher's Chat tab.
 static void PA_MP_ChooseChat_f(void)
 {
+    extern void CL_PA_Chat_AutoConnect(void);
     PA_MP_SyncCallSign();
     PA_MP_SwapMenu("mp_buddies");
-    Com_Printf("choosechat: community screen (no account backend)\n");
+    CL_PA_Chat_AutoConnect();
+    Com_Printf("choosechat: community screen (MOHAACL chat room, no login)\n");
 }
 
 // Medals tab: local medals screen, no ranking service needed.
