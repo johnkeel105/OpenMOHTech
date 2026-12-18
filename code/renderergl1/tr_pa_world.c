@@ -369,15 +369,21 @@ static image_t *PA_FindLightmap( const char *ref ) {
 	return img;
 }
 
-/* Sky cards: clamp, or REPEAT wraps the opposite edge into
-   the card border (visible seam at card corners/horizon). */
+/* Sky cards: clamp-to-edge.  Plain GL_CLAMP blends the black
+   border colour into edge texels under linear/mip filtering --
+   the black seam at every card corner/horizon (v.09 report);
+   REPEAT wraps the opposite edge in.  CLAMP_TO_EDGE is the
+   retail card behaviour. */
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
 static image_t *PA_FindTexClamp( const char *ref ) {
 	image_t *img;
 	char alt[MAX_QPATH];
 	int len;
 	if ( !ref[0] ) return NULL;
 	img = R_FindImageFileOld( ref, qtrue, r_picmip->integer,
-		qfalse, GL_CLAMP, GL_CLAMP );
+		qfalse, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE );
 	if ( img ) return PA_TexLog( img );
 	len = strlen( ref );
 	if ( len > 4 && !Q_stricmp( ref + len - 4, ".tga" ) ) {
@@ -385,7 +391,7 @@ static image_t *PA_FindTexClamp( const char *ref ) {
 		Q_strncpyz( alt + len - 4, ".dds",
 			sizeof( alt ) - ( len - 4 ) );
 		img = R_FindImageFileOld( alt, qtrue,
-			r_picmip->integer, qfalse, GL_CLAMP, GL_CLAMP );
+			r_picmip->integer, qfalse, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE );
 		if ( img ) return PA_TexLog( img );
 	}
 	return NULL;
@@ -504,9 +510,9 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 		pa_matFlat++;
 		return pa_flatShader;
 	}
-	Com_sprintf( key, sizeof( key ), "%s|%s|%s|%s|%g|%i|%i|%i|%i|%i|%g|%g|%g|%i|%.2f",
+	Com_sprintf( key, sizeof( key ), "%s|%s|%s|%s|%s|%g|%i|%i|%i|%i|%i|%g|%g|%g|%i|%.2f",
 		mesh->diffuseTex, lmTex, mesh->metamaterial,
-		mesh->envTex, mesh->specular,
+		mesh->envTex, mesh->normalTex, mesh->specular,
 		mesh->alphaBlend, mesh->alphaTest, pa_fullbright,
 		mesh->cullMode, mesh->fogEnable, mesh->uvScroll[0],
 		mesh->uvScroll[1], mesh->uvRotateSpeed, mesh->throb,
@@ -520,6 +526,64 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 			PA_FindTexClamp( mesh->diffuseTex ) :
 			PA_FindTex( mesh->diffuseTex );
 		if ( diffuse ) pa_texDiffuseOk++; else pa_texDiffuseMiss++;
+	}
+	/* Alpha-card cutout in the NORMAL map alpha: palm frond
+	   diffuse alpha is all 255, the card_nm alpha carries the
+	   frond silhouette (retail bump shader samples opacity
+	   there).  Without this the alpha test passes everywhere
+	   and palm tops bake as opaque boxes (v.09).  Composite
+	   diffuse RGB + normal alpha when diffuse has no cutout
+	   of its own. */
+	if ( diffuse && mesh->alphaTest && mesh->normalTex[0] &&
+	     Q_stricmp( mesh->normalTex, mesh->diffuseTex ) &&
+	     ( strstr( mesh->metamaterial, "billboard" ) ||
+	       strstr( mesh->diffuseTex, "card" ) ||
+	       strstr( mesh->diffuseTex, "leaf" ) ||
+	       strstr( mesh->diffuseTex, "palm" ) ||
+	       strstr( mesh->diffuseTex, "tree" ) ||
+	       strstr( mesh->diffuseTex, "filler" ) ) &&
+	     !pa_fullbright ) {
+		byte *dpic = NULL, *npic = NULL;
+		int dw = 0, dh = 0, nw = 0, nh = 0;
+		if ( R_LoadRawImage( mesh->diffuseTex, &dpic, &dw, &dh ) &&
+		     dpic && dw > 0 && dh > 0 &&
+		     R_LoadRawImage( mesh->normalTex, &npic, &nw, &nh ) &&
+		     npic && nw > 0 && nh > 0 ) {
+			int px, dCut = 0, nCut = 0, nKeep = 0;
+			for ( px = 0; px < dw * dh; px++ ) {
+				if ( dpic[px*4+3] < 128 ) dCut++;
+			}
+			for ( px = 0; px < nw * nh; px++ ) {
+				if ( npic[px*4+3] < 128 ) nCut++;
+				else nKeep++;
+			}
+			if ( dCut * 20 < dw * dh && nCut > 0 && nKeep > 0 ) {
+				char iname[MAX_QPATH];
+				int x, y;
+				for ( y = 0; y < dh; y++ ) {
+					for ( x = 0; x < dw; x++ ) {
+						int nx = x * nw / dw;
+						int ny = y * nh / dh;
+						dpic[(y*dw+x)*4+3] =
+							npic[(ny*nw+nx)*4+3];
+					}
+				}
+				Com_sprintf( iname, sizeof( iname ),
+					"*pa_cardalpha_%i",
+					pa_numMatShaders );
+				diffuse = R_CreateImageOld( iname, dpic,
+					dw, dh, 1, 1, r_picmip->integer,
+					qtrue, qtrue, 0,
+					GL_REPEAT, GL_REPEAT );
+				ri.Printf( PRINT_ALL,
+					"PA_World: card alpha from normal "
+					"%s + %s (%ix%i)\n",
+					mesh->diffuseTex, mesh->normalTex,
+					dw, dh );
+			}
+		}
+		if ( dpic ) ri.Free( dpic );
+		if ( npic ) ri.Free( npic );
 	}
 	if ( lmTex[0] ) {
 		lightmap = PA_FindLightmap( lmTex );
@@ -600,7 +664,7 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 		   Materials with no env stage and specular 0 get
 		   no sheen at all. */
 		shader = R_PA_CreateMaterialShader( name, diffuse, lightmap, env,
-			mesh->alphaBlend == 1, mesh->alphaTest != 0,
+			mesh->alphaBlend, mesh->alphaTest != 0,
 			/* authored fog_enable=0 (external .xmat) is
 			   nofog, same as skybox; -1 unknown = fogged */
 			pa_fullbright || mesh->fogEnable == 0,
@@ -3060,8 +3124,8 @@ static void PA_WaterVolMaterial( paWaterVol_t *vol,
 			{
 				float a = vol->waveAngle *
 					(float)M_PI / 180.0f;
-				vol->waveDir[0] = -cosf( a );
-				vol->waveDir[1] = -sinf( a );
+				vol->waveDir[0] = cosf( a );
+				vol->waveDir[1] = sinf( a );
 			}
 		}
 		ri.Printf( PRINT_ALL,
@@ -3099,11 +3163,14 @@ static void PA_WaterVolMaterial( paWaterVol_t *vol,
 	}
 	cst = PA_XMat_FindConst( def, "Angle of the waves" );
 	if ( cst ) {
-		/* authored 180 = shoreward +x on shells:
-		   dir = (-cos a, -sin a) */
+		/* v.09 playtest: tide/foam travel flipped on
+		   every map with dir=(-cos a,-sin a) (the old
+		   "180 = shoreward +x" read).  Retail FFT
+		   angle convention in our world axes is
+		   travel = (cos a, sin a). */
 		float a = cst->vector[0] * (float)M_PI / 180.0f;
-		vol->waveDir[0] = -cosf( a );
-		vol->waveDir[1] = -sinf( a );
+		vol->waveDir[0] = cosf( a );
+		vol->waveDir[1] = sinf( a );
 	}
 	ri.Printf( PRINT_ALL,
 		"PA_World: water xmat %s deep %.3f %.3f %.3f shallow "
@@ -3539,7 +3606,7 @@ static void PA_WaterFrame( void ) {
 			srfTriangles_t *s = pa_surfChunks[c];
 			int layer = pa_surfLayer[c];
 			float ph = t * 6.28318f / pa_foamPeriods[layer];
-			float du = 0.25f * sinf( ph );
+			float du = -0.25f * sinf( ph );
 			float alpha = 0.32f * ( 0.80f + 0.20f *
 				sinf( ph - 1.2f ) );
 			for ( v = 0; v < s->numVerts; v++ ) {
@@ -4049,9 +4116,20 @@ static void PA_DukwFrame( void ) {
 
 static void PA_PreloadDynamic( const char *mapName );
 static void PA_OccludeStaticProps( void );
+static void PA_ShellStateReset( void );
+static void PA_DynamicStateReset( void );
+static void PA_MergeStaticSurfs( void );
 
 void R_InitPAWorld( const char *mapName ) {
 	int numInstances, i;
+	/* Every map load flushes the hunk the shell ambient/guys/
+	   fade surfaces live on.  Their init was hash-gated on the
+	   shell entity string, so returning to the same shell map
+	   after a match (Return to Base) reused stale hunk surf
+	   pointers from before the match and crashed rendering
+	   the shell.  Force a rebuild on every world load. */
+	PA_ShellStateReset();
+	PA_DynamicStateReset();
 	const paWldInstance_t *instances;
 	int bakedInstances = 0, skippedMissing = 0, colMeshes = 0, lodMeshes = 0;
 	int hiddenBodies = 0, destroyedMeshes = 0, destroyedPrefabs = 0;
@@ -4582,6 +4660,7 @@ void R_InitPAWorld( const char *mapName ) {
 	}
 	PA_OccludeStaticProps();
 	PA_BakeSkybox( mapName );
+	PA_MergeStaticSurfs();
 	ri.Cvar_SetValue( "pa_world_active", pa_numSurfs > 0 ? 1 : 0 );
 	PA_PreloadDynamic( mapName );
 	ri.Printf( PRINT_ALL,
@@ -4595,9 +4674,11 @@ int R_PA_WorldActive( void ) {
 }
 
 static void PA_ShellAmbient( void );
+static void PA_MapFxFrame( void );
 static void PA_ViewModelFrame( void );
 static void PA_PlayerBodiesFrame( void );
 static void PA_MgTurretFrame( void );
+static void PA_SmokeFrame( void );
 static void PA_ExplosivesFrame( void );
 
 void R_AddPAWorldSurfaces( void ) {
@@ -4632,9 +4713,11 @@ void R_AddPAWorldSurfaces( void ) {
 		}
 	}
 	PA_ShellAmbient();
+	PA_MapFxFrame();
 	PA_ViewModelFrame();
 	PA_PlayerBodiesFrame();
 	PA_MgTurretFrame();
+	PA_SmokeFrame();
 	PA_ExplosivesFrame();
 }
 
@@ -4929,6 +5012,7 @@ static qboolean PA_ShellEnsureEnts( void ) {
 		pa_shellEntHash = hash;
 		PA_ShellParseEnts( ents );
 		pa_shellCamInit = qfalse;
+		PA_ShellStateReset();
 		if ( pa_shellCamPresent ) {
 			ri.Printf( PRINT_ALL,
 			           "PA_ShellCam: func_shellcamera found, %i named entities\n",
@@ -5915,6 +5999,7 @@ static void PA_ShellFadeFrame( int now ) {
 	if ( t >= 3.5f ) return;
 	alpha = 1.0f - t / 3.5f;
 	if ( !pa_fadeSurf ) {
+		pa_fadeStartMs = now;
 		pa_fadeShader = R_PA_CreateLayerShader(
 			"<pa_shellfade>", NULL, 3 );
 		pa_fadeSurf = PA_AmbNewSurf( 4, 6 );
@@ -5948,6 +6033,369 @@ static void PA_ShellFadeFrame( int now ) {
 }
 
 static void PA_ShellGuysFrame( int now, float dt );
+
+/* ---- Map smoke/fog emitters (v.09 item 25) ----
+   Retail MP maps get their ambient smoke from global/mp_fx.scr
+   (called by the map scripts): $battle_smoke* do_godray
+   battlesmoke1*.tik, $low_fog low_fog1.tik, $smoke_fire
+   fire_gmc_tko.tik, $smokepillar_grey smoke_pillar1_grey.tik,
+   plus Bataan's $smoking_fire* small_smokeMP.tik.  Morpheus
+   scripts do not run yet, so mirror those threads here from
+   the BSP script_origin targetnames, with the .tik emitter
+   constants (alpha/colour/scale/life/velocity).  Remove when
+   Morpheus executes mp_fx.scr to avoid doubles.
+   r_pa_mapfx 0 disables. */
+#define PA_FX_MAX_EMITTERS 128
+#define PA_FX_MAX_PARTS 512
+enum { PA_FX_BATTLE = 0, PA_FX_LOWFOG, PA_FX_COLUMN, PA_FX_FIRE };
+typedef struct {
+	vec3_t pos;
+	int type;
+	float accum;
+} paFxEmitter_t;
+typedef struct {
+	vec3_t pos, vel;
+	float age, life, size, grow, alpha, angle, avel;
+	float color[3];
+	int tex;	/* 0 smoke, 1 low fog */
+	qboolean alive;
+} paFxPart_t;
+static paFxEmitter_t pa_fxEmitters[PA_FX_MAX_EMITTERS];
+static int pa_fxNumEmitters;
+static paFxPart_t pa_fxParts[PA_FX_MAX_PARTS];
+static srfTriangles_t *pa_fxSurf[2];
+static shader_t *pa_fxShader[2];
+static unsigned pa_fxHash;
+static int pa_fxLastMs;
+static cvar_t *r_pa_mapfx;
+
+static int PA_FxTypeForName( const char *name ) {
+	if ( !Q_stricmpn( name, "battle_smoke", 12 ) &&
+	     !Q_stristr( name, "_old" ) ) return PA_FX_BATTLE;
+	if ( !Q_stricmp( name, "low_fog" ) ) return PA_FX_LOWFOG;
+	if ( !Q_stricmp( name, "smoke_fire" ) ||
+	     !Q_stricmp( name, "smoking_fire" ) ||
+	     !Q_stricmp( name, "smoking_fire_column" ) ||
+	     !Q_stricmp( name, "smoking_plane" ) ||
+	     !Q_stricmp( name, "small_oil_fire" ) ||
+	     !Q_stricmp( name, "camp_fire1" ) ) return PA_FX_FIRE;
+	if ( !Q_stricmpn( name, "smokepillar", 11 ) ||
+	     !Q_stricmp( name, "smoke_pillar_black" ) ||
+	     !Q_stricmp( name, "smokeFire_bridge" ) ||
+	     !Q_stricmp( name, "railcart_smoke1" ) ) return PA_FX_COLUMN;
+	return -1;
+}
+
+static void PA_FxSpawn( const paFxEmitter_t *em, float ageFrac ) {
+	int i;
+	for ( i = 0; i < PA_FX_MAX_PARTS; i++ ) {
+		paFxPart_t *p = &pa_fxParts[i];
+		float r1 = PA_AmbRandf(), r2 = PA_AmbRandf();
+		float r3 = PA_AmbRandf(), r4 = PA_AmbRandf();
+		if ( p->alive ) continue;
+		memset( p, 0, sizeof( *p ) );
+		p->alive = qtrue;
+		p->angle = r4 * 6.28318f;
+		p->avel = ( r3 - 0.5f ) * 0.1f;
+		VectorCopy( em->pos, p->pos );
+		switch ( em->type ) {
+		case PA_FX_BATTLE:
+			/* battlesmoke1: count 15, alpha 0.455 (light
+			   variant 0.15), colour 1 .989 .886, scale
+			   .5 scalerate 1 lockscale 5, life 25,
+			   offsetalongaxis ~+-1000 xy */
+			p->pos[0] += ( r1 - 0.5f ) * 1400.0f;
+			p->pos[1] += ( r2 - 0.5f ) * 1400.0f;
+			p->pos[2] += r3 * 120.0f;
+			p->vel[0] = ( r1 - 0.5f ) * 12.0f;
+			p->vel[1] = ( r2 - 0.5f ) * 12.0f;
+			p->vel[2] = 4.0f + r3 * 4.0f;
+			p->life = 25.0f;
+			p->size = 48.0f;	/* 128 * scale .5 */
+			p->grow = 48.0f;	/* scalerate 1 */
+			p->alpha = 0.30f;
+			p->color[0] = 1.0f; p->color[1] = 0.989f;
+			p->color[2] = 0.886f;
+			break;
+		case PA_FX_LOWFOG:
+			/* low_fog1: count 25, alpha .25, life 25,
+			   offset +-400, no velocity */
+			p->pos[0] += ( r1 - 0.5f ) * 800.0f;
+			p->pos[1] += ( r2 - 0.5f ) * 800.0f;
+			p->pos[2] += r3 * 40.0f;
+			p->life = 25.0f;
+			p->size = 320.0f;
+			p->grow = 8.0f;
+			p->alpha = 0.25f;
+			p->color[0] = 1.0f; p->color[1] = 0.989f;
+			p->color[2] = 0.886f;
+			p->tex = 1;
+			break;
+		case PA_FX_FIRE:
+			/* fire_gmc/small_smokeMP smoke: alpha .4-.8,
+			   grey-brown, rise 12..200 by variant; use
+			   column rise 60, scale .5 grow 1, life 7 */
+			p->pos[0] += ( r1 - 0.5f ) * 60.0f;
+			p->pos[1] += ( r2 - 0.5f ) * 60.0f;
+			p->vel[2] = 55.0f + r3 * 45.0f;
+			p->vel[0] = 6.0f;
+			p->life = 7.0f;
+			p->size = 32.0f;
+			p->grow = 64.0f;
+			p->alpha = 0.40f;
+			p->color[0] = 0.45f; p->color[1] = 0.40f;
+			p->color[2] = 0.34f;
+			break;
+		default:	/* PA_FX_COLUMN smoke_pillar1_grey */
+			p->pos[0] += ( r1 - 0.5f ) * 60.0f;
+			p->pos[1] += ( r2 - 0.5f ) * 60.0f;
+			p->vel[2] = 15.0f + r3 * 10.0f;
+			p->vel[0] = 2.0f;
+			p->life = 7.5f;
+			p->size = 32.0f;
+			p->grow = 32.0f;
+			p->alpha = 0.35f;
+			p->color[0] = p->color[1] = 0.333f;
+			p->color[2] = 0.344f;
+			break;
+		}
+		if ( ageFrac > 0.0f ) {
+			/* prewarm: originspawn count is live at
+			   map start in retail, not after a life */
+			p->age = ageFrac * p->life;
+			VectorMA( p->pos, p->age, p->vel, p->pos );
+			p->size += p->grow * p->age;
+		}
+		return;
+	}
+}
+
+static void PA_FxInit( const char *ents ) {
+	const char *p = ents;
+	int i, counts[4] = { 0, 0, 0, 0 };
+	pa_fxNumEmitters = 0;
+	memset( pa_fxParts, 0, sizeof( pa_fxParts ) );
+	while ( *p && pa_fxNumEmitters < PA_FX_MAX_EMITTERS ) {
+		char name[64] = "";
+		vec3_t origin;
+		qboolean hasOrigin = qfalse;
+		const char *blockEnd;
+		if ( *p != '{' ) { p++; continue; }
+		blockEnd = strchr( p, '}' );
+		if ( !blockEnd ) break;
+		/* scan key/value pairs inside the block */
+		{
+			const char *q = p;
+			while ( q < blockEnd ) {
+				char key[64], value[128];
+				int n;
+				while ( q < blockEnd && *q != '"' ) q++;
+				if ( q >= blockEnd ) break;
+				q++; n = 0;
+				while ( q < blockEnd && *q != '"' &&
+						n < (int)sizeof( key ) - 1 ) {
+					key[n++] = *q++;
+				}
+				key[n] = 0;
+				if ( q < blockEnd ) q++; /* key close */
+				while ( q < blockEnd && *q != '"' ) q++;
+				if ( q >= blockEnd ) break;
+				q++; n = 0;	/* value open */
+				while ( q < blockEnd && *q != '"' &&
+						n < (int)sizeof( value ) - 1 ) {
+					value[n++] = *q++;
+				}
+				value[n] = 0;
+				if ( q < blockEnd ) q++; /* value close */
+				if ( !Q_stricmp( key, "targetname" ) ||
+				     !Q_stricmp( key, "$targetname" ) ) {
+					Q_strncpyz( name, value,
+						sizeof( name ) );
+				} else if ( !Q_stricmp( key, "origin" ) ) {
+					if ( sscanf( value, "%f %f %f",
+						&origin[0], &origin[1],
+						&origin[2] ) == 3 ) {
+						hasOrigin = qtrue;
+					}
+				}
+			}
+		}
+		p = blockEnd + 1;
+		if ( !name[0] || !hasOrigin ) continue;
+		i = PA_FxTypeForName( name );
+		if ( i < 0 ) continue;
+		VectorCopy( origin, pa_fxEmitters[pa_fxNumEmitters].pos );
+		pa_fxEmitters[pa_fxNumEmitters].type = i;
+		pa_fxEmitters[pa_fxNumEmitters].accum = 0;
+		pa_fxNumEmitters++;
+		counts[i]++;
+	}
+	if ( !pa_fxNumEmitters ) return;
+	if ( !pa_fxSurf[0] ) {
+		image_t *smoke = PA_FindTex(
+			"textures/vfx/environmental/smoke_trailingsmoke.tga" );
+		image_t *fog = PA_FindTex(
+			"textures/vfx/tko/low_fog1.tga" );
+		int t, k;
+		pa_fxShader[0] = R_PA_CreateLayerShader(
+			"<pa_mapfx_smoke>", smoke, 3 );
+		pa_fxShader[1] = R_PA_CreateLayerShader(
+			"<pa_mapfx_fog>", fog ? fog : smoke, 3 );
+		for ( t = 0; t < 2; t++ ) {
+			pa_fxSurf[t] = PA_AmbNewSurf(
+				PA_FX_MAX_PARTS * 4, PA_FX_MAX_PARTS * 6 );
+			for ( k = 0; k < PA_FX_MAX_PARTS; k++ ) {
+				pa_fxSurf[t]->indexes[k*6+0] = k*4+0;
+				pa_fxSurf[t]->indexes[k*6+1] = k*4+1;
+				pa_fxSurf[t]->indexes[k*6+2] = k*4+2;
+				pa_fxSurf[t]->indexes[k*6+3] = k*4+0;
+				pa_fxSurf[t]->indexes[k*6+4] = k*4+2;
+				pa_fxSurf[t]->indexes[k*6+5] = k*4+3;
+			}
+		}
+	}
+	/* prewarm to steady state (capped: battle-smoke origins
+	   number in the dozens on Wake, retail count 15 each is
+	   mostly off-screen godray sheets; cap total parts) */
+	{
+		int e, budget = PA_FX_MAX_PARTS;
+		for ( e = 0; e < pa_fxNumEmitters && budget > 0; e++ ) {
+			int want = pa_fxEmitters[e].type == PA_FX_BATTLE ? 6 :
+				pa_fxEmitters[e].type == PA_FX_LOWFOG ? 12 : 16;
+			int k;
+			for ( k = 0; k < want && budget > 0; k++, budget-- ) {
+				PA_FxSpawn( &pa_fxEmitters[e],
+					PA_AmbRandf() * 0.9f );
+			}
+		}
+	}
+	ri.Printf( PRINT_ALL,
+		"PA_MapFx: emitters=%i battle=%i lowfog=%i column=%i "
+		"fire=%i (mp_fx.scr mirror, r_pa_mapfx 0 disables)\n",
+		pa_fxNumEmitters, counts[0], counts[1], counts[2],
+		counts[3] );
+}
+
+static void PA_MapFxFrame( void ) {
+	const char *ents;
+	unsigned hash = 5381;
+	int i, now;
+	float dt;
+	vec3_t fwd, right, up;
+	if ( !r_pa_mapfx ) {
+		r_pa_mapfx = ri.Cvar_Get( "r_pa_mapfx", "1", 0 );
+	}
+	if ( !r_pa_mapfx->integer || !R_PA_WorldActive() ) return;
+	ents = ri.CM_EntityString();
+	if ( !ents || !ents[0] ) return;
+	for ( i = 0; ents[i]; i++ ) {
+		hash = hash * 33 + (unsigned char)ents[i];
+	}
+	now = ri.Milliseconds();
+	if ( hash != pa_fxHash ) {
+		pa_fxHash = hash;
+		PA_FxInit( ents );
+		pa_fxLastMs = now;
+	}
+	if ( !pa_fxNumEmitters || !pa_fxSurf[0] ) return;
+	dt = ( now - pa_fxLastMs ) * 0.001f;
+	pa_fxLastMs = now;
+	if ( dt < 0.0f ) dt = 0.0f;
+	if ( dt > 0.25f ) dt = 0.25f;
+	/* respawn at authored rates, capped by part pool */
+	for ( i = 0; i < pa_fxNumEmitters; i++ ) {
+		paFxEmitter_t *em = &pa_fxEmitters[i];
+		float rate = em->type == PA_FX_BATTLE ? 0.25f :
+			em->type == PA_FX_LOWFOG ? 0.5f : 2.5f;
+		em->accum += dt * rate;
+		while ( em->accum >= 1.0f ) {
+			em->accum -= 1.0f;
+			PA_FxSpawn( em, 0.0f );
+		}
+	}
+	VectorCopy( tr.refdef.viewaxis[0], fwd );
+	VectorCopy( tr.refdef.viewaxis[2], up );
+	CrossProduct( fwd, up, right );
+	VectorNormalize( right );
+	CrossProduct( right, fwd, up );
+	VectorNormalize( up );
+	{
+		int slot[2] = { 0, 0 };
+		static const float corner[4][2] = {
+			{ -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 }
+		};
+		static const float uv[4][2] = {
+			{ 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 }
+		};
+		for ( i = 0; i < PA_FX_MAX_PARTS; i++ ) {
+			paFxPart_t *pt = &pa_fxParts[i];
+			float alpha, size, c, s;
+			int k, base;
+			if ( !pt->alive ) continue;
+			pt->age += dt;
+			if ( pt->age >= pt->life ) {
+				pt->alive = qfalse;
+				continue;
+			}
+			VectorMA( pt->pos, dt, pt->vel, pt->pos );
+			pt->size += pt->grow * dt;
+			if ( pt->size > 384.0f ) pt->size = 384.0f;
+			pt->angle += pt->avel * dt;
+			alpha = pt->alpha;
+			if ( pt->age < 2.0f ) alpha *= pt->age * 0.5f;
+			if ( pt->life - pt->age < 2.0f ) {
+				alpha *= ( pt->life - pt->age ) * 0.5f;
+			}
+			size = pt->size * 0.5f;
+			c = cosf( pt->angle );
+			s = sinf( pt->angle );
+			base = slot[pt->tex]++;
+			for ( k = 0; k < 4; k++ ) {
+				drawVert_t *dv =
+					&pa_fxSurf[pt->tex]->verts[base*4+k];
+				float lx = corner[k][0] * c -
+					corner[k][1] * s;
+				float ly = corner[k][0] * s +
+					corner[k][1] * c;
+				dv->xyz[0] = pt->pos[0] + right[0]*lx*size
+					+ up[0]*ly*size;
+				dv->xyz[1] = pt->pos[1] + right[1]*lx*size
+					+ up[1]*ly*size;
+				dv->xyz[2] = pt->pos[2] + right[2]*lx*size
+					+ up[2]*ly*size;
+				dv->st[0] = uv[k][0];
+				dv->st[1] = uv[k][1];
+				dv->lightmap[0] = uv[k][0];
+				dv->lightmap[1] = uv[k][1];
+				dv->color[0] = PA_Graded( pt->color[0], 0 );
+				dv->color[1] = PA_Graded( pt->color[1], 1 );
+				dv->color[2] = PA_Graded( pt->color[2], 2 );
+				dv->color[3] = (byte)( alpha * 255.0f );
+			}
+		}
+		for ( i = 0; i < 2; i++ ) {
+			int k;
+			/* collapse unused slots */
+			for ( k = slot[i]; k < PA_FX_MAX_PARTS; k++ ) {
+				int v;
+				for ( v = 0; v < 4; v++ ) {
+					drawVert_t *dv =
+						&pa_fxSurf[i]->verts[k*4+v];
+					VectorCopy( tr.refdef.vieworg,
+						dv->xyz );
+					dv->color[3] = 0;
+				}
+			}
+			if ( slot[i] > 0 ) {
+				VectorCopy( tr.refdef.vieworg,
+					pa_fxSurf[i]->localOrigin );
+				R_AddDrawSurf(
+					(surfaceType_t *)pa_fxSurf[i],
+					pa_fxShader[i], 0 );
+			}
+		}
+	}
+}
 
 static void PA_ShellAmbient( void ) {
 	int now;
@@ -6618,6 +7066,31 @@ static int pa_numGuys;
 static unsigned pa_guysHash;
 static qboolean pa_guysInit;
 static cvar_t *r_pa_guyanim;
+
+/* Shell ambient/guys/fade/steam surfaces are hunk-allocated
+   per map; drop every cached pointer and init flag so the
+   next shell frame rebuilds them on the current hunk.
+   Called on every PA world load and on shell-entity change:
+   hash-gating alone let Return to Base to the same shell
+   map reuse pre-match hunk pointers and crash to desktop. */
+static void PA_ShellStateReset( void ) {
+	int i;
+	for ( i = 0; i < pa_numPlaneSurfs; i++ ) {
+		if ( pa_planeSurfs[i].srcPos ) ri.Free( pa_planeSurfs[i].srcPos );
+		if ( pa_planeSurfs[i].srcNrm ) ri.Free( pa_planeSurfs[i].srcNrm );
+		if ( pa_planeSurfs[i].skinVert ) ri.Free( pa_planeSurfs[i].skinVert );
+	}
+	memset( pa_planeSurfs, 0, sizeof( pa_planeSurfs ) );
+	pa_numPlaneSurfs = 0;
+	pa_planeFlying = qfalse;
+	pa_ambInit = qfalse;
+	pa_guysInit = qfalse;
+	pa_fadeSurf = NULL;
+	pa_fadeShader = NULL;
+	pa_steamSurf = NULL;
+	pa_steamShader = NULL;
+	pa_steamOk = qfalse;
+}
 
 static float PA_GuyRandf( paGuy_t *g ) {
 	g->rand = g->rand * 1664525u + 1013904223u;
@@ -7291,6 +7764,168 @@ static void PA_OccludeStaticProps( void ) {
 		tested, occluded );
 }
 
+/* ---- Static surf merge (perf, 2026-12-18) ----
+   Foliage maps bake one surf per instance/mesh/group: thousands of
+   small alpha-test cards, each a drawSurf -> sort entry, tess copy
+   and state-checked draw call per frame (20fps on a 7800XT: CPU
+   bound, not fill).  Pack opaque/see-through baked surfs sharing a
+   shader within a 1024u spatial cell into tess-cap chunks.  Same
+   verts/colours/indexes, same shader: pixel-identical, culling
+   granularity becomes the cell.  Blend sorts (water/foam/shadow
+   decals: draw order matters), terrain/water/foam/surf/hill
+   shaders, big surfs (sky/terrain), and surfs referenced by the
+   DUKW bob / surf-foam animation are never merged.
+   r_pa_merge 0 restores the unmerged bake for A/B. */
+static cvar_t *r_pa_merge;
+static cvar_t *r_pa_merge_cell;
+typedef struct {
+	int idx;
+	int cellX, cellY;
+} paMergeItem_t;
+static int PA_MergeCmp( const void *a, const void *b ) {
+	const paMergeItem_t *ia = (const paMergeItem_t *)a;
+	const paMergeItem_t *ib = (const paMergeItem_t *)b;
+	shader_t *sa = pa_surfs[ia->idx].shader;
+	shader_t *sb = pa_surfs[ib->idx].shader;
+	if ( sa != sb ) return sa < sb ? -1 : 1;
+	if ( ia->cellX != ib->cellX ) return ia->cellX - ib->cellX;
+	if ( ia->cellY != ib->cellY ) return ia->cellY - ib->cellY;
+	return ia->idx - ib->idx;
+}
+static qboolean PA_MergeEligible( paBakedSurf_t *bs ) {
+	int i;
+	if ( !bs->surf || !bs->shader ) return qfalse;
+	if ( bs->shader->sort >= SS_BLEND0 ) return qfalse;
+	/* only small surfs (foliage cards/props): merging big
+	   surfs loses more to coarser culling than it saves in
+	   draw calls (measured: 1024 cell, all surfs: +49% tris
+	   in view on Bougainville spawn) */
+	if ( bs->radius > 384.0f ) return qfalse;
+	if ( bs->surf->numVerts > 512 ) return qfalse;
+	if ( bs->surf->numVerts >= SHADER_MAX_VERTEXES - 1 ) return qfalse;
+	if ( strstr( bs->shader->name, "pa_ter" ) ||
+	     strstr( bs->shader->name, "pa_water" ) ||
+	     strstr( bs->shader->name, "pa_foam" ) ||
+	     strstr( bs->shader->name, "pa_surf" ) ||
+	     strstr( bs->shader->name, "pa_hill" ) ) return qfalse;
+	for ( i = 0; i < pa_numDukwSurfs; i++ ) {
+		if ( pa_dukwSurfs[i].surf == bs->surf ) return qfalse;
+	}
+	for ( i = 0; i < pa_numSurfChunks; i++ ) {
+		if ( pa_surfChunks[i] == bs->surf ) return qfalse;
+	}
+	return qtrue;
+}
+static void PA_MergeStaticSurfs( void ) {
+	paMergeItem_t *items;
+	paBakedSurf_t *out;
+	byte *merged;
+	int i, nItems = 0, nOut = 0, nMerged = 0;
+	int before = pa_numSurfs;
+	float cell = 384.0f;
+	if ( !r_pa_merge ) {
+		r_pa_merge = ri.Cvar_Get( "r_pa_merge", "1", 0 );
+		r_pa_merge_cell = ri.Cvar_Get( "r_pa_merge_cell", "384", 0 );
+	}
+	if ( !r_pa_merge->integer || pa_numSurfs < 2 ) return;
+	if ( r_pa_merge_cell && r_pa_merge_cell->value >= 64.0f ) {
+		cell = r_pa_merge_cell->value;
+	}
+	items = (paMergeItem_t *)ri.Malloc( sizeof( *items ) * pa_numSurfs );
+	merged = (byte *)ri.Malloc( pa_numSurfs );
+	memset( merged, 0, pa_numSurfs );
+	for ( i = 0; i < pa_numSurfs; i++ ) {
+		if ( PA_MergeEligible( &pa_surfs[i] ) ) {
+			items[nItems].idx = i;
+			items[nItems].cellX = (int)floorf( pa_surfs[i].center[0] / cell );
+			items[nItems].cellY = (int)floorf( pa_surfs[i].center[1] / cell );
+			nItems++;
+		}
+	}
+	qsort( items, nItems, sizeof( *items ), PA_MergeCmp );
+	out = (paBakedSurf_t *)ri.Malloc( sizeof( *out ) * pa_numSurfs );
+	/* unmerged surfs keep their relative order first (blend draw
+	   order vs opaque is by shader sort anyway) */
+	for ( i = 0; i < pa_numSurfs; i++ ) {
+		if ( !PA_MergeEligible( &pa_surfs[i] ) ) {
+			out[nOut++] = pa_surfs[i];
+		}
+	}
+	i = 0;
+	while ( i < nItems ) {
+		int j = i, verts = 0, indexes = 0, count = 0;
+		srfTriangles_t *surf;
+		paBakedSurf_t *bs;
+		int vOff = 0, iOff = 0, v;
+		while ( j < nItems &&
+		        pa_surfs[items[j].idx].shader == pa_surfs[items[i].idx].shader &&
+		        items[j].cellX == items[i].cellX &&
+		        items[j].cellY == items[i].cellY &&
+		        verts + pa_surfs[items[j].idx].surf->numVerts < SHADER_MAX_VERTEXES &&
+		        indexes + pa_surfs[items[j].idx].surf->numIndexes < SHADER_MAX_INDEXES ) {
+			verts += pa_surfs[items[j].idx].surf->numVerts;
+			indexes += pa_surfs[items[j].idx].surf->numIndexes;
+			j++; count++;
+		}
+		if ( count == 1 ) {
+			out[nOut++] = pa_surfs[items[i].idx];
+			i = j;
+			continue;
+		}
+		surf = (srfTriangles_t *)ri.Hunk_Alloc( sizeof( *surf ), h_low );
+		memset( surf, 0, sizeof( *surf ) );
+		surf->surfaceType = SF_TRIANGLES;
+#ifdef __vita__
+		surf->vitaVboSurfIdx = -1;
+#endif
+		surf->numVerts = verts;
+		surf->numIndexes = indexes;
+		surf->verts = (drawVert_t *)ri.Hunk_Alloc(
+			sizeof( drawVert_t ) * verts, h_low );
+		surf->indexes = (int *)ri.Hunk_Alloc(
+			sizeof( int ) * indexes, h_low );
+		bs = &out[nOut++];
+		bs->surf = surf;
+		bs->shader = pa_surfs[items[i].idx].shader;
+		for ( ; i < j; i++ ) {
+			srfTriangles_t *src = pa_surfs[items[i].idx].surf;
+			int k;
+			memcpy( surf->verts + vOff, src->verts,
+				sizeof( drawVert_t ) * src->numVerts );
+			for ( k = 0; k < src->numIndexes; k++ ) {
+				surf->indexes[iOff + k] = src->indexes[k] + vOff;
+			}
+			vOff += src->numVerts;
+			iOff += src->numIndexes;
+			merged[items[i].idx] = 1;
+			nMerged++;
+		}
+		for ( v = 0; v < verts; v++ ) {
+			int a;
+			for ( a = 0; a < 3; a++ ) {
+				if ( v == 0 || surf->verts[v].xyz[a] < surf->bounds[0][a] )
+					surf->bounds[0][a] = surf->verts[v].xyz[a];
+				if ( v == 0 || surf->verts[v].xyz[a] > surf->bounds[1][a] )
+					surf->bounds[1][a] = surf->verts[v].xyz[a];
+			}
+		}
+		VectorAdd( surf->bounds[0], surf->bounds[1], bs->center );
+		VectorScale( bs->center, 0.5f, bs->center );
+		bs->radius = 0.5f * Distance( surf->bounds[0], surf->bounds[1] );
+		VectorCopy( bs->center, surf->localOrigin );
+		surf->radius = bs->radius;
+	}
+	ri.Free( pa_surfs );
+	pa_surfs = out;
+	pa_numSurfs = nOut;
+	pa_maxSurfs = before;
+	ri.Free( items );
+	ri.Free( merged );
+	ri.Printf( PRINT_ALL,
+		"PA_Merge: surfs %i -> %i (%i merged, cell %.0f)\n",
+		before, nOut, nMerged, cell );
+}
+
 static float PA_GuySunVis( paGuy_t *g, const vec3_t origin ) {
 	if ( !g->sunVisValid ||
 	     Distance( origin, g->sunVisPos ) > 24.0f ) {
@@ -7851,6 +8486,14 @@ typedef struct paVmCache_s {
 	paAmbSurf_t clipSurfsNE[PA_VM_MAX_SURFS];
 	int numClipSurfsNE;
 	int clipJoint;	/* 0 JO_prop, 1 JO_gun */
+	/* Retail fire entry tagdlight/tagspawn tag_barrel
+	   (bug 24): per-gun flash colour/radius/life and
+	   muzzle-smoke count/life/alpha, parsed from the
+	   weapon .hag in PA_VmLoad.  Defaults = old generic. */
+	float flashColor[3], flashRadius, flashLife;
+	int flashCount;
+	int smokeCount;
+	float smokeLife, smokeAlpha, smokeColor[3];
 	qboolean init, failed;
 	vec3_t offset;	/* JO_gun-JO_eyes, game axes fwd/left/up */
 	vec3_t axis[3];	/* JO_gun local X/Y/Z in game axes */
@@ -7930,43 +8573,292 @@ static qboolean PA_VmModelPath( int idx, char *out, int outSize ) {
 	return qtrue;
 }
 
-/* Reload attach models from anims_*.hag framed attachmodel
-   lines (empty-clip and not-empty variants; NULL = retail
-   authors none, e.g. Springfield/Model97 stripper reload).
-   Joint JO_gun for Garand/Arisaka/JPN44/Riot shell, else
-   JO_prop (the support hand). */
-static const struct { const char *empty, *notEmpty; int joint; }
-pa_clipModels[PA_NUM_WEAPONS] = {
+/* Reload attach models + framed attach/swap timing from
+   retail anims_*.hag (audit 2026-12-18, bug 17):
+   - Springfield/Model97 DO author a clip: arisaka_clip on
+     JO_gun frame 38 (was missing); Springfield sniper
+     single-round clip is JO_gun frame 10 (was JO_prop).
+   - Mag guns attach the EMPTY clip at attachFrame and
+     swap to the not-empty (full) clip at swapFrame;
+     not-empty reloads attach only the full clip at
+     attachFrame.  Nambu empty reload never swaps (full
+     clip is reload2-only).  Drawing one model for the
+     whole reload (old 8-92% window) showed the wrong
+     clip in hand for most of the anim.
+   - Segmented (Riot/SpringSniper): shell/round only
+     during each single phase.  Revolver: full moon clip
+     during reload_one/two, not the dump. */
+static const struct {
+	const char *empty, *notEmpty;
+	int joint;          /* 0 JO_prop, 1 JO_gun */
+	int attachFrame;    /* 30fps framed attachmodel */
+	int swapFrame;      /* empty->full swap, -1 none */
+} pa_clipModels[PA_NUM_WEAPONS] = {
 	{ "models/weapons/us_colt45/us_colt45_clip.gr2",
-	  "models/weapons/us_colt45/us_colt45_clip_notempty.gr2", 0 },
-	{ "models/weapons/us45/us45_clip_full_left.gr2", NULL, 0 },
+	  "models/weapons/us_colt45/us_colt45_clip_notempty.gr2", 0, 0, 20 },
+	{ "models/weapons/us45/us45_clip_full_left.gr2", NULL, 0, 0, -1 },
 	{ "models/weapons/nambu_pistol/nambu_pistol_clip.gr2",
-	  "models/weapons/nambu_pistol/nambu_pistol_clip_notempty.gr2", 0 },
-	{ "models/weapons/us_garand/us_garand_clip.gr2", NULL, 1 },
+	  "models/weapons/nambu_pistol/nambu_pistol_clip_notempty.gr2",
+	  0, 11, -1 },
+	{ "models/weapons/us_garand/us_garand_clip.gr2", NULL, 1, 10, -1 },
 	{ "models/weapons/m1_carbine/m1_carbine_clip.gr2",
-	  "models/weapons/m1_carbine/m1_carbine_clip_notempty.gr2", 0 },
-	{ NULL, NULL, 0 },
+	  "models/weapons/m1_carbine/m1_carbine_clip_notempty.gr2",
+	  0, 9, 15 },
+	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL, 1, 38, -1 },
 	{ "models/weapons/us_springfieldsniper/us_springfieldsniper_clip.gr2",
-	  NULL, 0 },
-	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL, 1 },
-	{ "models/weapons/jpn_44/jpn_44_clip.gr2", NULL, 1 },
-	{ NULL, NULL, 0 },
+	  NULL, 1, 10, -1 },
+	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL, 1, 38, -1 },
+	{ "models/weapons/jpn_44/jpn_44_clip.gr2", NULL, 1, 53, -1 },
+	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL, 1, 38, -1 },
 	{ "models/weapons/thompson/thompson_drum.gr2",
-	  "models/weapons/thompson/thompson_drum_notempty.gr2", 0 },
+	  "models/weapons/thompson/thompson_drum_notempty.gr2", 0, 23, 35 },
 	{ "models/weapons/thompson/thompson30_clip.gr2",
-	  "models/weapons/thompson/thompson30_clip_notempty.gr2", 0 },
+	  "models/weapons/thompson/thompson30_clip_notempty.gr2",
+	  0, 23, 35 },
 	{ "models/weapons/reising/reising_clip.gr2",
-	  "models/weapons/reising/reising_clip_notempty.gr2", 0 },
+	  "models/weapons/reising/reising_clip_notempty.gr2", 0, 16, 30 },
 	{ "models/weapons/smgtype100/smgtype100_clip.gr2",
-	  "models/weapons/smgtype100/smgtype100_clip_notempty.gr2", 0 },
+	  "models/weapons/smgtype100/smgtype100_clip_notempty.gr2",
+	  0, 17, 30 },
 	{ "models/weapons/us_johnson/us_johnson_clip.gr2",
-	  "models/weapons/us_johnson/us_johnson_clip_notempty.gr2", 0 },
+	  "models/weapons/us_johnson/us_johnson_clip_notempty.gr2",
+	  0, 25, 35 },
 	{ "models/weapons/us_bar/us_bar_clip.gr2",
-	  "models/weapons/us_bar/us_bar_clip_notempty.gr2", 0 },
+	  "models/weapons/us_bar/us_bar_clip_notempty.gr2", 0, 19, 30 },
 	{ "models/weapons/jpn_model96lmg/jpn_model96lmg_clip.gr2",
-	  "models/weapons/jpn_model96lmg/jpn_model96lmg_clip_notempty.gr2", 0 },
-	{ "models/weapons/us_riot/us_riot_shell.gr2", NULL, 1 },
+	  "models/weapons/jpn_model96lmg/jpn_model96lmg_clip_notempty.gr2",
+	  0, 37, 50 },
+	{ "models/weapons/us_riot/us_riot_shell.gr2", NULL, 1, 5, -1 },
 };
+/* Which clip model (0 empty, 1 not-empty/full, -1 none)
+   is in hand at reload age `age` seconds. */
+static int PA_ClipModelAt( int idx, float age, int need,
+		qboolean clipEmpty ) {
+	const paWeaponEntry_t *we = &pa_weapons[idx];
+	float frame = age * 30.0f;
+	if ( idx >= 18 || !pa_clipModels[idx].empty ) return -1;
+	if ( we->reloadKind == PA_RELOAD_SEGMENTED ) {
+		float segStart = we->reloadDur;
+		float segEnd = segStart + we->reloadSeg
+			* ( need > 0 ? need : 1 );
+		/* Riot segments run at rate 1.5: frame in seg time */
+		float rate = idx == 17 ? 1.5f : 1.0f;
+		if ( age < segStart || age >= segEnd ) return -1;
+		frame = ( age - segStart ) * 30.0f * rate;
+		frame -= (int)( frame / ( we->reloadSeg * 30.0f * rate ) )
+			* ( we->reloadSeg * 30.0f * rate );
+		return frame >= pa_clipModels[idx].attachFrame ? 0 : -1;
+	}
+	if ( we->reloadKind == PA_RELOAD_REVOLVER ) {
+		return age >= we->reloadDur ? 0 : -1;
+	}
+	if ( frame < pa_clipModels[idx].attachFrame ) return -1;
+	if ( !clipEmpty && pa_clipModels[idx].notEmpty ) return 1;
+	if ( clipEmpty && pa_clipModels[idx].swapFrame >= 0
+	     && frame >= pa_clipModels[idx].swapFrame
+	     && pa_clipModels[idx].notEmpty ) {
+		return 1;
+	}
+	return 0;
+}
+
+/* ---- bug 24: retail per-gun muzzle flash/smoke ---- */
+static void PA_ParseFireFxFile( const char *hagPath, int depth,
+		paVmCache_t *vm, int *seenDlight ) {
+	char *buf = NULL, *p;
+	if ( depth > 3
+	     || ri.FS_ReadFile( hagPath, (void **)&buf ) == -1
+	     || !buf ) {
+		return;
+	}
+	for ( p = buf; *p; p++ ) {
+		char *q = p;
+		if ( p != buf && p[-1] != '\n' ) continue;
+		while ( *q == ' ' || *q == '\t' ) q++;
+		if ( !Q_strncmp( q, "$include ", 9 ) ) {
+			char inc[MAX_QPATH] = "";
+			sscanf( q + 9, "%s", inc );
+			if ( inc[0] ) {
+				PA_ParseFireFxFile( inc, depth + 1, vm,
+					seenDlight );
+			}
+		} else if ( !Q_strncmp( q, "entry tagdlight tag_barrel", 26 )
+		            && *seenDlight == 1 ) {
+			*seenDlight = 2; /* aim_fire set: stop */
+		} else if ( !Q_strncmp( q, "entry tagdlight tag_barrel", 26 )
+		            && !*seenDlight ) {
+			/* fire + aim_fire duplicate the set; first wins */
+			*seenDlight = 1;
+			sscanf( q + 26, "%f %f %f %f %f",
+				&vm->flashColor[0], &vm->flashColor[1],
+				&vm->flashColor[2], &vm->flashRadius,
+				&vm->flashLife );
+		} else if ( !Q_strncmp( q, "entry tagspawn tag_barrel", 25 )
+		            && *seenDlight == 1 ) {
+			/* one tagspawn block: scan to closing paren */
+			char *open = strchr( q, '(' );
+			char *close = open ? strchr( open, ')' ) : NULL;
+			char block[1024];
+			char model[MAX_QPATH] = "";
+			int count = 1;
+			float alpha = -1, life = -1, col[3] = { -1, -1, -1 };
+			char *t;
+			if ( !open || !close
+			     || close - open > (int)sizeof( block ) - 1 ) {
+				continue;
+			}
+			memcpy( block, open, close - open );
+			block[close - open] = '\0';
+			if ( ( t = strstr( block, "model " ) ) != NULL ) {
+				sscanf( t + 6, "%s", model );
+			}
+			if ( ( t = strstr( block, "count " ) ) != NULL ) {
+				sscanf( t + 6, "%i", &count );
+			}
+			if ( ( t = strstr( block, "alpha " ) ) != NULL ) {
+				sscanf( t + 6, "%f", &alpha );
+			}
+			if ( ( t = strstr( block, "life " ) ) != NULL ) {
+				sscanf( t + 5, "%f", &life );
+			}
+			if ( ( t = strstr( block, "color " ) ) != NULL ) {
+				sscanf( t + 6, "%f %f %f",
+					&col[0], &col[1], &col[2] );
+			}
+			if ( Q_stristr( model, "smoke" ) ) {
+				if ( vm->smokeCount <= 0
+				     || life > vm->smokeLife ) {
+					vm->smokeCount = count;
+					if ( life > 0 ) vm->smokeLife = life;
+					if ( alpha >= 0 ) {
+						vm->smokeAlpha = alpha;
+					}
+					if ( col[0] >= 0 ) {
+						memcpy( vm->smokeColor, col,
+							sizeof( col ) );
+					}
+				}
+			} else if ( model[0] ) {
+				vm->flashCount += count;
+				if ( life > 0
+				     && life < vm->flashLife ) {
+					/* sprite life, not dlight */
+				}
+			}
+		}
+	}
+	ri.FS_FreeFile( buf );
+}
+static void PA_ParseFireFx( int idx, paVmCache_t *vm ) {
+	char hagPath[MAX_QPATH];
+	int seen = 0;
+	VectorSet( vm->flashColor, 0.65f, 0.6f, 0.45f );
+	vm->flashRadius = 150.0f;
+	vm->flashLife = 0.11f;
+	vm->flashCount = 0;
+	vm->smokeCount = 0;
+	vm->smokeLife = 0.3f;
+	vm->smokeAlpha = 0.2f;
+	VectorSet( vm->smokeColor, 0.5f, 0.5f, 0.5f );
+	Com_sprintf( hagPath, sizeof( hagPath ),
+		"models/weapons/%s", pa_weapons[idx].hag );
+	PA_ParseFireFxFile( hagPath, 0, vm, &seen );
+	ri.Printf( PRINT_ALL,
+		"PA_FireFx[%i] %s dlight %.2f %.2f %.2f r%.0f life%.2f "
+		"flashSprites %i smoke x%i life%.2f alpha%.2f\n",
+		idx, pa_weapons[idx].hag,
+		vm->flashColor[0], vm->flashColor[1],
+		vm->flashColor[2], vm->flashRadius, vm->flashLife,
+		vm->flashCount, vm->smokeCount, vm->smokeLife,
+		vm->smokeAlpha );
+}
+
+/* World-space muzzle smoke pool (TP guns, MG, mortar):
+   FP smoke stays in the viewmodel pool. */
+#define PA_SMOKE_POOL 128
+static struct {
+	vec3_t pos, vel;
+	float born, life, alpha, size;
+	float color[3];
+} pa_smokePool[PA_SMOKE_POOL];
+static int pa_smokeNext;
+static void PA_SpawnMuzzleSmoke( const vec3_t pos,
+		const vec3_t vel, float life, float alpha,
+		float size, const float color[3] ) {
+	int i = pa_smokeNext;
+	pa_smokeNext = ( pa_smokeNext + 1 ) % PA_SMOKE_POOL;
+	VectorCopy( pos, pa_smokePool[i].pos );
+	VectorCopy( vel, pa_smokePool[i].vel );
+	pa_smokePool[i].born = ri.Milliseconds() * 0.001f;
+	pa_smokePool[i].life = life;
+	pa_smokePool[i].alpha = alpha;
+	pa_smokePool[i].size = size;
+	pa_smokePool[i].color[0] = color[0];
+	pa_smokePool[i].color[1] = color[1];
+	pa_smokePool[i].color[2] = color[2];
+}
+static void PA_SmokeFrame( void ) {
+	static srfTriangles_t *surf;
+	static shader_t *shader;
+	float nowS = ri.Milliseconds() * 0.001f;
+	int i, q, ch;
+	if ( !surf ) {
+		image_t *img = PA_FindTex(
+			"textures/vfx/environmental/alphas/"
+			"dust_smoke_dyn02.dds" );
+		surf = PA_AmbNewSurf( 4, 6 );
+		surf->indexes[0] = 0; surf->indexes[1] = 1;
+		surf->indexes[2] = 2; surf->indexes[3] = 0;
+		surf->indexes[4] = 2; surf->indexes[5] = 3;
+		shader = img
+			? R_PA_CreateMaterialShader( "<pa_smoke>",
+				img, NULL, NULL, qtrue, qfalse,
+				qtrue, 3, 0.0f, 0.0f, 0.0f, 0.0f,
+				qfalse )
+			: pa_flatShader;
+	}
+	for ( i = 0; i < PA_SMOKE_POOL; i++ ) {
+		float age = nowS - pa_smokePool[i].born;
+		vec3_t pos;
+		float size, a;
+		if ( pa_smokePool[i].life <= 0 || age < 0
+		     || age > pa_smokePool[i].life ) {
+			continue;
+		}
+		for ( ch = 0; ch < 3; ch++ ) {
+			pos[ch] = pa_smokePool[i].pos[ch]
+				+ pa_smokePool[i].vel[ch] * age;
+		}
+		pos[2] += 12.0f * age;
+		size = pa_smokePool[i].size + age * 14.0f;
+		a = pa_smokePool[i].alpha
+			* ( 1.0f - age / pa_smokePool[i].life );
+		for ( q = 0; q < 4; q++ ) {
+			drawVert_t *dv = &surf->verts[q];
+			float sx = ( q & 1 ) ? 1.0f : -1.0f;
+			float sy = ( q & 2 ) ? 1.0f : -1.0f;
+			for ( ch = 0; ch < 3; ch++ ) {
+				dv->xyz[ch] = pos[ch]
+					+ tr.refdef.viewaxis[1][ch]
+						* sx * size
+					+ tr.refdef.viewaxis[2][ch]
+						* sy * size;
+				dv->normal[ch] =
+					tr.refdef.viewaxis[0][ch];
+				dv->color[ch] = (byte)(
+					pa_smokePool[i].color[ch]
+					* 400.0f > 255.0f ? 255.0f
+					: pa_smokePool[i].color[ch]
+						* 400.0f );
+			}
+			dv->st[0] = ( q & 1 ) ? 1.0f : 0.0f;
+			dv->st[1] = ( q & 2 ) ? 1.0f : 0.0f;
+			dv->color[3] = (byte)( a * 255.0f );
+		}
+		VectorCopy( pos, surf->localOrigin );
+		R_AddDrawSurf( (surfaceType_t *)surf, shader, 0 );
+	}
+}
 static paVmCache_t *PA_VmLoad( int idx ) {
 	paVmCache_t *vm = &pa_vmCache[idx];
 	const paGr2Model_t *model, *arms;
@@ -8005,6 +8897,7 @@ static paVmCache_t *PA_VmLoad( int idx ) {
 		vm->failed = qtrue;
 		return NULL;
 	}
+	PA_ParseFireFx( idx, vm );
 	arms = PA_Gr2_LoadModel( pa_weapons[idx].armsIdle );
 	if ( arms && !arms->failed ) {
 		for ( bi = 0; bi < arms->numBones; bi++ ) {
@@ -8977,14 +9870,15 @@ static void PA_ViewModelFrame( void ) {
 	if ( pa_vmReloadDurCur > 0 && pa_vmReloadIdx == idx
 	     && ( vm->numClipSurfs || vm->numClipSurfsNE ) ) {
 		float reloadAge = now * 0.001f - pa_vmReloadT;
-		float frac = pa_vmReloadDurCur > 0
-			? reloadAge / pa_vmReloadDurCur : 0.0f;
-		if ( frac > 0.08f && frac < 0.92f ) {
+		int clipWhich = PA_ClipModelAt( idx, reloadAge,
+			pa_vmReloadNeedCur,
+			pa_vmReloadEmptyCur ? qtrue : qfalse );
+		if ( clipWhich >= 0 ) {
 			paAmbSurf_t *clipSurfs = vm->clipSurfs;
 			int numClip = vm->numClipSurfs;
 			vec3_t clipOrigin, clipAxis[3];
 			int a3, si3;
-			if ( !pa_vmReloadEmptyCur && vm->numClipSurfsNE ) {
+			if ( clipWhich == 1 && vm->numClipSurfsNE ) {
 				clipSurfs = vm->clipSurfsNE;
 				numClip = vm->numClipSurfsNE;
 			}
@@ -9072,7 +9966,7 @@ static void PA_ViewModelFrame( void ) {
 	   size from authored viewkick magnitude.  r_pa_muzzleflash 0
 	   disables. */
 	{
-		static srfTriangles_t *flashSurf;
+		static srfTriangles_t *pa_mgFlashSurf;
 		static shader_t *flashShader;
 		static cvar_t *r_pa_muzzleflash;
 		if ( !r_pa_muzzleflash ) {
@@ -9082,20 +9976,28 @@ static void PA_ViewModelFrame( void ) {
 		     && fireAge < 0.06f && pa_vm_kick_mag->value > 0.0f ) {
 			vec3_t tip, rel;
 			float cf, cr, cu;
-			float size = ( 3.0f + pa_vm_kick_mag->value * 1.6f )
+			/* retail tagdlight radius + flash sprite
+			   count scale the quad (Riot/Nambu r250,
+			   Johnson/Springfield many sprites) */
+			float size = ( 1.5f
+				+ vm->flashRadius * 0.008f
+				+ ( vm->flashCount > 0
+					? sqrtf( (float)vm->flashCount )
+						* 0.45f : 0.6f )
+				+ pa_vm_kick_mag->value * 0.5f )
 			             * ( 1.0f - fireAge / 0.06f * 0.5f );
 			int q, ch;
-			if ( !flashSurf ) {
+			if ( !pa_mgFlashSurf ) {
 				image_t *img = PA_FindTex(
 					"textures/vfx/weapons/muzzle_hotpoint.dds" );
-				flashSurf = PA_AmbNewSurf( 8, 12 );
+				pa_mgFlashSurf = PA_AmbNewSurf( 8, 12 );
 				for ( q = 0; q < 2; q++ ) {
-					flashSurf->indexes[q*6+0] = q*4+0;
-					flashSurf->indexes[q*6+1] = q*4+1;
-					flashSurf->indexes[q*6+2] = q*4+2;
-					flashSurf->indexes[q*6+3] = q*4+0;
-					flashSurf->indexes[q*6+4] = q*4+2;
-					flashSurf->indexes[q*6+5] = q*4+3;
+					pa_mgFlashSurf->indexes[q*6+0] = q*4+0;
+					pa_mgFlashSurf->indexes[q*6+1] = q*4+1;
+					pa_mgFlashSurf->indexes[q*6+2] = q*4+2;
+					pa_mgFlashSurf->indexes[q*6+3] = q*4+0;
+					pa_mgFlashSurf->indexes[q*6+4] = q*4+2;
+					pa_mgFlashSurf->indexes[q*6+5] = q*4+3;
 				}
 				flashShader = img
 					? R_PA_CreateMaterialShader( "<pa_muzzleflash>",
@@ -9126,7 +10028,7 @@ static void PA_ViewModelFrame( void ) {
 					+ right[ch] * cr + up[ch] * cu;
 			}
 			for ( q = 0; q < 8; q++ ) {
-				drawVert_t *dv = &flashSurf->verts[q];
+				drawVert_t *dv = &pa_mgFlashSurf->verts[q];
 				float sx = ( q & 1 ) ? 1.0f : -1.0f;
 				float sy = ( q & 2 ) ? 1.0f : -1.0f;
 				/* quad 0 in right/up, quad 1 in fwd/up */
@@ -9140,11 +10042,20 @@ static void PA_ViewModelFrame( void ) {
 				}
 				dv->st[0] = ( q & 1 ) ? 1.0f : 0.0f;
 				dv->st[1] = ( q & 2 ) ? 1.0f : 0.0f;
+				dv->color[0] = (byte)( vm->flashColor[0]
+					* 392.0f > 255.0f ? 255.0f
+					: vm->flashColor[0] * 392.0f );
+				dv->color[1] = (byte)( vm->flashColor[1]
+					* 392.0f > 255.0f ? 255.0f
+					: vm->flashColor[1] * 392.0f );
+				dv->color[2] = (byte)( vm->flashColor[2]
+					* 392.0f > 255.0f ? 255.0f
+					: vm->flashColor[2] * 392.0f );
 				dv->color[3] = (byte)( 255.0f
 					* ( 1.0f - fireAge / 0.06f ) );
 			}
-			VectorCopy( tip, flashSurf->localOrigin );
-			R_AddDrawSurf( (surfaceType_t *)flashSurf,
+			VectorCopy( tip, pa_mgFlashSurf->localOrigin );
+			R_AddDrawSurf( (surfaceType_t *)pa_mgFlashSurf,
 				flashShader, 0 );
 		}
 	}
@@ -9157,7 +10068,7 @@ static void PA_ViewModelFrame( void ) {
 	   authored alpha ~0.2) drifting up/forward. */
 	{
 		static struct { vec3_t pos, vel; float born, life;
-			int kind; } fx[64];
+			float alpha; int kind; } fx[64];
 		static int fxNext;
 		static float fxKickSeen = -1.0f;
 		static srfTriangles_t *fxSurf;
@@ -9188,16 +10099,33 @@ static void PA_ViewModelFrame( void ) {
 			fx[fxNext].life = 1.2f;
 			fx[fxNext].kind = 0;
 			fxNext = ( fxNext + 1 ) & 63;
-			/* muzzle smoke */
-			VectorCopy( mp, fx[fxNext].pos );
-			for ( ch = 0; ch < 3; ch++ ) {
-				fx[fxNext].vel[ch] = fwd[ch] * 35.0f
-					+ up[ch] * 18.0f;
+			/* muzzle smoke: authored count/life/alpha
+			   (Garand x1 0.3s a.198, Springfield x3
+			   0.5s a.6, Riot x4 1s a.4) */
+			{
+				int nSmoke = vm->smokeCount > 0
+					? vm->smokeCount : 1;
+				int ns;
+				if ( nSmoke > 4 ) nSmoke = 4;
+				for ( ns = 0; ns < nSmoke; ns++ ) {
+					VectorCopy( mp, fx[fxNext].pos );
+					for ( ch = 0; ch < 3; ch++ ) {
+						fx[fxNext].vel[ch] =
+							fwd[ch] * ( 25.0f
+								+ ns * 12.0f )
+							+ up[ch] * ( 14.0f
+								+ ns * 6.0f )
+							+ right[ch]
+								* ( ns - 1 )
+								* 7.0f;
+					}
+					fx[fxNext].born = nowS;
+					fx[fxNext].life = vm->smokeLife;
+					fx[fxNext].alpha = vm->smokeAlpha;
+					fx[fxNext].kind = 1;
+					fxNext = ( fxNext + 1 ) & 63;
+				}
 			}
-			fx[fxNext].born = nowS;
-			fx[fxNext].life = 0.45f;
-			fx[fxNext].kind = 1;
-			fxNext = ( fxNext + 1 ) & 63;
 		}
 		if ( !fxSurf ) {
 			image_t *img = PA_FindTex(
@@ -9255,7 +10183,7 @@ static void PA_ViewModelFrame( void ) {
 					dv->color[2] = 60;
 					dv->color[3] = 255;
 				} else {
-					float a = 0.35f
+					float a = ( fx[fi].alpha > 0 ? fx[fi].alpha : 0.35f )
 						* ( 1.0f - age / fx[fi].life );
 					dv->color[0] = dv->color[1]
 						= dv->color[2] = 200;
@@ -9743,6 +10671,7 @@ typedef struct {
 	int airSinceMs;
 	qboolean wasReloading, wasAimCharge, wasBashing;
 	int bashSinceMs;
+	int lastFlashMs;
 	int reloadSinceMs, reloadWeapon, reloadNeed;
 	qboolean reloadEmpty;
 	int aimSinceMs;
@@ -9812,6 +10741,8 @@ static paAmbSurf_t pa_tpPool[PA_TP_POOL][PA_VM_MAX_SURFS];
 static int pa_tpPoolWeapon[PA_TP_POOL];
 static qboolean pa_tpPoolInit;
 static int pa_bodyGunBone[2] = { -2, -2 };
+static paAmbSurf_t pa_clipPool[PA_TP_POOL][8];
+static int pa_clipPoolWeapon[PA_TP_POOL];
 static cvar_t *r_pa_tpweapon;
 
 static const char *pa_bodyParts[2][3] = {
@@ -10976,18 +11907,124 @@ static void PA_PlayerBodiesFrame( void ) {
 				pa_tpPoolWeapon[tpSlot] = widx;
 			}
 		}
+
+		/* TP muzzle flash + smoke (bug 24): retail
+		   tagspawn/tagdlight per gun; was FP-only.
+		   Firing bit is continuous, so re-flash at
+		   ~90ms cadence while it holds. */
+		if ( !dead && firing && haveGun && !onMg ) {
+			paVmCache_t *vm = PA_VmLoad( widx );
+			if ( vm && now - es->lastFlashMs >= 90 ) {
+				static srfTriangles_t *tpFlash[16];
+				static shader_t *tpFlashShader;
+				vec3_t tip, vel;
+				int slot = tpSlot & 15, q, ch;
+				es->lastFlashMs = now;
+				for ( ch = 0; ch < 3; ch++ ) {
+					tip[ch] = gunOrigin[ch]
+						+ gunAxis[2][ch]
+							* vm->muzzle[0]
+						+ gunAxis[0][ch]
+							* vm->muzzle[1]
+						+ gunAxis[1][ch]
+							* vm->muzzle[2];
+					vel[ch] = gunAxis[2][ch] * 35.0f;
+				}
+				vel[2] += 18.0f;
+				{
+					int ns, nSmoke = vm->smokeCount > 0
+						? vm->smokeCount : 1;
+					if ( nSmoke > 3 ) nSmoke = 3;
+					for ( ns = 0; ns < nSmoke; ns++ ) {
+						PA_SpawnMuzzleSmoke( tip,
+							vel, vm->smokeLife,
+							vm->smokeAlpha, 2.0f,
+							vm->smokeColor );
+					}
+				}
+				if ( !tpFlash[slot] ) {
+					image_t *img = PA_FindTex(
+						"textures/vfx/weapons/"
+						"muzzle_hotpoint.dds" );
+					tpFlash[slot] = PA_AmbNewSurf( 4, 6 );
+					tpFlash[slot]->indexes[0] = 0;
+					tpFlash[slot]->indexes[1] = 1;
+					tpFlash[slot]->indexes[2] = 2;
+					tpFlash[slot]->indexes[3] = 0;
+					tpFlash[slot]->indexes[4] = 2;
+					tpFlash[slot]->indexes[5] = 3;
+					if ( !tpFlashShader ) {
+						tpFlashShader = img
+							? R_PA_CreateMaterialShader(
+								"<pa_tpflash>",
+								img, NULL, NULL,
+								qtrue, qfalse,
+								qtrue, 3, 0.0f,
+								0.0f, 0.0f, 0.0f,
+								qfalse )
+							: pa_flatShader;
+					}
+				}
+				{
+					float size = 1.5f
+						+ vm->flashRadius * 0.008f
+						+ ( vm->flashCount > 0
+							? sqrtf( (float)
+								vm->flashCount )
+								* 0.45f
+							: 0.6f );
+					for ( q = 0; q < 4; q++ ) {
+						drawVert_t *dv =
+							&tpFlash[slot]->verts[q];
+						float sx = ( q & 1 )
+							? 1.0f : -1.0f;
+						float sy = ( q & 2 )
+							? 1.0f : -1.0f;
+						for ( ch = 0; ch < 3; ch++ ) {
+							dv->xyz[ch] = tip[ch]
+								+ tr.refdef.viewaxis[1][ch]
+									* sx * size
+								+ tr.refdef.viewaxis[2][ch]
+									* sy * size;
+							dv->normal[ch] =
+								tr.refdef.viewaxis[0][ch];
+							dv->color[ch] = (byte)(
+								vm->flashColor[ch]
+								* 392.0f > 255.0f
+								? 255.0f
+								: vm->flashColor[ch]
+									* 392.0f );
+						}
+						dv->st[0] = ( q & 1 )
+							? 1.0f : 0.0f;
+						dv->st[1] = ( q & 2 )
+							? 1.0f : 0.0f;
+						dv->color[3] = 230;
+					}
+					VectorCopy( tip,
+						tpFlash[slot]->localOrigin );
+					R_AddDrawSurf(
+						(surfaceType_t *)tpFlash[slot],
+						tpFlashShader, 0 );
+				}
+			}
+		}
 		/* TP reload clip at JO_prop/JO_gun (attachmodel) */
 		if ( !dead && reloading && haveGun && !onMg
 		     && tpSlot < PA_TP_POOL ) {
 			paVmCache_t *vm = PA_VmLoad( widx );
-			if ( vm && ( vm->numClipSurfs
-			             || vm->numClipSurfsNE ) ) {
+			int clipWhich = PA_ClipModelAt( widx,
+				( now - es->reloadSinceMs ) * 0.001f,
+				es->reloadNeed, reloadEmpty );
+			if ( vm && clipWhich >= 0
+			     && ( vm->numClipSurfs
+			          || vm->numClipSurfsNE ) ) {
 				paAmbSurf_t *clipSurfs = vm->clipSurfs;
 				int numClip = vm->numClipSurfs;
 				vec3_t clipOrigin, clipAxis[3];
 				qboolean clipOk = qfalse;
 				int wsi;
-				if ( !reloadEmpty && vm->numClipSurfsNE ) {
+				if ( clipWhich == 1 && vm->numClipSurfsNE ) {
 					clipSurfs = vm->clipSurfsNE;
 					numClip = vm->numClipSurfsNE;
 				}
@@ -11047,17 +12084,15 @@ static void PA_PlayerBodiesFrame( void ) {
 					}
 				}
 				if ( clipOk ) {
-					static paAmbSurf_t clipPool[PA_TP_POOL][8];
-					static int clipPoolWeapon[PA_TP_POOL];
 					if ( numClip > 8 ) numClip = 8;
 					for ( wsi = 0; wsi < numClip;
 					      wsi++ ) {
 						paAmbSurf_t *src =
 							&clipSurfs[wsi];
 						paAmbSurf_t *as =
-							&clipPool[tpSlot][wsi];
+							&pa_clipPool[tpSlot][wsi];
 						int wv;
-						if ( clipPoolWeapon[tpSlot]
+						if ( pa_clipPoolWeapon[tpSlot]
 						     != widx + 1
 						     || !as->surf
 						     || as->surf->numVerts
@@ -11134,7 +12169,7 @@ static void PA_PlayerBodiesFrame( void ) {
 							(surfaceType_t *)as->surf,
 							as->shader, 0 );
 					}
-					clipPoolWeapon[tpSlot] = widx + 1;
+					pa_clipPoolWeapon[tpSlot] = widx + 1;
 				}
 			}
 		}
@@ -11153,13 +12188,17 @@ static void PA_PlayerBodiesFrame( void ) {
    (pa_mg_* bridge from fgame).  The baked .wld instance
    still draws the rest pose underneath -- known double
    draw until bake suppression lands. */
+static char pa_mgCachedTurret[MAX_QPATH];
+static paAmbSurf_t pa_mgSurfs[PA_VM_MAX_SURFS];
+static int pa_mgNumSurfs;
+static srfTriangles_t *pa_mgFlashSurf;
 static void PA_MgTurretFrame( void ) {
 	static cvar_t *mgYaw, *mgPitch, *mgX, *mgY, *mgZ;
-	static cvar_t *mgFiring, *mgTurret;
-	static char cachedTurret[MAX_QPATH];
-	static paAmbSurf_t surfs[PA_VM_MAX_SURFS];
-	static int numSurfs;
-	static srfTriangles_t *flashSurf;
+	static cvar_t *mgFiring, *mgTurret, *mgKind, *mgShow;
+	static const paGr2Model_t *turretModel;
+	static float bindMats[1024 * 12];
+	static float boundsMin[3], boundsMax[3];
+	static int lastSmokeMs;
 	vec3_t origin, fwd, left;
 	float yaw, pitch, cy, sy, cp, sp, recoil;
 	int si, v, ch;
@@ -11171,33 +12210,49 @@ static void PA_MgTurretFrame( void ) {
 		mgZ = ri.Cvar_Get( "pa_mg_z", "0", 0 );
 		mgFiring = ri.Cvar_Get( "pa_mg_firing", "0", 0 );
 		mgTurret = ri.Cvar_Get( "pa_mg_turret", "", 0 );
+		mgKind = ri.Cvar_Get( "pa_mg_kind", "0", 0 );
+		mgShow = ri.Cvar_Get( "pa_mg_show", "0", 0 );
 		if ( !pa_mg_on ) {
 			pa_mg_on = ri.Cvar_Get( "pa_mg_on", "0", 0 );
 		}
 	}
-	if ( !pa_mg_on->integer || !R_PA_WorldActive()
-	     || !mgTurret->string[0] ) {
+	if ( ( !pa_mg_on->integer && !mgShow->integer )
+	     || !R_PA_WorldActive() || !mgTurret->string[0] ) {
 		return;
 	}
-	if ( Q_stricmp( cachedTurret, mgTurret->string ) ) {
+	if ( Q_stricmp( pa_mgCachedTurret, mgTurret->string ) ) {
 		char gr2[MAX_QPATH];
 		const paGr2Model_t *model = NULL;
-		Q_strncpyz( cachedTurret, mgTurret->string,
-		            sizeof( cachedTurret ) );
-		numSurfs = 0;
-		if ( PA_HagGr2Path( cachedTurret, gr2,
+		Q_strncpyz( pa_mgCachedTurret, mgTurret->string,
+		            sizeof( pa_mgCachedTurret ) );
+		pa_mgNumSurfs = 0;
+		turretModel = NULL;
+		if ( PA_HagGr2Path( pa_mgCachedTurret, gr2,
 		                    sizeof( gr2 ) ) ) {
 			model = PA_Gr2_LoadModel( gr2 );
 		}
 		if ( model && !model->failed ) {
-			numSurfs = PA_AmbBuildModel( model, surfs,
+			pa_mgNumSurfs = PA_AmbBuildModel( model, pa_mgSurfs,
 			                             PA_VM_MAX_SURFS );
+			turretModel = model;
+			memcpy( boundsMin, model->mins,
+				sizeof( boundsMin ) );
+			memcpy( boundsMax, model->maxs,
+				sizeof( boundsMax ) );
+			if ( model->numBones <= 1024 ) {
+				PA_Gr2_ComputeBoneMatrices( model,
+					NULL, 0, qfalse, bindMats );
+			}
 		}
 		ri.Printf( PRINT_ALL,
-			"PA_MG: turret %s gr2 %s surfs %i\n",
-			cachedTurret, gr2, numSurfs );
+			"PA_MG: turret %s gr2 %s surfs %i bones %i "
+			"bounds (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n",
+			pa_mgCachedTurret, gr2, pa_mgNumSurfs,
+			model ? model->numBones : 0,
+			boundsMin[0], boundsMin[1], boundsMin[2],
+			boundsMax[0], boundsMax[1], boundsMax[2] );
 	}
-	if ( !numSurfs ) return;
+	if ( !pa_mgNumSurfs ) return;
 	yaw = mgYaw->value * (float)M_PI / 180.0f;
 	pitch = mgPitch->value * (float)M_PI / 180.0f;
 	cy = cosf( yaw ); sy = sinf( yaw );
@@ -11208,22 +12263,42 @@ static void PA_MgTurretFrame( void ) {
 	recoil = mgFiring->integer
 		? 1.2f + 0.8f * sinf( ri.Milliseconds() * 0.09f )
 		: 0.0f;
-	/* Turret meshes are skinned (pitch bone); raw bind
-	   verts draw as slabs, and the baked .wld instance
-	   already shows the rest pose -- draw only the muzzle
-	   flash at the aimed barrel tip until skinned turret
-	   posing lands. */
-	for ( si = 0; si < 0 && si < numSurfs; si++ ) {
-		paAmbSurf_t *as = &surfs[si];
+	/* Dynamic turret mesh (bug 22): bind-pose skinned
+	   verts yawed/pitched about the trunnion so the gun
+	   visibly manoeuvres with aim.  The baked .wld
+	   instance still shows rest pose underneath (known
+	   double-draw); the aimed copy is the one that
+	   tracks.  Mortar (kind 1) tube pitches steep. */
+	{
+		float pivotZ = boundsMax[2] * 0.55f;
+		if ( pivotZ < 8.0f ) pivotZ = 8.0f;
+		if ( pivotZ > 48.0f ) pivotZ = 48.0f;
+	for ( si = 0; si < pa_mgNumSurfs; si++ ) {
+		paAmbSurf_t *as = &pa_mgSurfs[si];
 		for ( v = 0; v < as->surf->numVerts; v++ ) {
-			const float *lp = &as->srcPos[v * 3];
-			const float *ln = &as->srcNrm[v * 3];
+			float posedPos[3], posedNrm[3];
+			const float *lp = posedPos;
+			const float *ln = posedNrm;
 			drawVert_t *dv = &as->surf->verts[v];
-			float px = lp[0] - recoil, pz = lp[2] - 40.0f;
-			float rx = px * cp + pz * sp;
-			float rz = 40.0f - px * sp + pz * cp;
-			float nx = ln[0] * cp + ln[2] * sp;
-			float nz = -ln[0] * sp + ln[2] * cp;
+			float px, pz, rx, rz, nx, nz;
+			if ( as->skinMesh && turretModel
+			     && turretModel->numBones <= 1024 ) {
+				PA_Gr2_SkinVertex( as->skinMesh,
+					as->skinVert[v], bindMats,
+					&as->srcPos[v * 3],
+					&as->srcNrm[v * 3],
+					posedPos, posedNrm );
+			} else {
+				memcpy( posedPos, &as->srcPos[v * 3],
+					sizeof( posedPos ) );
+				memcpy( posedNrm, &as->srcNrm[v * 3],
+					sizeof( posedNrm ) );
+			}
+			px = lp[0] - recoil; pz = lp[2] - pivotZ;
+			rx = px * cp + pz * sp;
+			rz = pivotZ - px * sp + pz * cp;
+			nx = ln[0] * cp + ln[2] * sp;
+			nz = -ln[0] * sp + ln[2] * cp;
 			for ( ch = 0; ch < 3; ch++ ) {
 				dv->xyz[ch] = origin[ch]
 					+ fwd[ch] * rx + left[ch] * lp[1];
@@ -11248,21 +12323,27 @@ static void PA_MgTurretFrame( void ) {
 		R_AddDrawSurf( (surfaceType_t *)as->surf,
 		               as->shader, 0 );
 	}
+	}
 	if ( mgFiring->integer ) {
 		/* muzzle flash at barrel tip */
 		vec3_t tip, right, up;
-		float px = 58.0f - recoil, pz = 8.0f;
-		float rx = px * cp + pz * sp;
-		float rz = 48.0f - px * sp + pz * cp;
+		float pivotZ = boundsMax[2] * 0.55f;
+		float px = boundsMax[0] - recoil;
+		float pz = boundsMax[2] * 0.8f - pivotZ;
+		float rx, rz;
+		if ( pivotZ < 8.0f ) pivotZ = 8.0f;
+		if ( pivotZ > 48.0f ) pivotZ = 48.0f;
+		rx = px * cp + pz * sp;
+		rz = pivotZ - px * sp + pz * cp;
 		int q;
-		if ( !flashSurf ) {
-			flashSurf = PA_AmbNewSurf( 4, 6 );
-			flashSurf->indexes[0] = 0;
-			flashSurf->indexes[1] = 1;
-			flashSurf->indexes[2] = 2;
-			flashSurf->indexes[3] = 0;
-			flashSurf->indexes[4] = 2;
-			flashSurf->indexes[5] = 3;
+		if ( !pa_mgFlashSurf ) {
+			pa_mgFlashSurf = PA_AmbNewSurf( 4, 6 );
+			pa_mgFlashSurf->indexes[0] = 0;
+			pa_mgFlashSurf->indexes[1] = 1;
+			pa_mgFlashSurf->indexes[2] = 2;
+			pa_mgFlashSurf->indexes[3] = 0;
+			pa_mgFlashSurf->indexes[4] = 2;
+			pa_mgFlashSurf->indexes[5] = 3;
 		}
 		VectorCopy( origin, tip );
 		VectorMA( tip, rx, fwd, tip );
@@ -11270,7 +12351,7 @@ static void PA_MgTurretFrame( void ) {
 		VectorCopy( tr.refdef.viewaxis[1], right );
 		VectorCopy( tr.refdef.viewaxis[2], up );
 		for ( q = 0; q < 4; q++ ) {
-			drawVert_t *dv = &flashSurf->verts[q];
+			drawVert_t *dv = &pa_mgFlashSurf->verts[q];
 			float sx = ( q & 1 ) ? 1.0f : -1.0f;
 			float sy2 = ( q & 2 ) ? 1.0f : -1.0f;
 			for ( ch = 0; ch < 3; ch++ ) {
@@ -11285,10 +12366,83 @@ static void PA_MgTurretFrame( void ) {
 			dv->color[0] = 255; dv->color[1] = 190;
 			dv->color[2] = 80; dv->color[3] = 220;
 		}
-		VectorCopy( tip, flashSurf->localOrigin );
-		R_AddDrawSurf( (surfaceType_t *)flashSurf,
+		VectorCopy( tip, pa_mgFlashSurf->localOrigin );
+		R_AddDrawSurf( (surfaceType_t *)pa_mgFlashSurf,
 		               pa_flatShader, 0 );
+		/* MG/mortar muzzle smoke (retail tagspawn:
+		   mortar smoke_dyn_02 x7 + core; MG smoke) */
+		if ( ri.Milliseconds() - lastSmokeMs >= 90 ) {
+			vec3_t vel;
+			float col[3] = { 0.5f, 0.5f, 0.5f };
+			int ns, nSmoke = mgKind->integer >= 1
+				? 5 : 2;
+			lastSmokeMs = ri.Milliseconds();
+			VectorSet( vel, fwd[0] * 40.0f,
+				fwd[1] * 40.0f, 25.0f );
+			for ( ns = 0; ns < nSmoke; ns++ ) {
+				PA_SpawnMuzzleSmoke( tip, vel,
+					mgKind->integer >= 1
+						? 0.8f : 0.4f,
+					0.35f, 3.0f, col );
+			}
+		}
 	}
+}
+
+/* Viewmodel/body/tp/clip/explosive/MG surf caches are also
+   hunk-allocated and init-gated, so they dangle the same way
+   across a map change: shell return flushed the hunk, then
+   the next match wrote body verts through stale pool surfs
+   and crashed.  Drop every cached surf on each world load;
+   PA_PreloadDynamic rebuilds bodies/viewmodels on the new
+   hunk (Gr2 model cache is retained, so this is surf-only).
+   Pool clones share srcPos/srcNrm with their template/vm
+   owner, so only owners free; pools are just cleared. */
+static void PA_FreeAmbSurfSrc( paAmbSurf_t *surfs, int num ) {
+	int i;
+	for ( i = 0; i < num; i++ ) {
+		if ( surfs[i].srcPos ) ri.Free( surfs[i].srcPos );
+		if ( surfs[i].srcNrm ) ri.Free( surfs[i].srcNrm );
+		if ( surfs[i].skinVert ) ri.Free( surfs[i].skinVert );
+	}
+}
+static void PA_DynamicStateReset( void ) {
+	int i, t;
+	for ( i = 0; i < PA_NUM_WEAPONS; i++ ) {
+		paVmCache_t *vm = &pa_vmCache[i];
+		PA_FreeAmbSurfSrc( vm->surfs, vm->numSurfs );
+		PA_FreeAmbSurfSrc( vm->armSurfs, vm->numArmSurfs );
+		PA_FreeAmbSurfSrc( vm->animArmSurfs, vm->numAnimArmSurfs );
+		PA_FreeAmbSurfSrc( vm->clipSurfs, vm->numClipSurfs );
+		PA_FreeAmbSurfSrc( vm->clipSurfsNE, vm->numClipSurfsNE );
+	}
+	memset( pa_vmCache, 0, sizeof( pa_vmCache ) );
+	pa_vmCur = -1;
+	pa_vmDrawIdx = -1;
+	pa_vmSwitchFrom = -1;
+	pa_vmKickIdx = pa_vmReloadIdx = -1;
+	pa_vmChargeIdx = pa_vmBashIdx = -1;
+	pa_vmSunVisValid = qfalse;
+	for ( t = 0; t < 2; t++ ) {
+		PA_FreeAmbSurfSrc( pa_bodyTeam[t].tmpl,
+			pa_bodyTeam[t].numSurfs );
+	}
+	memset( pa_bodyTeam, 0, sizeof( pa_bodyTeam ) );
+	memset( pa_bodyPool, 0, sizeof( pa_bodyPool ) );
+	pa_bodyPoolInit[0] = pa_bodyPoolInit[1] = qfalse;
+	memset( pa_tpPool, 0, sizeof( pa_tpPool ) );
+	for ( i = 0; i < PA_TP_POOL; i++ ) pa_tpPoolWeapon[i] = -1;
+	pa_tpPoolInit = qfalse;
+	memset( pa_clipPool, 0, sizeof( pa_clipPool ) );
+	memset( pa_clipPoolWeapon, 0, sizeof( pa_clipPoolWeapon ) );
+	memset( pa_pgPool, 0, sizeof( pa_pgPool ) );
+	for ( i = 0; i < PA_PG_POOL; i++ ) pa_pgPoolWeapon[i] = -1;
+	pa_pgPoolInit = qfalse;
+	PA_FreeAmbSurfSrc( pa_mgSurfs, pa_mgNumSurfs );
+	memset( pa_mgSurfs, 0, sizeof( pa_mgSurfs ) );
+	pa_mgNumSurfs = 0;
+	pa_mgCachedTurret[0] = '\0';
+	pa_mgFlashSurf = NULL;
 }
 
 /* Preload dynamic models at map load instead of hitching on

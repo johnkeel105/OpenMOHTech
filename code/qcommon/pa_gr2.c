@@ -1313,8 +1313,27 @@ static int PA_ParseXMats( const char *xml, paXMat_t *xmats, int max,
 				if ( stageId[i] == 3 ) diffuseStage = i;
 		}
 		if ( diffuseStage < 0 ) {
+			/* Prefer stage 3 (authored diffuse slot in
+			   bump/billboard templates), else lowest
+			   stage that is not a normal/env/LUT map.
+			   Old lowest-stage pick chose the palm
+			   card's _nm stage, diffuse was then cleared
+			   as a normal map and the fronds baked flat
+			   opaque boxes (v.09 palm tops). */
 			int best = 99;
 			for ( i = 0; i < nStages; i++ ) {
+				const char *tex = stageTex[i];
+				if ( !tex[0] || strstr( tex, "_nm" ) ||
+				     strstr( tex, "/nm/" ) ||
+				     Q_stristr( tex, "cubemap" ) ||
+				     Q_stristr( tex, "fresnel" ) ||
+				     Q_stristr( tex, "_lut" ) ) {
+					continue;
+				}
+				if ( stageId[i] == 3 ) {
+					diffuseStage = i;
+					break;
+				}
 				if ( stageId[i] < best ) {
 					best = stageId[i];
 					diffuseStage = i;
@@ -2775,9 +2794,9 @@ void PA_Gr2_LoadForWldInstances( void ) {
 /* floors/roofs that exist only as models -- the "holes in maps".    */
 /* Bake those triangles to world space at map load, spatial-hash     */
 /* them, and sweep the movement box as a set of sample segments      */
-/* (bottom + mid-height footprint) against them.  Single-sided:      */
-/* entering a hull is blocked, leaving one is not, so a spawn or     */
-/* step that lands inside can always escape.                         */
+/* (bottom + mid-height footprint) against them.  Walls are          */
+/* double-sided (guard-tower sides), floors/ceilings single-sided    */
+/* so a spawn or step that lands inside a hull can escape upward.    */
 /* ------------------------------------------------------------------ */
 
 typedef struct paColTri_s {
@@ -2785,6 +2804,7 @@ typedef struct paColTri_s {
 	float mins[3], maxs[3];
 	float normal[3];
 	int stamp;
+	int surf;
 } paColTri_t;
 
 typedef struct paColEntry_s {
@@ -2857,7 +2877,7 @@ static int PA_Col_CellHash( int cx, int cy ) {
 }
 
 static void PA_Col_AddTri( const float a[3], const float b[3],
-		const float c[3] ) {
+		const float c[3], int surf ) {
 	paColTri_t *tri;
 	float e1[3], e2[3], n[3], len;
 	int i, cx0, cx1, cy0, cy1, cx, cy;
@@ -2892,13 +2912,17 @@ static void PA_Col_AddTri( const float a[3], const float b[3],
 	tri->normal[1] = n[1]/len;
 	tri->normal[2] = n[2]/len;
 	tri->stamp = 0;
+	tri->surf = surf;
 	pa_colNumTris++;
 	cx0 = (int)floor( tri->mins[0] / PA_COL_CELL );
 	cx1 = (int)floor( tri->maxs[0] / PA_COL_CELL );
 	cy0 = (int)floor( tri->mins[1] / PA_COL_CELL );
 	cy1 = (int)floor( tri->maxs[1] / PA_COL_CELL );
-	if ( cx1 - cx0 > 32 ) cx1 = cx0 + 32;
-	if ( cy1 - cy0 > 32 ) cy1 = cy0 + 32;
+	/* No span cap: capping at 32 cells made big floor/wall
+	   tris collide only inside an 8192u square and pass
+	   through outside it ("squared areas partly collision",
+	   v.09).  Entry count is bounded by tri area/cell^2 and
+	   the bake log reports it. */
 	for ( cy = cy0; cy <= cy1; cy++ ) {
 		for ( cx = cx0; cx <= cx1; cx++ ) {
 			paColEntry_t *e;
@@ -3001,7 +3025,10 @@ void PA_Col_BakeForWldInstances( void ) {
 				PA_Col_Xform( mm, &mesh->positions[ia*3], a );
 				PA_Col_Xform( mm, &mesh->positions[ib*3], b );
 				PA_Col_Xform( mm, &mesh->positions[ic*3], c );
-				PA_Col_AddTri( a, b, c );
+				PA_Col_AddTri( a, b, c,
+					PA_SurfFromName( mesh->name,
+						PA_SurfFromName( inst[i].model,
+							SURF_WOOD ) ) );
 				instTris++;
 			}
 			}
@@ -3032,7 +3059,15 @@ static qboolean PA_Col_SegTri( const float start[3],
 	p[1] = dir[2]*e2[0] - dir[0]*e2[2];
 	p[2] = dir[0]*e2[1] - dir[1]*e2[0];
 	det = e1[0]*p[0] + e1[1]*p[1] + e1[2]*p[2];
-	if ( det < 0.000001f ) return qfalse;
+	/* Walls double-sided: COL hulls are closed solids, and a
+	   player inside a guard tower moving outward crosses the
+	   side walls' back faces -- single-sided test let him
+	   fall through the sides (v.09).  Floors/ceilings stay
+	   single-sided so a spawn/step inside a hull can still
+	   escape vertically.  Caller flips normal vs move. */
+	if ( det < 0.000001f && det > -0.000001f ) return qfalse;
+	if ( det < 0 && ( tri->normal[2] > 0.5f ||
+			tri->normal[2] < -0.5f ) ) return qfalse;
 	inv = 1.0f / det;
 	for ( i = 0; i < 3; i++ ) tv[i] = start[i] - tri->v[0][i];
 	u = ( tv[0]*p[0] + tv[1]*p[1] + tv[2]*p[2] ) * inv;
@@ -3090,7 +3125,8 @@ static qboolean PA_Col_SunkFloor( const float start[3],
 
 qboolean PA_Col_Trace( const float start[3], const float end[3],
 		const float mins[3], const float maxs[3], float *fraction,
-		float normal[3], qboolean *startsolid, qboolean *allsolid ) {
+		float normal[3], qboolean *startsolid, qboolean *allsolid,
+		int *surf ) {
 	float dir[3], dist, bestT;
 	float segMins[3], segMaxs[3];
 	float offsets[27][3];
@@ -3202,7 +3238,10 @@ qboolean PA_Col_Trace( const float start[3], const float end[3],
 		}
 	}
 	if ( !bestTri ) return qfalse;
-	if ( sunkHit ) *startsolid = qtrue;
+	/* Sunk-floor hit is ground, not startsolid (slice B);
+	   surface type still reported for impacts (slice C). */
+	(void)startsolid;
+	if ( surf ) *surf = bestTri->surf;
 	bestT -= 0.125f / dist;
 	if ( bestT < 0 ) bestT = 0;
 	*fraction = bestT;

@@ -59,6 +59,7 @@ public:
 #define WF_ALWAYS_TOP         (1 << 5)
 #define WF_NOPARENTADJUST     (1 << 6)
 #define WF_DONTLOCALIZE       (1 << 7)
+#define WF_WORDWRAP           (1 << 8)
 
 // widget alignment flags
 #define WA_LEFT    (1 << 0)
@@ -271,6 +272,7 @@ public:
     // Added in 2.0
     //====
     void SetDontLocalize(Event *ev);
+    void SetWordWrap(Event *ev);
     void EventFadeSequence(Event *ev);
     //====
 

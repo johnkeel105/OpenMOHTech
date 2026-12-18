@@ -1784,6 +1784,12 @@ void UI_ClearBackground(void)
         }
         re.SetColor(NULL);
     }
+    if (paSplash) {
+        // Regular PA load screen only: centred retail backdrop
+        // + logo, no OpenMOHTech bar/text over it. The per-map
+        // loading menu draws its own retail bar when it is up.
+        return;
+    }
     re.SetColor(track);
     re.DrawBox(barX, barY, barW, barH);
     re.SetColor(gold);
@@ -1802,9 +1808,7 @@ void UI_ClearBackground(void)
         const float ox = 0.5f * (uid.vidWidth - 640.0f * vs[0]) / vs[0];
         const float oy = 0.5f * (uid.vidHeight - 480.0f * vs[1]) / vs[1];
         re.SetColor(white);
-        if (!paSplash) {
-            re.DrawString(splash_font, "OpenMOHTech", 272 + ox, 205 + oy, -1, vs);
-        }
+        re.DrawString(splash_font, "OpenMOHTech", 272 + ox, 205 + oy, -1, vs);
         re.DrawString(splash_font, "Loading...", 288 + ox, 228 + oy, -1, vs);
         re.SetColor(NULL);
     }
@@ -2010,13 +2014,15 @@ a 124-wide menu), so the face sits 10px from either edge.
 */
 static void UI_PA_ApplyCompassPosition(void)
 {
-    static UIWidget *appliedFor        = NULL;
-    static int       appliedPos        = -1;
-    static int       appliedWidth      = -1;
-    static float     appliedFrameWidth = -1.0f;
+    static UIWidget *appliedFor = NULL;
+    static int       appliedPos = -1;
     UIWidget        *container;
     int              pos;
 
+    // Re-fetch: the cached pointer can go stale across menu
+    // reloads, which left a live set ui_compass_position
+    // unapplied until the next shell load.
+    ui_compass_position = Cvar_Get("ui_compass_position", "0", CVAR_ARCHIVE);
     if (!hud_compass || !ui_compass_position) {
         return;
     }
@@ -2025,27 +2031,36 @@ static void UI_PA_ApplyCompassPosition(void)
         return;
     }
     pos = ui_compass_position->integer ? 1 : 0;
-    // Frame width in the check: a HUD rescale (vidHeight change)
-    // realigns the container and would drop the right-edge shift.
-    if (appliedFor == container && appliedPos == pos && appliedWidth == uid.vidWidth
-        && appliedFrameWidth == container->getFrame().size.width) {
-        return;
+    if (appliedFor != container || appliedPos != pos) {
+        appliedFor = container;
+        appliedPos = pos;
+        container->setAlign(pos ? (WA_RIGHT | WA_TOP) : (WA_LEFT | WA_TOP));
+        container->Realign();
+        Com_Printf("UI: compass position %s\n", pos ? "top-right" : "top-left");
     }
-    appliedFor        = container;
-    appliedPos        = pos;
-    appliedWidth      = uid.vidWidth;
-    appliedFrameWidth = container->getFrame().size.width;
-
-    container->setAlign(pos ? (WA_RIGHT | WA_TOP) : (WA_LEFT | WA_TOP));
-    container->Realign();
     if (pos) {
+        // Re-assert every frame: menu reload / HUD rescale
+        // realigns the container to the authored right hug,
+        // dropping the shift, and the apply cache then never
+        // re-ran in-match (measured face clipped at the right
+        // edge, inset 0 vs 17 left at 800x600).  Frame width
+        // is already panel-scaled; 20*scale mirrors the face
+        // rect's 10px left inset (scale = vidHeight/480, the
+        // UI_PA_ApplyHudScale target; virtual scale is
+        // vidWidth/640 and overshoots at 16:9).
         UIRect2D frame = container->getFrame();
-        float    scale = container->getVirtualScale()[0];
+        float    scale = (float)uid.vidHeight / 480.0f;
+        float    want;
 
-        frame.pos.x = uid.vidWidth - frame.size.width - 20.0f * scale;
-        container->setFrame(frame);
+        if (uid.bHighResScaling && uid.scaleRes[1] > 0) {
+            scale /= uid.scaleRes[1];
+        }
+        want = uid.vidWidth - frame.size.width - 14.0f * scale; // measured: 20*scale gave inset 24 vs 17 left
+        if (fabsf(frame.pos.x - want) > 0.5f) {
+            frame.pos.x = want;
+            container->setFrame(frame);
+        }
     }
-    Com_Printf("UI: compass position %s\n", pos ? "top-right" : "top-left");
 }
 
 void UI_Update(void)
@@ -2995,6 +3010,27 @@ void UI_PushMenu(const char *name)
     }
     name = UI_PA_TranslateMenuName(name);
 
+    // Pacific Assault MP popups (mp_popup_*): shell/MP-menu
+    // dialogs only. A stale connecting/error/buddy popup must
+    // never land over the in-match menus (Esc/options/select),
+    // and a connecting popup with no connect in progress must
+    // not pop up at random in the shell. The one-button popup
+    // stays allowed in-match: it is the Esc-menu Bookmark
+    // confirmation. AA data has no mp_popup_* menus.
+    if (!Q_stricmpn(name, "mp_popup_", 9)
+        && menuManager.FindMenu("shell_mainmenu")) {
+        bool inMatch = clc.state == CA_ACTIVE && !UI_PA_IsShellMap();
+        bool staleConnecting = !Q_stricmp(name, "mp_popup_connecting")
+            && clc.state != CA_CONNECTING && clc.state != CA_CHALLENGING
+            && clc.state != CA_CONNECTED && clc.state != CA_PRIMED;
+        if (staleConnecting
+            || (inMatch && Q_stricmp(name, "mp_popup_one_button"))) {
+            Com_Printf("UI: suppressing %s (%s)\n", name,
+                       staleConnecting ? "no connect in progress" : "in-match menu up");
+            return;
+        }
+    }
+
     // Pacific Assault select menus (team/class/loadout): the
     // retail Esc menu buttons stuff "popmenu 0; pushmenu_teamselect"
     // / "popmenu 0; pushmenu_weaponselect". PopMenu locks the menu
@@ -3054,6 +3090,10 @@ void UI_PushMenu(const char *name)
         // Enlist -> Save); entered via pushmenu, not swapmenu.
         extern void CL_PA_MP_ApplySettings(void);
         CL_PA_MP_ApplySettings();
+    }
+    if (!str::icmp(name, "mp_medals")) {
+        extern void CL_PA_MP_ApplyMedals(void);
+        CL_PA_MP_ApplyMedals();
     }
     if (!str::icmp(name, "mp_buddies")) {
         // Community reshaped on show: no buddies section, chat
@@ -3360,6 +3400,64 @@ static void UI_PA_UpdateMoviePreview_f(void)
     Cvar_Set("ui_moviepreview", "textures/shell/movies/movie2_preview");
 }
 
+// Intelligence > Supplementals: retail ships no supplement
+// menu in the .rez data, only sup_movie1..6 preview textures
+// beside the movie previews. Repurpose the Movies panel in
+// place (header, captions, hover previews, click target) so
+// Supplementals is a real list with previews, and restore the
+// Movies list when that button is picked again. Bink playback
+// is deferred for both: a click keeps the preview up and the
+// ui_playmovie poll says so. Five retail rows, so five of the
+// six supplemental previews are listed.
+static void UI_PA_ApplyIntelligencePanel(bool supplemental)
+{
+    static const char *moviePlay[]    = {"intro.bik", "2_archival.bik", "4_archival.bik",
+                                         "5_archival.bik", "7_archival.bik"};
+    Menu              *menu = menuManager.FindMenu("shell_mainmenu_intell_movies");
+    int                i;
+
+    UI_PA_UnlockIntelligenceMovies();
+    if (!menu) {
+        return;
+    }
+    for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+        UIWidget   *wid  = menu->m_itemlist.ObjectAt(i);
+        const char *name = wid->getName();
+        int         row  = -1;
+
+        if (!Q_stricmp(name, "MOVIES_Header")) {
+            Event *ev = new Event("shader");
+            ev->AddString(supplemental ? "textures/shell/B_02_Supplementals_sel.tga"
+                                       : "textures/shell/B_02_Movies_sel.tga");
+            wid->ProcessEvent(ev);
+            continue;
+        }
+        if (!Q_stricmpn(name, "movie", 5) && name[5] >= '2' && name[5] <= '6') {
+            row = name[5] - '2';
+        }
+        if (row < 0) {
+            continue;
+        }
+        if (strstr(name, "_caption")) {
+            wid->setTitle(supplemental ? va("Supplemental %d", row + 1)
+                                       : va("Shell:Movie%d", row + 2));
+        } else if (!name[6]) {
+            Event *hover = new Event("hovercommand");
+
+            hover->AddString(supplemental
+                                 ? va("set ui_moviepreview textures/shell/movies/sup_movie%d_preview", row + 1)
+                                 : va("set ui_moviepreview textures/shell/movies/movie%d_preview", row + 2));
+            wid->ProcessEvent(hover);
+            wid->LinkCommand(supplemental ? va("set ui_playmovie sup_movie%d.bik", row + 1)
+                                          : va("set ui_playmovie %s", moviePlay[row]));
+        }
+    }
+    Cvar_Set("ui_moviepreview", supplemental
+                                    ? "textures/shell/movies/sup_movie1_preview"
+                                    : "textures/shell/movies/movie2_preview");
+    Com_Printf("UI: Intelligence %s panel\n", supplemental ? "Supplementals" : "Movies");
+}
+
 void UI_ShowMenuCvar_f(void)
 {
     if (Cmd_Argc() <= 2) {
@@ -3386,13 +3484,21 @@ void UI_ShowMenuCvar_f(void)
         // disabledcvar); it is only meaningful in-game.
         Cvar_SetValue("cv_shell_running", 1);
     }
-    if (!menuManager.FindMenu(name)
-        && !Q_stricmp(name, "shell_mainmenu_intell_supplement")) {
-        // No supplement menu in the .rez data; the supplemental
-        // previews live beside the movie previews, so open that
-        // panel (button sets ui_moviepreview to sup_movie1).
+    if (!Q_stricmp(name, "shell_mainmenu_intell_movies")) {
+        UI_PA_ApplyIntelligencePanel(false);
+    } else if (!Q_stricmp(name, "shell_mainmenu_intell_supplement")) {
+        // No supplement menu in the .rez data; the Movies panel
+        // is repurposed as the Supplementals list (above). The
+        // button then sets ui_moviepreview to sup_movie1, which
+        // matches the panel's seeded preview.
         name = "shell_mainmenu_intell_movies";
-        UI_PA_UnlockIntelligenceMovies();
+        UI_PA_ApplyIntelligencePanel(true);
+    } else if (!Q_stricmp(name, "shell_mainmenu_intell_popup")) {
+        // Pop-up Facts: the SelectionLabel cycles ui_popupfact
+        // (0 Off / 1 Continue Game / 2 Pause Game); archive it
+        // so the choice persists. In-game fact display itself
+        // is campaign-side and still holds with the campaign.
+        Cvar_Get("ui_popupfact", "0", CVAR_ARCHIVE);
     }
     UI_ShowMenu(name, qfalse);
     Cvar_Set(slot, name);
@@ -5209,6 +5315,28 @@ void UI_ResolutionChange(void)
 UI_FinishLoadingScreen_f
 ====================
 */
+/*
+====================
+UI_ClearLoadingState
+
+Disconnect (Return to Base, server drop, quit from a loading
+screen) before UI_ServerLoaded ran left server_loading set:
+UI_Update then re-forced the stale per-map loading menu every
+frame, UI_MenuActive() stayed true, and CL_Frame never entered
+the PA shell -- the player sat on the loading screen (or, with
+the menu stacks in the wrong shape, crashed clearing them).
+Clear the loading state so disconnect always lands in the shell.
+====================
+*/
+void UI_ClearLoadingState(void)
+{
+    ui_pLoadingMenu        = NULL;
+    ui_sCurrentLoadingMenu = "";
+    server_loading         = qfalse;
+    server_loading_waiting = qfalse;
+    cls.loading            = LOAD_PROGRESS_FALSE;
+}
+
 void UI_FinishLoadingScreen_f(void)
 {
     Com_Unpause();

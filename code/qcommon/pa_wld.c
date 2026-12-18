@@ -499,12 +499,49 @@ int PA_PointContents( const float point[3] ) {
 /* Swept box vs ConvexBrush volumes: box centre segment against
    each brush's planes expanded by the box support function
    (Cyrus-Beck).  Water volumes are not solid. */
+int PA_SurfFromName( const char *name, int fallback ) {
+	static const struct { const char *kw; int surf; } table[] = {
+		{ "glass", SURF_GLASS }, { "window", SURF_GLASS },
+		{ "sandbag", SURF_SAND }, { "sand", SURF_SAND },
+		{ "metal", SURF_METAL }, { "steel", SURF_METAL },
+		{ "iron", SURF_METAL }, { "tank", SURF_METAL },
+		{ "vehicle", SURF_METAL }, { "truck", SURF_METAL },
+		{ "jeep", SURF_METAL }, { "cannon", SURF_METAL },
+		{ "mortar", SURF_METAL }, { "barrel", SURF_METAL },
+		{ "drum", SURF_METAL }, { "plane", SURF_METAL },
+		{ "aircraft", SURF_METAL }, { "gun", SURF_METAL },
+		{ "rock", SURF_ROCK }, { "stone", SURF_ROCK },
+		{ "concrete", SURF_ROCK }, { "bunker", SURF_ROCK },
+		{ "pillbox", SURF_ROCK }, { "cliff", SURF_ROCK },
+		{ "grass", SURF_GRASS }, { "foliage", SURF_FOLIAGE },
+		{ "bush", SURF_FOLIAGE }, { "leaf", SURF_FOLIAGE },
+		{ "mud", SURF_MUD }, { "dirt", SURF_DIRT },
+		{ "wood", SURF_WOOD }, { "crate", SURF_WOOD },
+		{ "plank", SURF_WOOD }, { "pallet", SURF_WOOD },
+		{ "hut", SURF_WOOD }, { "house", SURF_WOOD },
+		{ "building", SURF_WOOD }, { "bridge", SURF_WOOD },
+		{ "pier", SURF_WOOD }, { "dock", SURF_WOOD },
+		{ "fence", SURF_WOOD }, { "pole", SURF_WOOD },
+		{ "tree", SURF_WOOD }, { "palm", SURF_WOOD },
+		{ "trunk", SURF_WOOD }, { "box", SURF_WOOD },
+		{ NULL, 0 }
+	};
+	int i;
+	if ( !name ) return fallback;
+	for ( i = 0; table[i].kw; i++ ) {
+		if ( Q_stristr( name, table[i].kw ) ) return table[i].surf;
+	}
+	return fallback;
+}
+
 qboolean PA_Convex_Trace( const float start[3], const float end[3],
 		const float mins[3], const float maxs[3], float *fraction,
-		float normal[3], qboolean *startsolid, qboolean *allsolid ) {
+		float normal[3], qboolean *startsolid, qboolean *allsolid,
+		int *surf ) {
 	float centre[3], half[3], dir[3];
 	float bestT = *fraction;
 	const float *bestPlane = NULL;
+	const paConvexBrush_t *bestBrush = NULL;
 	int i, f;
 	if ( !pa_numConvex ) return qfalse;
 	for ( i = 0; i < 3; i++ ) {
@@ -564,8 +601,13 @@ qboolean PA_Convex_Trace( const float start[3], const float end[3],
 			   startsolid leak).  Only a segment that stays
 			   inside for the whole trace is allsolid. */
 			if ( tLeave >= bestT && bestT > 0 ) {
-				*startsolid = qtrue;
-				*allsolid = qtrue;
+				/* Blocked, but no allsolid/startsolid:
+				   those send PM_GroundTrace into the
+				   jitter-and-give-up path and the player
+				   sticks inside squared brush areas that
+				   overlap the ground (v.09).  Fraction-0
+				   up-normal reads as ground; leaving the
+				   brush stays free via the escape above. */
 				*fraction = 0;
 				normal[0] = normal[1] = 0;
 				normal[2] = 1;
@@ -575,9 +617,12 @@ qboolean PA_Convex_Trace( const float start[3], const float end[3],
 		}
 		bestT = tEnter;
 		bestPlane = enterPlane;
+		bestBrush = br;
 	}
 	if ( !bestPlane ) return qfalse;
 	*fraction = bestT;
+	if ( surf ) *surf = PA_SurfFromName(
+		bestBrush ? bestBrush->materialName : NULL, SURF_ROCK );
 	normal[0] = bestPlane[0];
 	normal[1] = bestPlane[1];
 	normal[2] = bestPlane[2];
@@ -1149,7 +1194,9 @@ static void PA_Terrain_NormalAt( float px, float py, float ground,
 
 qboolean PA_Terrain_Trace( const float start[3], const float end[3],
 		const float mins[3], const float maxs[3], float *fraction,
-		float normal[3], qboolean *startsolid, qboolean *allsolid ) {
+		float normal[3], qboolean *startsolid, qboolean *allsolid,
+		int *surf ) {
+	if ( surf ) *surf = SURF_DIRT; /* heightfield ground */
 	/* Penetration tolerance, cf. SURFACE_CLIP_EPSILON: landing
 	   exactly on the surface must not read as startsolid next
 	   frame (that was the sink/fall-through trap). */
@@ -1194,7 +1241,14 @@ qboolean PA_Terrain_Trace( const float start[3], const float end[3],
 			   read a successful escape as stuck. */
 			if ( f1 > f0 + eps ) return qfalse;
 		}
-		*startsolid = qtrue;
+		/* Partial penetration: report a fraction-0 ground
+		   hit WITHOUT startsolid.  Flagging startsolid made
+		   PM_GroundTrace run PM_CorrectAllSolid, whose +-1u
+		   jitter traces all start sunk too, so it gave up,
+		   set fraction 1 (free fall) and the player stuck
+		   sunk into the ground (v.09 "stuck on ground").
+		   A heightfield surface is not a solid volume;
+		   allsolid above covers the whole-box-under case. */
 		*fraction = 0;
 		PA_Terrain_NormalAt( contact0[0], contact0[1],
 			ground0, normal );

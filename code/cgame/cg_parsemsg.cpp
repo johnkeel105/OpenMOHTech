@@ -292,6 +292,18 @@ static void CG_MakeBulletHole(
     if (trace.contents & CONTENTS_WATER) {
         iSurfType = SURF_PUDDLE;
     }
+    if (!iSurfType && CG_PA_BulletImpacts()) {
+        iSurfType = SURF_DIRT; /* PA BSP/terrain default */
+    }
+    if (CG_PA_BulletImpacts()) {
+        static int seenSurf;
+        if (!(seenSurf & iSurfType)) {
+            seenSurf |= iSurfType;
+            Com_Printf("PA_Impact: surf=0x%x at (%.0f %.0f %.0f) "
+                       "large=%i\n", iSurfType, i_vPos[0],
+                       i_vPos[1], i_vPos[2], iLarge);
+        }
+    }
 
     if (trace.fraction == 1.0f || trace.startsolid) {
         return;
@@ -626,7 +638,10 @@ static void CG_MakeBulletTracerInternal(
                     }
 
                     if (trace.fraction < 1.0f) {
-                        if (((trace.surfaceFlags & (SURF_HINT | SURF_NODLIGHT | SURF_SNOW | SURF_FOLIAGE | SURF_DIRT))
+                        if (((trace.surfaceFlags
+                              & (CG_PA_BulletImpacts()
+                                     ? (SURF_HINT | SURF_NODLIGHT | SURF_FOLIAGE)
+                                     : (SURF_HINT | SURF_NODLIGHT | SURF_SNOW | SURF_FOLIAGE | SURF_DIRT)))
                              || (trace.contents & CONTENTS_WATER))
                             && iContinueCount < 5) {
                             if (bInWater) {

@@ -23,6 +23,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "playerbot.h"
 #include "debuglines.h"
+#include "pa_invasion.h"
 
 static int maxFallHeight = 400;
 
@@ -53,6 +54,272 @@ static bool PA_BotSteerActive()
     return cachedPA;
 }
 
+// ---- PA bot route graph (2026-12-18) ----
+// Retail PA MP maps ship no bot nav (no bots in retail) and the
+// Recast mesh does not cover .ter terrain, so bots steered in a
+// straight line at their target and hung on buildings/hills.
+// Build a basic route graph once per map from authored points --
+// info_player_* spawns, info_pathnode/info_waypoint if present,
+// invasion objective positions -- deduped, linked to near
+// neighbours whose connecting segment is walkable (stepped ground
+// traces: no big drop/rise, no wall at step height).  MoveTo then
+// follows A* waypoints; close targets with a clear segment still
+// steer direct (combat).  g_pa_bot_routes 0 = old straight line.
+#define PA_ROUTE_MAX_NODES 1280
+#define PA_ROUTE_MAX_EDGES 10
+struct PARouteNode {
+    Vector pos;
+    int    nbr[PA_ROUTE_MAX_EDGES];
+    float  cost[PA_ROUTE_MAX_EDGES];
+    int    numNbr;
+};
+static PARouteNode pa_routeNodes[PA_ROUTE_MAX_NODES];
+static int         pa_routeNumNodes;
+static str         pa_routeMap;
+static cvar_t     *g_pa_bot_routes;
+
+static bool PA_RouteWalkable(const Vector& a, const Vector& b)
+{
+    // Sample the segment: ground must exist and not step more
+    // than ~2x STEPSIZE between samples, and the player box at
+    // step height must not hit a wall.
+    const Vector mins(-16, -16, 0), maxs(16, 16, 72 - STEPSIZE);
+    const float  dist  = sqrt((a - b).lengthXYSquared());
+    const int    steps = Q_max(1, (int)(dist / 128.0f));
+    float        prevZ = a.z;
+    bool         havePrev = false;
+    for (int s = 0; s <= steps; s++) {
+        Vector p = a + (b - a) * ((float)s / (float)steps);
+        trace_t g = G_Trace(p + Vector(0, 0, 64), vec_zero, vec_zero,
+                            p - Vector(0, 0, 512), NULL,
+                            MASK_PLAYERSOLID, true, "PA bot route ground");
+        if (g.fraction >= 1.0f) {
+            return false; // hole / off terrain
+        }
+        if (havePrev && fabs(g.endpos[2] - prevZ) > 96.0f) {
+            return false; // cliff / wall face
+        }
+        prevZ    = g.endpos[2];
+        havePrev = true;
+        if (s < steps) {
+            Vector q = a + (b - a) * ((float)(s + 1) / (float)steps);
+            Vector from(p.x, p.y, prevZ + STEPSIZE);
+            Vector to(q.x, q.y, prevZ + STEPSIZE);
+            trace_t w = G_Trace(from, mins, maxs, to, NULL,
+                                MASK_PLAYERSOLID, true, "PA bot route wall");
+            if (w.fraction < 1.0f && w.plane.normal[2] < MIN_WALK_NORMAL) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void PA_RouteAddNode(const Vector& pos, int& nSpawn, int& nPath, int kind)
+{
+    if (pa_routeNumNodes >= PA_ROUTE_MAX_NODES) return;
+    for (int i = 0; i < pa_routeNumNodes; i++) {
+        if ((pa_routeNodes[i].pos - pos).lengthXYSquared() < Square(256)
+            && fabs(pa_routeNodes[i].pos.z - pos.z) < 128) {
+            return;
+        }
+    }
+    PARouteNode& n = pa_routeNodes[pa_routeNumNodes++];
+    n.pos    = pos;
+    n.numNbr = 0;
+    if (kind == 0) nSpawn++; else nPath++;
+}
+
+static void PA_RouteBuild(void)
+{
+    if (pa_routeMap == level.mapname) return;
+    pa_routeMap      = level.mapname;
+    pa_routeNumNodes = 0;
+    int nSpawn = 0, nPath = 0, nObj = 0, nEdges = 0, nComponents = 0;
+    {
+        for (int i = 0; i < 16; i++) {
+            float ox, oy;
+            if (!PA_Invasion_ObjectivePos(i, &ox, &oy)) continue;
+            // Objective XY only: ground-snap z by trace.
+            Vector top(ox, oy, 8192);
+            trace_t g = G_Trace(top, vec_zero, vec_zero,
+                                Vector(ox, oy, -8192), NULL,
+                                MASK_PLAYERSOLID, true, "PA bot route obj");
+            if (g.fraction >= 1.0f) continue;
+            int before = pa_routeNumNodes;
+            PA_RouteAddNode(Vector(ox, oy, g.endpos[2]), nSpawn, nPath, 1);
+            if (pa_routeNumNodes > before) nObj++;
+        }
+    }
+    for (int i = 1; i <= level.m_SimpleArchivedEntities.NumObjects(); i++) {
+        SimpleArchivedEntity *ent = level.m_SimpleArchivedEntities.ObjectAt(i);
+        const char *cn = ent->getClassID();
+        if (!Q_stricmp(cn, "info_player_deathmatch")
+            || !Q_stricmp(cn, "info_player_allied")
+            || !Q_stricmp(cn, "info_player_axis")) {
+            PA_RouteAddNode(ent->origin, nSpawn, nPath, 0);
+        } else if (!Q_stricmp(cn, "info_pathnode")
+                   || !Q_stricmp(cn, "info_waypoint")
+                   || !Q_stricmp(cn, "info_patharea")) {
+            PA_RouteAddNode(ent->origin, nSpawn, nPath, 1);
+        }
+    }
+    // Link each node to its nearest neighbours (walkable only).
+    for (int i = 0; i < pa_routeNumNodes; i++) {
+        int   cand[PA_ROUTE_MAX_NODES];
+        float candD[PA_ROUTE_MAX_NODES];
+        int   nc = 0;
+        for (int j = 0; j < pa_routeNumNodes; j++) {
+            if (j == i) continue;
+            float d = sqrt((pa_routeNodes[j].pos - pa_routeNodes[i].pos).lengthXYSquared());
+            if (d < 64 || d > 1800) continue;
+            cand[nc] = j; candD[nc] = d; nc++;
+        }
+        // partial selection of nearest 16 candidates to test
+        for (int k = 0; k < nc && k < 16; k++) {
+            int best = k;
+            for (int m = k + 1; m < nc; m++) if (candD[m] < candD[best]) best = m;
+            int ti = cand[k]; cand[k] = cand[best]; cand[best] = ti;
+            float tf = candD[k]; candD[k] = candD[best]; candD[best] = tf;
+        }
+        for (int k = 0; k < nc && k < 16
+             && pa_routeNodes[i].numNbr < PA_ROUTE_MAX_EDGES; k++) {
+            int j = cand[k];
+            bool dup = false;
+            for (int e = 0; e < pa_routeNodes[i].numNbr; e++)
+                if (pa_routeNodes[i].nbr[e] == j) dup = true;
+            if (dup) continue;
+            if (!PA_RouteWalkable(pa_routeNodes[i].pos, pa_routeNodes[j].pos)) continue;
+            PARouteNode& n = pa_routeNodes[i];
+            n.nbr[n.numNbr]  = j;
+            n.cost[n.numNbr] = candD[k];
+            n.numNbr++;
+            nEdges++;
+            // undirected: add reverse if room
+            PARouteNode& r = pa_routeNodes[j];
+            bool rdup = false;
+            for (int e = 0; e < r.numNbr; e++) if (r.nbr[e] == i) rdup = true;
+            if (!rdup && r.numNbr < PA_ROUTE_MAX_EDGES) {
+                r.nbr[r.numNbr] = i; r.cost[r.numNbr] = candD[k]; r.numNbr++;
+            }
+        }
+    }
+    // Second pass: low-degree nodes (interior/staged spawns the
+    // 1800u pass left isolated -- Corregidor/Airfield had 80+
+    // components) try farther neighbours, same walkable gate.
+    for (int i = 0; i < pa_routeNumNodes; i++) {
+        if (pa_routeNodes[i].numNbr >= 2) continue;
+        int   cand[PA_ROUTE_MAX_NODES];
+        float candD[PA_ROUTE_MAX_NODES];
+        int   nc = 0;
+        for (int j = 0; j < pa_routeNumNodes; j++) {
+            if (j == i) continue;
+            float d = sqrt((pa_routeNodes[j].pos - pa_routeNodes[i].pos).lengthXYSquared());
+            if (d < 64 || d > 3200) continue;
+            cand[nc] = j; candD[nc] = d; nc++;
+        }
+        for (int k = 0; k < nc && k < 24; k++) {
+            int best = k;
+            for (int m = k + 1; m < nc; m++) if (candD[m] < candD[best]) best = m;
+            int ti = cand[k]; cand[k] = cand[best]; cand[best] = ti;
+            float tf = candD[k]; candD[k] = candD[best]; candD[best] = tf;
+        }
+        for (int k = 0; k < nc && k < 24
+             && pa_routeNodes[i].numNbr < PA_ROUTE_MAX_EDGES; k++) {
+            int j = cand[k];
+            bool dup = false;
+            for (int e = 0; e < pa_routeNodes[i].numNbr; e++)
+                if (pa_routeNodes[i].nbr[e] == j) dup = true;
+            if (dup) continue;
+            if (!PA_RouteWalkable(pa_routeNodes[i].pos, pa_routeNodes[j].pos)) continue;
+            PARouteNode& n = pa_routeNodes[i];
+            n.nbr[n.numNbr] = j; n.cost[n.numNbr] = candD[k]; n.numNbr++;
+            nEdges++;
+            PARouteNode& r = pa_routeNodes[j];
+            bool rdup = false;
+            for (int e = 0; e < r.numNbr; e++) if (r.nbr[e] == i) rdup = true;
+            if (!rdup && r.numNbr < PA_ROUTE_MAX_EDGES) {
+                r.nbr[r.numNbr] = i; r.cost[r.numNbr] = candD[k]; r.numNbr++;
+            }
+            if (n.numNbr >= 3) break;
+        }
+    }
+    // component count (diagnostic: isolated nodes get no routes)
+    {
+        static int seen[PA_ROUTE_MAX_NODES];
+        memset(seen, 0, sizeof(seen));
+        for (int i = 0; i < pa_routeNumNodes; i++) {
+            if (seen[i]) continue;
+            nComponents++;
+            int stack[PA_ROUTE_MAX_NODES], sp = 0;
+            stack[sp++] = i; seen[i] = 1;
+            while (sp) {
+                int cur = stack[--sp];
+                for (int e = 0; e < pa_routeNodes[cur].numNbr; e++) {
+                    int nb = pa_routeNodes[cur].nbr[e];
+                    if (!seen[nb]) { seen[nb] = 1; stack[sp++] = nb; }
+                }
+            }
+        }
+    }
+    gi.Printf("PA_BotRoute: %s nodes=%i (spawn=%i path=%i obj=%i) edges=%i components=%i\n",
+              level.mapname.c_str(), pa_routeNumNodes, nSpawn, nPath, nObj,
+              nEdges, nComponents);
+}
+
+// A* from nearest node to `from` to nearest node to `to`.
+// Fills out[] with waypoint positions (excluding start node,
+// including goal node); returns count, 0 = no route.
+static int PA_RouteFind(const Vector& from, const Vector& to, Vector *out, int maxOut)
+{
+    PA_RouteBuild();
+    if (pa_routeNumNodes < 2) return 0;
+    int start = -1, goal = -1;
+    float bestS = 1e30f, bestG = 1e30f;
+    for (int i = 0; i < pa_routeNumNodes; i++) {
+        float ds = (pa_routeNodes[i].pos - from).lengthXYSquared();
+        float dg = (pa_routeNodes[i].pos - to).lengthXYSquared();
+        if (ds < bestS) { bestS = ds; start = i; }
+        if (dg < bestG) { bestG = dg; goal = i; }
+    }
+    if (start < 0 || goal < 0 || start == goal) return 0;
+    if (bestS > Square(2400) || bestG > Square(2400)) return 0;
+    static float gScore[PA_ROUTE_MAX_NODES];
+    static int   came[PA_ROUTE_MAX_NODES];
+    static byte  closed[PA_ROUTE_MAX_NODES];
+    for (int i = 0; i < pa_routeNumNodes; i++) {
+        gScore[i] = 1e30f; came[i] = -1; closed[i] = 0;
+    }
+    gScore[start] = 0;
+    for (;;) {
+        int cur = -1; float bestF = 1e30f;
+        for (int i = 0; i < pa_routeNumNodes; i++) {
+            if (closed[i] || gScore[i] >= 1e29f) continue;
+            float f = gScore[i]
+                + sqrt((pa_routeNodes[i].pos - pa_routeNodes[goal].pos).lengthXYSquared());
+            if (f < bestF) { bestF = f; cur = i; }
+        }
+        if (cur < 0) return 0;
+        if (cur == goal) break;
+        closed[cur] = 1;
+        for (int e = 0; e < pa_routeNodes[cur].numNbr; e++) {
+            int nb = pa_routeNodes[cur].nbr[e];
+            float ng = gScore[cur] + pa_routeNodes[cur].cost[e];
+            if (ng < gScore[nb]) { gScore[nb] = ng; came[nb] = cur; }
+        }
+    }
+    int rev[PA_ROUTE_MAX_NODES], n = 0;
+    for (int cur = goal; cur >= 0 && cur != start; cur = came[cur]) {
+        rev[n++] = cur;
+        if (n >= PA_ROUTE_MAX_NODES) break;
+    }
+    int count = 0;
+    for (int i = n - 1; i >= 0 && count < maxOut; i--) {
+        out[count++] = pa_routeNodes[rev[i]].pos;
+    }
+    return count;
+}
+
 BotMovement::BotMovement()
 {
     controlledEntity = NULL;
@@ -65,6 +332,8 @@ BotMovement::BotMovement()
     m_iPALastLog     = 0;
     m_vSmoothDir     = vec_zero;
     m_bSmoothDirValid = false;
+    m_iRouteCount    = 0;
+    m_iRouteIdx      = 0;
     m_iTempAwayState = 0;
     m_fAttractTime   = 0;
 
@@ -140,16 +409,26 @@ void BotMovement::MoveThink(usercmd_t& botcmd)
         m_iCheckPathTime = level.inttime;
     }
 
+    // PA route following: steer at the current waypoint, final
+    // target only once the route is exhausted.  Advance on
+    // proximity (generous: corners cut like a player would).
+    while (m_bPADirect && m_iRouteIdx < m_iRouteCount
+           && (m_vRoute[m_iRouteIdx] - controlledEntity->origin).lengthXYSquared()
+                  <= Square(112)) {
+        m_iRouteIdx++;
+    }
+    const Vector paSteer = (m_bPADirect && m_iRouteIdx < m_iRouteCount)
+                               ? m_vRoute[m_iRouteIdx] : m_vTargetPos;
     vDelta = m_pPath->GetCurrentDelta();
     if (m_bPADirect && !m_pPath->GetNodeCount()) {
-        vDelta = m_vTargetPos - controlledEntity->origin;
+        vDelta = paSteer - controlledEntity->origin;
         if (level.inttime >= m_iPALastLog + 10000) {
             m_iPALastLog = level.inttime;
             gi.Printf(
                 "PA_Bot: %s at (%.0f %.0f %.0f) -> target (%.0f %.0f %.0f) dist %.0f\n",
                 controlledEntity->client ? controlledEntity->client->pers.netname : "?",
                 controlledEntity->origin.x, controlledEntity->origin.y, controlledEntity->origin.z,
-                m_vTargetPos.x, m_vTargetPos.y, m_vTargetPos.z,
+                paSteer.x, paSteer.y, paSteer.z,
                 (float)sqrt((double)vDelta.lengthXYSquared())
             );
         }
@@ -221,7 +500,13 @@ void BotMovement::MoveThink(usercmd_t& botcmd)
             if (m_pPath->GetNodeCount()) {
                 delta = m_pPath->GetCurrentDelta();
             } else {
-                delta = m_vTargetPos - controlledEntity->origin;
+                delta = paSteer - controlledEntity->origin;
+            }
+            // Repeatedly blocked on a route waypoint: skip it
+            // rather than grind on the obstacle forever.
+            if (m_bPADirect && m_iNumBlocks >= 1
+                && m_iRouteIdx < m_iRouteCount) {
+                m_iRouteIdx++;
             }
 
             m_pPath->Clear();
@@ -294,7 +579,7 @@ void BotMovement::MoveThink(usercmd_t& botcmd)
             && (m_vTargetPos - controlledEntity->origin).lengthXYSquared() <= Square(64)) {
             ClearMove();
         } else if (m_iTempAwayState == 0) {
-            m_vCurrentGoal = m_vTargetPos;
+            m_vCurrentGoal = paSteer;
         }
     } else if (m_pPath->GetNodeCount() || m_iTempAwayState != 0) {
         if ((m_vTargetPos - controlledEntity->origin).lengthSquared() <= Square(16)) {
@@ -681,6 +966,8 @@ void BotMovement::AvoidPath(
         dir.z      = 0;
         dir.normalize();
         m_bPADirect     = true;
+        m_iRouteCount   = 0;
+        m_iRouteIdx     = 0;
         m_vTargetPos    = controlledEntity->origin + dir * Q_min(fAvoidRadius, 2048.0f);
         m_vCurrentGoal  = m_vTargetPos;
         m_iLastMoveTime = level.inttime;
@@ -696,7 +983,9 @@ void BotMovement::AvoidPath(
             Vector dir = vDir;
             dir.z      = 0;
             dir.normalize();
-            m_bPADirect    = true;
+            m_bPADirect     = true;
+            m_iRouteCount   = 0;
+            m_iRouteIdx     = 0;
             m_vTargetPos   = controlledEntity->origin + dir * Q_min(fAvoidRadius, 2048.0f);
             m_vCurrentGoal = m_vTargetPos;
             m_iLastMoveTime = level.inttime;
@@ -738,6 +1027,8 @@ void BotMovement::MoveNear(Vector vNear, float fRadius, float *vLeashHome, float
         m_pPath->Clear();
         NewMove();
         m_bPADirect     = true;
+        m_iRouteCount   = 0;
+        m_iRouteIdx     = 0;
         m_vTargetPos    = vNear;
         m_vCurrentGoal  = vNear;
         m_iLastMoveTime = level.inttime;
@@ -750,6 +1041,8 @@ void BotMovement::MoveNear(Vector vNear, float fRadius, float *vLeashHome, float
     if (!m_pPath->GetNodeCount()) {
         if (PA_BotSteerActive()) {
             m_bPADirect     = true;
+            m_iRouteCount   = 0;
+            m_iRouteIdx     = 0;
             m_vTargetPos    = vNear;
             m_vCurrentGoal  = vNear;
             m_iLastMoveTime = level.inttime;
@@ -798,6 +1091,28 @@ void BotMovement::MoveTo(Vector vPos, float *vLeashHome, float fLeashRadius)
         m_bPADirect     = true;
         m_vCurrentGoal  = m_vTargetPos;
         m_iLastMoveTime = level.inttime;
+        m_iRouteCount   = 0;
+        m_iRouteIdx     = 0;
+        if (!g_pa_bot_routes) {
+            g_pa_bot_routes = gi.Cvar_Get("g_pa_bot_routes", "1", 0);
+        }
+        if (g_pa_bot_routes->integer) {
+            const float distSq = (vPos - controlledEntity->origin).lengthXYSquared();
+            // Close + walkable segment: steer direct (combat).
+            if (distSq > Square(768)
+                || !PA_RouteWalkable(controlledEntity->origin, vPos)) {
+                m_iRouteCount = PA_RouteFind(controlledEntity->origin, vPos,
+                                             m_vRoute, 64);
+                static int lastRouteLog = 0;
+                if (m_iRouteCount > 0 && level.inttime >= lastRouteLog + 5000) {
+                    lastRouteLog = level.inttime;
+                    gi.Printf("PA_BotRoute: %s route %i waypoints to (%.0f %.0f %.0f)\n",
+                              controlledEntity->client
+                                  ? controlledEntity->client->pers.netname : "?",
+                              m_iRouteCount, vPos.x, vPos.y, vPos.z);
+                }
+            }
+        }
         return;
     }
 
@@ -1265,6 +1580,8 @@ void BotMovement::ClearMove(void)
     m_bPADirect       = false;
     m_bSmoothDirValid = false;
     m_iNumBlocks      = 0;
+    m_iRouteCount     = 0;
+    m_iRouteIdx       = 0;
 
     if (m_pPath) {
         m_pPath->Clear();

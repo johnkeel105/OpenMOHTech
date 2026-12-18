@@ -416,6 +416,6 @@ void PA_Col_BakeForWldInstances( void );
 qboolean PA_Col_HasCollision( void );
 qboolean PA_Col_Trace( const float start[3], const float end[3],
 	const float mins[3], const float maxs[3], float *fraction,
-	float normal[3], qboolean *startsolid, qboolean *allsolid );
+	float normal[3], qboolean *startsolid, qboolean *allsolid, int *surf );
 
 #endif // PA_GR2_H

@@ -1300,6 +1300,7 @@ void CL_Disconnect_f( void ) {
 		// stuck on the loading splash with the quit dialog over
 		// it, never reaching the PA main shell. Clear every menu;
 		// CL_Frame then devmaps shell_start next frame.
+		UI_ClearLoadingState();
 		UI_ForceMenuOff(qtrue);
 		Com_Printf("Pacific Assault: disconnect, returning to shell\n");
 	}
