@@ -4107,10 +4107,14 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 		unfoggedStages[1].active = qtrue;
 		unfoggedStages[1].rgbGen = CGEN_IDENTITY;
 		unfoggedStages[1].alphaGen = AGEN_IDENTITY;
+		/* LEQUAL, not EQUAL: coplanar authored geometry
+		   (bunker walls/sandbags/decals) z-fought the
+		   lightmap stage at EQUAL; nearer opaque still
+		   wins under LEQUAL. */
 		unfoggedStages[1].stateBits = GLS_SRCBLEND_DST_COLOR |
-			GLS_DSTBLEND_ZERO | GLS_DEPTHFUNC_EQUAL;
+			GLS_DSTBLEND_ZERO;
 	}
-	if ( specular > 0.0f && !blend ) {
+	if ( specular > 0.0f ) {
 		/* Fresnel reflection of the AUTHORED env stage
 		   (Garand: textures/ocean/sunset_cubemap, mean
 		   118/119/127 -- not white; the white stand-in was
@@ -4130,7 +4134,7 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 		unfoggedStages[s].alphaMin = 0.0f;
 		unfoggedStages[s].alphaMax = specular;
 		unfoggedStages[s].stateBits = GLS_SRCBLEND_ONE |
-			GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
+			GLS_DSTBLEND_ONE;
 	}
 	currentShader = FindShaderText( shader.name );
 	result = FinishShader();
@@ -4161,8 +4165,10 @@ shader_t *R_PA_CreateLayerShader( const char *name, image_t *image,
 	if ( mode == 0 ) {
 		unfoggedStages[0].stateBits = GLS_DEFAULT;
 	} else if ( mode == 1 ) {
+		/* terrain blend layer over base: LEQUAL (EQUAL
+		   z-fought coplanar props/decals) */
 		unfoggedStages[0].stateBits = GLS_SRCBLEND_SRC_ALPHA |
-			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA | GLS_DEPTHFUNC_EQUAL;
+			GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
 	} else if ( mode == 4 ) {
 		/* terrain lightmap inset: multiply, LEQUAL (default
 		   depth func), no depth write.  Was GL_EQUAL with the

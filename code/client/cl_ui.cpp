@@ -1745,6 +1745,45 @@ void UI_ClearBackground(void)
     re.Scissor(0, 0, uid.vidWidth, uid.vidHeight);
     re.SetColor(bg);
     re.DrawBox(0, 0, uid.vidWidth, uid.vidHeight);
+
+    // Pacific Assault: seamless retail loading backdrop (the
+    // loading_default background + MOHPA logo the shell and the
+    // per-map loading menus use) instead of the OpenMOHTech
+    // splash text, so disconnect -> shell and map loads do not
+    // flash a foreign screen. AA data keeps the splash below.
+    bool paSplash = false;
+    if (Com_PADataMounted()) {
+        static UIReggedMaterial *paBg   = NULL;
+        static UIReggedMaterial *paLogo = NULL;
+        float                    vs    = uid.vidWidth / 640.0f < uid.vidHeight / 480.0f
+                                               ? uid.vidWidth / 640.0f
+                                               : uid.vidHeight / 480.0f;
+        float                    ox    = 0.5f * (uid.vidWidth - 640.0f * vs);
+        float                    oy    = 0.5f * (uid.vidHeight - 480.0f * vs);
+
+        if (!paBg) {
+            paBg   = uWinMan.RegisterShader("textures/mohmenu/loading_default.tga");
+            paLogo = uWinMan.RegisterShader("textures/shell/MOHPA_LOGO_a");
+        }
+        if (paBg && paBg->GetMaterial()) {
+            vec4_t color = {1, 1, 1, 1};
+            re.SetColor(color);
+            re.DrawStretchPic(ox, oy, 640.0f * vs, 480.0f * vs, 0, 0, 1, 1,
+                              paBg->GetMaterial());
+            paSplash = true;
+        }
+        if (paLogo && paLogo->GetMaterial()) {
+            vec4_t color = {1, 1, 1, 1};
+            re.SetColor(color);
+            // Logo authored 182x104 in dm_areyousure; centred
+            // above the loading bar.
+            re.DrawStretchPic(ox + 229.0f * vs, oy + 150.0f * vs,
+                              182.0f * vs, 104.0f * vs, 0, 0, 1, 1,
+                              paLogo->GetMaterial());
+            paSplash = true;
+        }
+        re.SetColor(NULL);
+    }
     re.SetColor(track);
     re.DrawBox(barX, barY, barW, barH);
     re.SetColor(gold);
@@ -1763,7 +1802,9 @@ void UI_ClearBackground(void)
         const float ox = 0.5f * (uid.vidWidth - 640.0f * vs[0]) / vs[0];
         const float oy = 0.5f * (uid.vidHeight - 480.0f * vs[1]) / vs[1];
         re.SetColor(white);
-        re.DrawString(splash_font, "OpenMOHTech", 272 + ox, 205 + oy, -1, vs);
+        if (!paSplash) {
+            re.DrawString(splash_font, "OpenMOHTech", 272 + ox, 205 + oy, -1, vs);
+        }
         re.DrawString(splash_font, "Loading...", 288 + ox, 228 + oy, -1, vs);
         re.SetColor(NULL);
     }
@@ -2954,6 +2995,31 @@ void UI_PushMenu(const char *name)
     }
     name = UI_PA_TranslateMenuName(name);
 
+    // Pacific Assault select menus (team/class/loadout): the
+    // retail Esc menu buttons stuff "popmenu 0; pushmenu_teamselect"
+    // / "popmenu 0; pushmenu_weaponselect". PopMenu locks the menu
+    // system for the outgoing motion time, so the push in the same
+    // command string was silently dropped -- Change Team and
+    // Change Loadout after spawn did nothing. Unlock for these
+    // menus so the pop-then-push lands. Never on a shell map: the
+    // shell is the main menu, and a stale stuffed select command
+    // (or the latched MP gametype on shell entry) must not put
+    // class/team selection over it.
+    if (!Q_stricmp(name, "Dm_SelectTeam") || !Q_stricmp(name, "Inv_SelectTeam")
+        || !Q_stricmp(name, "SelectCombatClass")
+        || !Q_stricmp(name, "SelectCombatClass_axis")
+        || !Q_stricmp(name, "SelectTeam") || !Q_stricmp(name, "ObjSelectTeam")
+        || !Q_stricmp(name, "SelectPrimaryWeapon")
+        || !Q_stricmp(name, "SelectPrimaryWeapon_axis")) {
+        if (UI_PA_IsShellMap()) {
+            Com_Printf("UI: suppressing %s on shell map\n", name);
+            return;
+        }
+        if (menuManager.FindMenu("shell_mainmenu")) {
+            menuManager.Unlock(NULL);
+        }
+    }
+
 #if defined(__vita__)
     // Multiplayer: the sockets are off while the campaigns run (net_ip.c); opening the
     // multiplayer menus brings the Vita's network up and turns them on, or says Wi-Fi is
@@ -3249,6 +3315,51 @@ cvar of the slot's name. showmenucvar swaps a slot; "back" clears it.
 */
 static void UI_PA_RefreshShellProfile(void);
 
+// Intelligence > Movies: buttons are enabledcvar-gated on
+// ui_visible_missionN, which only campaign progress set, so the
+// panel was dead.  Unlock the archival movies in the shell
+// (Director's Edition extras; campaign itself still holds) and
+// seed the filmstrip preview.  Bink playback is not implemented:
+// clicking a movie keeps its preview up and says so.
+static void UI_PA_UnlockIntelligenceMovies(void)
+{
+    static const int missions[] = {1, 2, 4, 5, 7};
+    int              i;
+
+    for (i = 0; i < (int)(sizeof(missions) / sizeof(missions[0])); i++) {
+        Cvar_SetValue(va("ui_visible_mission%d", missions[i]), 1);
+    }
+    if (!Cvar_VariableString("ui_moviepreview")[0]) {
+        Cvar_Set("ui_moviepreview", "textures/shell/movies/movie2_preview");
+    }
+    // Caption labels are authored 96 wide for full movie titles;
+    // widen once so titles are not clipped mid-word.
+    {
+        static Menu *captionMenu;
+        Menu        *menu = menuManager.FindMenu("shell_mainmenu_intell_movies");
+
+        if (menu && menu != captionMenu) {
+            captionMenu = menu;
+            for (i = 1; i <= menu->m_itemlist.NumObjects(); i++) {
+                UIWidget *wid = menu->m_itemlist.ObjectAt(i);
+
+                if (Q_stristr(wid->getName(), "_caption")) {
+                    UIRect2D frame = wid->getFrame();
+
+                    frame.size.width *= 4.0f;
+                    wid->setFrame(frame);
+                }
+            }
+        }
+    }
+}
+
+static void UI_PA_UpdateMoviePreview_f(void)
+{
+    UI_PA_UnlockIntelligenceMovies();
+    Cvar_Set("ui_moviepreview", "textures/shell/movies/movie2_preview");
+}
+
 void UI_ShowMenuCvar_f(void)
 {
     if (Cmd_Argc() <= 2) {
@@ -3274,6 +3385,14 @@ void UI_ShowMenuCvar_f(void)
         // Save is disabled from the shell (loadsave.urc
         // disabledcvar); it is only meaningful in-game.
         Cvar_SetValue("cv_shell_running", 1);
+    }
+    if (!menuManager.FindMenu(name)
+        && !Q_stricmp(name, "shell_mainmenu_intell_supplement")) {
+        // No supplement menu in the .rez data; the supplemental
+        // previews live beside the movie previews, so open that
+        // panel (button sets ui_moviepreview to sup_movie1).
+        name = "shell_mainmenu_intell_movies";
+        UI_PA_UnlockIntelligenceMovies();
     }
     UI_ShowMenu(name, qfalse);
     Cvar_Set(slot, name);
@@ -3731,6 +3850,47 @@ static void UI_PA_PollShellCvars(void)
             }
         } else if (clc.state != CA_ACTIVE || cl.mapname[0]) {
             shellMenuMap[0] = 0;
+        }
+    }
+
+    {
+        static int creditsScreen; // 0 = not playing, else 1..30
+        static int creditsNextMs;
+
+        if (Cvar_VariableIntegerValue("ui_playcredits")) {
+            Cvar_SetValue("ui_playcredits", 0);
+            creditsScreen = 1;
+            creditsNextMs = 0;
+        }
+        if (creditsScreen) {
+            Menu *current = menuManager.CurrentMenu();
+
+            if (creditsNextMs && current
+                && Q_stricmp(current->m_name, "credits")) {
+                creditsScreen = 0; // user backed out (Esc)
+            } else if (cls.realtime >= creditsNextMs) {
+                if (creditsScreen > 30) {
+                    creditsScreen = 0;
+                    UI_HideMenu("credits", qtrue);
+                    Cbuf_AddText("popmenu 0\n");
+                } else {
+                    Cvar_Set("ui_slideshow_number",
+                             va("textures/credits/credits_%d", creditsScreen));
+                    if (!current || Q_stricmp(current->m_name, "credits")) {
+                        // Push so the fullscreen slides draw over
+                        // the shell panels, not under them.
+                        UI_PushMenu("credits");
+                    }
+                    creditsScreen++;
+                    creditsNextMs = cls.realtime + 5000;
+                }
+            }
+        }
+        if (Cvar_VariableString("ui_playmovie")[0]) {
+            Com_Printf("UI: movie '%s' preview only (Bink playback "
+                       "not implemented)\n",
+                       Cvar_VariableString("ui_playmovie"));
+            Cvar_Set("ui_playmovie", "");
         }
     }
 
@@ -6341,6 +6501,7 @@ void CL_ShutdownUI(void)
     Cmd_RemoveCommand("popmenu");
     Cmd_RemoveCommand("showmenu");
     Cmd_RemoveCommand("showmenucvar");
+    Cmd_RemoveCommand("ui_update_moviepreview");
     Cmd_RemoveCommand("setselected");
     Cmd_RemoveCommand("selectedshader");
     Cmd_RemoveCommand("choosewelcome");
@@ -6616,6 +6777,7 @@ void CL_InitializeUI(void)
     Cmd_AddCommand("popmenu", UI_PopMenu_f);
     Cmd_AddCommand("showmenu", UI_ShowMenu_f);
     Cmd_AddCommand("showmenucvar", UI_ShowMenuCvar_f);
+    Cmd_AddCommand("ui_update_moviepreview", UI_PA_UpdateMoviePreview_f);
     Cmd_AddCommand("setselected", UI_SetSelected_f);
     Cmd_AddCommand("selectedshader", UI_SetSelected_f);
     Cmd_AddCommand("choosewelcome", UI_ChooseWelcome_f);

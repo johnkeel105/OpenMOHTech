@@ -1043,8 +1043,9 @@ void G_SpawnBots()
     unsigned int numBotsToSpawn;
     unsigned int numSpawnedBots;
 
-    if (g_gametype->integer == GT_SINGLE_PLAYER) {
-        // No bot on single-player
+    if (g_gametype->integer == GT_SINGLE_PLAYER || G_IsShellMap()) {
+        // No bots on single-player or the PA shell (main menu;
+        // bot cvars/gametype stay latched after Return to Base).
         return;
     }
 

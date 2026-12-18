@@ -1037,18 +1037,29 @@ static void PA_Browser_BookmarkThisServer_f(void)
 {
     str address = clc.servername;
 
-    if (clc.state <= CA_DISCONNECTED || !address.length()
-        || !Q_stricmp(address.c_str(), "localhost")) {
-        Com_Printf("pa_browser: no remote server to bookmark\n");
-        PA_Browser_SetStatus("No remote server to bookmark.");
+    if (clc.state <= CA_DISCONNECTED || !address.length()) {
+        Com_Printf("pa_browser: no server to bookmark\n");
+        PA_Browser_SetStatus("No server to bookmark.");
         return;
     }
-    if (!strchr(address.c_str(), ':')) {
+    // A hosted (listen) game connects as "localhost": that is
+    // still a bookmarkable server -- refusing it made the Esc
+    // menu Bookmark button dead in exactly the games players
+    // host themselves, with the status line invisible in-match.
+    if (!Q_stricmp(address.c_str(), "localhost")) {
+        address = va("127.0.0.1:%d", PORT_SERVER);
+    } else if (!strchr(address.c_str(), ':')) {
         address += va(":%d", PORT_SERVER);
     }
     PA_Browser_SetBookmarked(address.c_str(), true);
     Com_Printf("pa_browser: bookmarked %s\n", address.c_str());
     PA_Browser_SetStatus(va("Bookmarked %s", address.c_str()));
+    // Visible confirmation in-match (retail one-button popup;
+    // OK pops back to the Esc menu).
+    Cvar_Set("ui_popup_title_bar", "Bookmark");
+    Cvar_Set("ui_popup_message", va("Bookmarked %s", address.c_str()));
+    Cvar_Set("ui_done_command", "popmenu 1");
+    Cbuf_AddText("pushmenu mp_popup_one_button\n");
 }
 
 static void PA_Browser_Status_f(void)

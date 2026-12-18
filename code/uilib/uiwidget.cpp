@@ -768,6 +768,7 @@ UIWidget::UIWidget()
     m_iFontAlignmentHorizontal = FONT_JUSTHORZ_CENTER;
     m_iFontAlignmentVertical   = FONT_JUSTVERT_CENTER;
     m_bVirtual                 = false;
+    m_fullscreenMenu           = false;
     m_scaleCvar                = NULL;
     m_enabledCvar              = "";
 
@@ -869,7 +870,7 @@ void UIWidget::PropogateCoordinateSystem(void)
     }
 
     if (m_parent && !(m_flags & WF_DIRECTED) && m_virtualDim[0] <= 0
-        && m_parent->m_childVirtualDim[0] <= 0) {
+        && m_parent->m_childVirtualDim[0] <= 0 && !IsPACoverBackground()) {
         if (m_parent->m_clippedframe.pos.x > m_clippedframe.pos.x) {
             m_clippedframe.size.width -= (m_parent->m_clippedframe.pos.x - m_clippedframe.pos.x);
 
@@ -1178,6 +1179,7 @@ void UIWidget::AlignPosition(void)
         m_frame.pos.y = 0;
     }
 
+    CenterPACoverBackground();
     setFrame(m_frame);
 }
 
@@ -2418,6 +2420,11 @@ void UIWidget::Realign(void)
         m_frame.pos.y = 0;
     }
 
+    if (IsPACoverBackground()) {
+        CenterPACoverBackground();
+        bScaled = true;
+    }
+
     if ((m_align & WA_FULL) || (m_flags & (WF_STRETCH_HORIZONTAL | WF_STRETCH_VERTICAL)) || bScaled) {
         setFrame(m_frame);
         m_startingpos = m_frame.pos;
@@ -2674,6 +2681,45 @@ float UIWidget::MenuScale(void)
     return scale;
 }
 
+bool UIWidget::IsPAFullscreenMenu(void) const
+{
+    return Com_PADataMounted()
+           && (m_fullscreenMenu || (m_parent && m_parent->m_fullscreenMenu));
+}
+
+bool UIWidget::IsPACoverBackground(void) const
+{
+    float dimW, dimH, authoredW, authoredH;
+
+    if (!m_parent || !IsPAFullscreenMenu() || m_vVirtualScale[0] <= 0
+        || m_vVirtualScale[1] <= 0) {
+        return false;
+    }
+    // Only the 640x480 loading art is letterboxed inside its
+    // canvas; the 800x600 credits slides are full-frame text
+    // and must fit height instead of cropping names off.
+    if (m_virtualDim[0] > 0 && m_virtualDim[1] > 0) {
+        return false;
+    }
+    dimW = 640.0f;
+    dimH = 480.0f;
+    authoredW = m_frame.size.width / m_vVirtualScale[0];
+    authoredH = m_frame.size.height / m_vVirtualScale[1];
+    return authoredW > dimW * 0.98f && authoredW < dimW * 1.02f
+           && authoredH > dimH * 0.98f && authoredH < dimH * 1.02f;
+}
+
+void UIWidget::CenterPACoverBackground(void)
+{
+    if (!IsPACoverBackground()) {
+        return;
+    }
+    m_frame.pos.x = (uid.vidWidth - m_frame.size.width) * 0.5f
+                    - m_parent->m_screenorigin.x;
+    m_frame.pos.y = (uid.vidHeight - m_frame.size.height) * 0.5f
+                    - m_parent->m_screenorigin.y;
+}
+
 void UIWidget::MenuCanvasArea(float& areaX, float& areaY, float& areaW, float& areaH) const
 {
     areaX = 0;
@@ -2701,7 +2747,10 @@ void UIWidget::MenuCanvasArea(float& areaX, float& areaY, float& areaW, float& a
 
     const float scaleX = uid.vidWidth / dimW;
     const float scaleY = uid.vidHeight / dimH;
-    const float scale  = (scaleX < scaleY ? scaleX : scaleY) * MenuScale();
+    // PA loading/credits screens fill the height exactly (no 0.92
+    // menu shrink) so their baked-in black bars match the screen's.
+    const float scale = (scaleX < scaleY ? scaleX : scaleY)
+                        * (IsPAFullscreenMenu() ? 1.0f : MenuScale());
 
     areaW = dimW * scale;
     areaH = dimH * scale;
@@ -2762,10 +2811,24 @@ void UIWidget::SetVirtualScale(vec2_t out)
 
         const float scaleX = uid.vidWidth / dim[0];
         const float scaleY = uid.vidHeight / dim[1];
-        const float scale  = scaleX < scaleY ? scaleX : scaleY;
+        float       scale;
 
-        out[0] = scale * MenuScale();
-        out[1] = scale * MenuScale();
+        if (IsPACoverBackground()) {
+            // Fit width, crop the overflow: PA loading art is
+            // letterboxed inside its 4:3 canvas (Wake content rows
+            // 21%-80%), so cover-cropping fills a 16:9 screen with
+            // the art and its own black bars, no pillarbox strips.
+            scale = scaleX > scaleY ? scaleX : scaleY;
+        } else if (IsPAFullscreenMenu()) {
+            // Loading bar/button/credits foreground: fit height at
+            // full authored size, centred on the cover art.
+            scale = scaleX < scaleY ? scaleX : scaleY;
+        } else {
+            scale = (scaleX < scaleY ? scaleX : scaleY) * MenuScale();
+        }
+
+        out[0] = scale;
+        out[1] = scale;
     }
     out[0] *= m_panelScale;
     out[1] *= m_panelScale;
@@ -2907,7 +2970,8 @@ void UIWidgetContainer::SetBGFill(Event *ev)
 
 void UIWidgetContainer::SetFullscreen(Event *ev)
 {
-    m_fullscreen = ev->GetBoolean(1);
+    m_fullscreen     = ev->GetBoolean(1);
+    m_fullscreenMenu = m_fullscreen != qfalse;
 }
 
 void UIWidgetContainer::SetVidMode(Event *ev)

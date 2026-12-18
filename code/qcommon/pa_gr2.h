@@ -41,6 +41,7 @@ typedef struct paGr2MaterialBinding_s {
 	char			lightmapTex[PA_GR2_MAX_PATH];
 	char			metamaterial[64];
 	char			envTex[PA_GR2_MAX_PATH];
+	char			normalTex[PA_GR2_MAX_PATH];
 	float			specular;	// authored specular prop
 	int				alphaBlend;
 	int				alphaTest;
@@ -78,6 +79,7 @@ typedef struct paGr2Mesh_s {
 	char			lightmapTex[PA_GR2_MAX_PATH];
 	char			metamaterial[64];
 	char			envTex[PA_GR2_MAX_PATH]; // authored env/reflect stage, empty = none
+	char		normalTex[PA_GR2_MAX_PATH]; // authored normal stage, empty = none
 	float			specular;	// authored specular prop (Garand: 0)
 	int				alphaBlend;		// embedded alpha_blend_func
 	int				alphaTest;		// embedded alpha_test_enable

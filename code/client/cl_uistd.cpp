@@ -562,6 +562,37 @@ void UIFakkLabel::DrawStatbar(float frac)
                 {
                     float y = m_frame.size.height * (1.0 - frac);
 
+                    /* PA ammo bullet stack: retail hud_ammo_*
+                       ammobar is statbar vertical +
+                       statbar_tileshader textures/hud/bullet
+                       (16x8) in a rect authored clipsize
+                       bullets tall (Garand 15x56 = 8 rounds).
+                       The generic path below drew the FULL
+                       rect height at y=(1-frac)*H with a
+                       fractional tile count, so the stack
+                       showed ~one stretched bullet and never
+                       depleted.  PA: one tile per round in
+                       the clip, stacked from the bottom. */
+                    if (Com_PADataMounted() && m_maxstat >= 0
+                        && cl.snap.ps.stats[m_maxstat] > 0) {
+                        int tiles = cl.snap.ps.stats[m_maxstat];
+                        int count = (int)(frac * tiles + 0.5f);
+                        float th = m_frame.size.height / tiles;
+                        int ti;
+                        if (count > tiles) count = tiles;
+                        for (ti = 0; ti < count; ti++) {
+                            re.DrawStretchPic(
+                                0.0,
+                                m_frame.size.height - th * (ti + 1),
+                                m_frame.size.width,
+                                th,
+                                0, 0, 1, 1,
+                                m_statbar_material->GetMaterial()
+                            );
+                        }
+                        break;
+                    }
+
                     fvWidth = m_frame.size.width / m_vVirtualScale[0]
                             / uii.Rend_GetShaderWidth(m_statbar_material->GetMaterial());
                     fvHeight = m_frame.size.height / m_vVirtualScale[1]

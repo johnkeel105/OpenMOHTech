@@ -125,6 +125,7 @@ typedef struct {
 	   flat authored-texture plane; no FFT waves, foam contour
 	   or invented glint (those belong to ocean/river). */
 	qboolean reflective;
+	image_t *envImg;
 	char diffuseTex[256], envTex[256], falloffTex[256],
 		maskTex[256];
 	float uvTiling[4], uvSpeed[4], uvTiling2[2], uvSpeed2[2];
@@ -235,12 +236,12 @@ static void PA_ObjectLight( const float nrm[3], float sunScale,
 	for ( ch = 0; ch < 3; ch++ ) {
 		float amb = pa_ambient[ch] * ambScale *
 			( gndAmb[ch] + ( skyAmb[ch] - gndAmb[ch] ) * hemi );
-		lit[ch] = amb + pa_sunColor[ch] * 0.92f * wrap * sunScale;
+		lit[ch] = amb + pa_sunColor[ch] * 1.05f * wrap * sunScale;
 	}
 }
 
 /* Generated material shaders, cached by diffuse|lightmap|blend. */
-#define PA_MAX_MAT_SHADERS 512
+#define PA_MAX_MAT_SHADERS 2048
 typedef struct {
 	char key[512];
 	shader_t *shader;
@@ -306,6 +307,136 @@ static image_t *PA_FindTex( const char *ref ) {
 	return NULL;
 }
 
+/* Lightmap textures are authored half-range for a 2x multiply
+   (inset median ~0.40 shell_start, sunlit max ~0.62; mesh
+   lightmaps same convention, cf. default_2x template): retail
+   DX9 light stage doubles them before the postfx grade.
+   GL1 vertex colour caps at 1, so pre-scale the image x2
+   (clamped) on upload.  Cached by ref; clamp wrap (lightmap
+   UVs are atlases, REPEAT bleeds neighbouring charts). */
+#define PA_MAX_LM2X 512
+static struct { char ref[MAX_QPATH]; image_t *img; } pa_lm2x[PA_MAX_LM2X];
+static int pa_numLm2x;
+static image_t *PA_FindLightmap( const char *ref ) {
+	int i;
+	byte *pic = NULL;
+	int w = 0, h = 0, px;
+	char alt[MAX_QPATH], iname[MAX_QPATH];
+	image_t *img;
+	if ( !ref[0] ) return NULL;
+	for ( i = 0; i < pa_numLm2x; i++ ) {
+		if ( !Q_stricmp( pa_lm2x[i].ref, ref ) ) {
+			return pa_lm2x[i].img;
+		}
+	}
+	Q_strncpyz( alt, ref, sizeof( alt ) );
+	if ( !( R_LoadRawImage( alt, &pic, &w, &h ) && pic && w > 0 ) ) {
+		int len = strlen( alt );
+		if ( len > 4 && !Q_stricmp( alt + len - 4, ".tga" ) ) {
+			Q_strncpyz( alt + len - 4, ".dds",
+				sizeof( alt ) - ( len - 4 ) );
+			R_LoadRawImage( alt, &pic, &w, &h );
+		}
+	}
+	if ( !pic || w <= 0 || h <= 0 ) {
+		/* legacy lm.tga -> textures/Lightmaps/<map>/<base>_182
+		   fallback lives in PA_FindTex; keep it for refs the
+		   raw loader cannot resolve (no 2x there). */
+		img = PA_FindTex( ref );
+	} else {
+		for ( px = 0; px < w * h; px++ ) {
+			int ch;
+			for ( ch = 0; ch < 3; ch++ ) {
+				int v = pic[px * 4 + ch] * 2;
+				pic[px * 4 + ch] =
+					(byte)( v > 255 ? 255 : v );
+			}
+			pic[px * 4 + 3] = 255;
+		}
+		Com_sprintf( iname, sizeof( iname ), "*pa_lm2x_%i",
+			pa_numLm2x );
+		img = R_CreateImageOld( iname, pic, w, h, 1, 1,
+			r_picmip->integer, qtrue, qtrue, 0,
+			GL_CLAMP, GL_CLAMP );
+		ri.Free( pic );
+	}
+	if ( pa_numLm2x < PA_MAX_LM2X ) {
+		Q_strncpyz( pa_lm2x[pa_numLm2x].ref, ref,
+			sizeof( pa_lm2x[0].ref ) );
+		pa_lm2x[pa_numLm2x].img = img;
+		pa_numLm2x++;
+	}
+	return img;
+}
+
+/* Sky cards: clamp, or REPEAT wraps the opposite edge into
+   the card border (visible seam at card corners/horizon). */
+static image_t *PA_FindTexClamp( const char *ref ) {
+	image_t *img;
+	char alt[MAX_QPATH];
+	int len;
+	if ( !ref[0] ) return NULL;
+	img = R_FindImageFileOld( ref, qtrue, r_picmip->integer,
+		qfalse, GL_CLAMP, GL_CLAMP );
+	if ( img ) return PA_TexLog( img );
+	len = strlen( ref );
+	if ( len > 4 && !Q_stricmp( ref + len - 4, ".tga" ) ) {
+		Q_strncpyz( alt, ref, sizeof( alt ) );
+		Q_strncpyz( alt + len - 4, ".dds",
+			sizeof( alt ) - ( len - 4 ) );
+		img = R_FindImageFileOld( alt, qtrue,
+			r_picmip->integer, qfalse, GL_CLAMP, GL_CLAMP );
+		if ( img ) return PA_TexLog( img );
+	}
+	return NULL;
+}
+
+/* .lum InstanceMaterialOverride: per-instance lightmap baked
+   for this placement (textures/Lightmaps/<map>/<mat>lm_<id>).
+   Parsed since the .wld loader landed but never applied:
+   reused buildings got the generic model lightmap or none
+   (Airfield 47/153 missing, bunkers lit wrong).  Set by
+   PA_BakeMeshGroups per group; PA_MeshShader consumes it. */
+static const char *pa_lmOverrideTex;
+static int pa_lmOverrideHits;
+static const char *PA_LmOverrideFor( const paWldInstance_t *inst,
+		const char *matName ) {
+	const paWldLightOverride_t *ov = PA_Wld_GetLightOverrides();
+	int i, n = PA_Wld_NumLightOverrides();
+	if ( !inst || !matName || !matName[0] ) return NULL;
+	for ( i = 0; i < n; i++ ) {
+		if ( ov[i].uniqueId == inst->uniqueId &&
+		     !Q_stricmp( ov[i].materialName, matName ) &&
+		     !Q_stricmp( ov[i].textureStage, "light" ) ) {
+			return ov[i].textureName;
+		}
+	}
+	return NULL;
+}
+/* MP models ship BLANK_MATERIAL: the .lum material_name is
+   the mesh-name suffix (Model_LOD_0_fuel_truck1 ->
+   fuel_truck1).  Shell tent carries real material names.
+   Try binding/material name, then mesh suffixes. */
+static const char *PA_LmOverrideForMesh(
+		const paWldInstance_t *inst,
+		const paGr2Mesh_t *mesh, const char *bindName ) {
+	const char *hit;
+	const char *p;
+	if ( bindName && ( hit = PA_LmOverrideFor( inst,
+			bindName ) ) ) return hit;
+	if ( ( hit = PA_LmOverrideFor( inst,
+			mesh->materialName ) ) ) return hit;
+	p = Q_stristr( mesh->name, "_LOD_0_" );
+	if ( p && ( hit = PA_LmOverrideFor( inst, p + 7 ) ) ) {
+		return hit;
+	}
+	p = Q_stristr( mesh->name, "_LOD0_" );
+	if ( p && ( hit = PA_LmOverrideFor( inst, p + 6 ) ) ) {
+		return hit;
+	}
+	return PA_LmOverrideFor( inst, mesh->name );
+}
+
 /* Authored surf/shore foam strip, by material identity, not a
    "_surf" substring (that also matched e.g. *_surface parts and
    missed Bataan's strip entirely): material name ending _Shore
@@ -339,36 +470,73 @@ static qboolean PA_IsSurfMaterial( const paGr2Mesh_t *mesh ) {
 	return qfalse;
 }
 
+static float PA_EnvStrength( const paGr2Mesh_t *mesh ) {
+	float ambLum = 0.2126f * pa_ambient[0]
+		+ 0.7152f * pa_ambient[1] + 0.0722f * pa_ambient[2];
+	float sunLum = 0.2126f * pa_sunColor[0]
+		+ 0.7152f * pa_sunColor[1] + 0.0722f * pa_sunColor[2];
+	float envLight = ambLum + 0.5f * sunLum;
+	float base;
+	if ( envLight < 0.12f ) envLight = 0.12f;
+	if ( envLight > 0.85f ) envLight = 0.85f;
+	base = mesh->specular > 0.0f ?
+			( mesh->specular > 0.35f ? 0.35f : mesh->specular ) :
+		mesh->envTex[0] ?
+			( !Q_stricmp( mesh->metamaterial,
+				"metallic_lit_20" ) ? 0.10f : 0.035f ) :
+		mesh->normalTex[0] && !mesh->lightmapTex[0] ? 0.12f :
+			0.0f;
+	return base * envLight;
+}
+
 static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 	char key[512];
 	int i;
 	image_t *diffuse = NULL, *lightmap = NULL, *env = NULL;
 	shader_t *shader;
 	char name[MAX_QPATH];
-	if ( !mesh->diffuseTex[0] && !mesh->lightmapTex[0] ) {
+	/* .lum per-instance lightmap wins over the generic
+	   model lightmap (and supplies one where the model
+	   ships none) */
+	const char *lmTex = pa_lmOverrideTex ? pa_lmOverrideTex :
+		mesh->lightmapTex;
+	if ( !mesh->diffuseTex[0] && !lmTex[0] ) {
 		pa_matFlat++;
 		return pa_flatShader;
 	}
-	Com_sprintf( key, sizeof( key ), "%s|%s|%s|%s|%g|%i|%i|%i|%i|%i|%g|%g|%g|%i",
-		mesh->diffuseTex, mesh->lightmapTex, mesh->metamaterial,
+	Com_sprintf( key, sizeof( key ), "%s|%s|%s|%s|%g|%i|%i|%i|%i|%i|%g|%g|%g|%i|%.2f",
+		mesh->diffuseTex, lmTex, mesh->metamaterial,
 		mesh->envTex, mesh->specular,
 		mesh->alphaBlend, mesh->alphaTest, pa_fullbright,
 		mesh->cullMode, mesh->fogEnable, mesh->uvScroll[0],
-		mesh->uvScroll[1], mesh->uvRotateSpeed, mesh->throb );
+		mesh->uvScroll[1], mesh->uvRotateSpeed, mesh->throb,
+		pa_ambient[1] + 0.5f * pa_sunColor[1] );
 	for ( i = 0; i < pa_numMatShaders; i++ ) {
 		if ( !strcmp( pa_matShaders[i].key, key ) )
 			return pa_matShaders[i].shader;
 	}
 	if ( mesh->diffuseTex[0] ) {
-		diffuse = PA_FindTex( mesh->diffuseTex );
+		diffuse = pa_fullbright ?
+			PA_FindTexClamp( mesh->diffuseTex ) :
+			PA_FindTex( mesh->diffuseTex );
 		if ( diffuse ) pa_texDiffuseOk++; else pa_texDiffuseMiss++;
 	}
-	if ( mesh->lightmapTex[0] ) {
-		lightmap = PA_FindTex( mesh->lightmapTex );
+	if ( lmTex[0] ) {
+		lightmap = PA_FindLightmap( lmTex );
 		if ( lightmap ) pa_texLightmapOk++; else pa_texLightmapMiss++;
 	}
 	if ( mesh->envTex[0] ) {
 		env = PA_FindTex( mesh->envTex );
+	} else if ( mesh->normalTex[0] && !pa_fullbright &&
+			!lightmap ) {
+		/* Authored bump surface (vehicles/props:
+		   default_lit/bumpmap normal+diffuse, no env
+		   stage): retail specular is sun x normal-map.
+		   GL1 stand-in is a low fresnel env sheen with
+		   the authored sunset cubemap; normal detail
+		   itself is the deferred per-pixel pass. */
+		env = PA_FindTex(
+			"textures/ocean/sunset_cubemap.tga" );
 	}
 	if ( !diffuse && !lightmap ) {
 		pa_matFlat++;
@@ -437,12 +605,12 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 			   nofog, same as skybox; -1 unknown = fogged */
 			pa_fullbright || mesh->fogEnable == 0,
 			pa_fullbright ? 3 : mesh->cullMode,
-			mesh->specular > 0.0f ?
-				( mesh->specular > 1.0f ? 1.0f : mesh->specular ) :
-			mesh->envTex[0] ?
-				( !Q_stricmp( mesh->metamaterial,
-					"metallic_lit_20" ) ? 0.18f : 0.06f ) :
-				0.0f,
+			/* Env sheen is lit by the map, not constant: the
+			   additive fresnel stage ignored PGlobalLight, so
+			   guns/props carried a full sunset reflection
+			   indoors and on night maps, brighter than their
+			   diffuse.  PA_EnvStrength scales by map light. */
+			PA_EnvStrength( mesh ),
 			mesh->uvScroll[0], mesh->uvScroll[1],
 			mesh->uvRotateSpeed, mesh->throb );
 		pa_matAssigned++;
@@ -451,7 +619,7 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 		"lightmap=%s env=%s specular=%g blend=%i atest=%i cull=%i\n",
 		mesh->name, mesh->materialName, mesh->metamaterial,
 		mesh->diffuseTex,
-		mesh->lightmapTex, mesh->envTex, mesh->specular,
+		lmTex, mesh->envTex, mesh->specular,
 		mesh->alphaBlend, mesh->alphaTest, mesh->cullMode );
 	if ( pa_numMatShaders < PA_MAX_MAT_SHADERS ) {
 		Q_strncpyz( pa_matShaders[pa_numMatShaders].key, key,
@@ -481,6 +649,8 @@ static shader_t *PA_GroupShader( const paGr2Mesh_t *mesh,
 	Q_strncpyz( copy.metamaterial, bind->metamaterial,
 		sizeof( copy.metamaterial ) );
 	Q_strncpyz( copy.envTex, bind->envTex, sizeof( copy.envTex ) );
+	Q_strncpyz( copy.normalTex, bind->normalTex,
+		sizeof( copy.normalTex ) );
 	copy.specular = bind->specular;
 	copy.alphaBlend = bind->alphaBlend;
 	copy.alphaTest = bind->alphaTest;
@@ -1649,9 +1819,12 @@ static int PA_BakeMesh( const paWldInstance_t *inst, const paGr2Mesh_t *mesh,
 						dv->color[0] = dv->color[1] =
 							dv->color[2] = 255;
 					} else if ( meshShader != pa_flatShader &&
-						   mesh->lightmapTex[0] ) {
+						   ( mesh->lightmapTex[0] ||
+						     pa_lmOverrideTex ) ) {
+						/* lightmap stage is 2x now;
+						   vertex stays neutral */
 						for ( ch = 0; ch < 3; ch++ )
-							dv->color[ch] = PA_Graded( 1.12f, ch );
+							dv->color[ch] = PA_Graded( 1.0f, ch );
 					} else if ( meshShader != pa_flatShader ) {
 						for ( ch = 0; ch < 3; ch++ )
 							dv->color[ch] = PA_Graded( lit[ch], ch );
@@ -2007,7 +2180,7 @@ static qboolean PA_BakeTerrain( void ) {
 			}
 			Q_strncpyz( pa_insetRef[k], ref,
 				sizeof( pa_insetRef[k] ) );
-			pa_insetImg[k] = PA_FindTex( ref );
+			pa_insetImg[k] = PA_FindLightmap( ref );
 			Com_sprintf( sname, sizeof( sname ), "<pa_ter_inset%i>", k + 1 );
 			pa_insetShader[k] = pa_insetImg[k] ?
 				R_PA_CreateLayerShader( sname, pa_insetImg[k], 4 ) : NULL;
@@ -2212,7 +2385,8 @@ static qboolean PA_BakeTerrain( void ) {
 			if ( ti < 0 || ti >= ntex ) continue;
 			for ( v = 0; v < 289; v++ ) {
 				int a = pass == 0 ? 255 :
-					vertp[v * 36 + 32 + ( pass - 1 )];
+					vertp[v * 36 + ( pass == 3 ? 35 :
+						32 + ( pass - 1 ) )];
 				if ( a > 0 ) { anyAlpha = 1; break; }
 			}
 			if ( !anyAlpha ) continue;
@@ -2263,7 +2437,7 @@ static qboolean PA_BakeTerrain( void ) {
 					dv->color[1] = PA_Graded( vp[29] / 255.0f, 1 );
 					dv->color[2] = PA_Graded( vp[30] / 255.0f, 2 );
 				}
-				dv->color[3] = pass == 0 ? 255 : vp[32 + ( pass - 1 )];
+				dv->color[3] = pass == 0 ? 255 : vp[pass == 3 ? 35 : 32 + ( pass - 1 )];
 				if ( v == 0 ) {
 					VectorCopy( dv->xyz, surf->bounds[0] );
 					VectorCopy( dv->xyz, surf->bounds[1] );
@@ -2907,6 +3081,7 @@ static void PA_WaterVolMaterial( paWaterVol_t *vol,
 			vol->waveAngle, vol->waveAmp );
 		return;
 	}
+	Q_strncpyz( vol->envTex, def->env, sizeof( vol->envTex ) );
 	cst = PA_XMat_FindConst( def, "Deep Color" );
 	if ( cst ) for ( ch = 0; ch < 3; ch++ ) {
 		vol->deep[ch] = cst->vector[ch];
@@ -3023,10 +3198,28 @@ static void PA_BakeWater( const paWldInstance_t *instances, int num ) {
 				env ? "ok" : "MISSING" );
 			continue;
 		}
-		PA_WaterGridSurf( vol->x0, vol->x1, vol->y0, vol->y1,
-			vol->z, 24, 24,
-			R_PA_CreateLayerShader( "<pa_water>", NULL, 3 ),
-			qfalse, 0, vol );
+		{
+			/* Ocean fresnel: authored reflect stage
+			   at grazing angles (shell camera is low;
+			   retail ocean is mostly sky reflection,
+			   not a deep-colour sheet).  Env stage
+			   ONE_MINUS_DOT is the fresnel term. */
+			image_t *env = vol->envTex[0] ?
+				PA_FindTex( vol->envTex ) : NULL;
+			char sname[64];
+			Com_sprintf( sname, sizeof( sname ),
+				"<pa_ocean_%i>", vi );
+			vol->envImg = env;
+			PA_WaterGridSurf( vol->x0, vol->x1, vol->y0,
+				vol->y1, vol->z, 24, 24,
+				env ? R_PA_CreateMaterialShader(
+					sname, NULL, NULL, env,
+					qtrue, qfalse, qfalse, 3, 0.55f,
+					0.0f, 0.0f, 0.0f, qfalse ) :
+				R_PA_CreateLayerShader(
+					"<pa_water>", NULL, 3 ),
+				qfalse, 0, vol );
+		}
 		{
 			srfTriangles_t *ws = PA_WaterGridSurf(
 				vol->x0, vol->x1, vol->y0, vol->y1,
@@ -3128,6 +3321,15 @@ static void PA_BakeWater( const paWldInstance_t *instances, int num ) {
 					pa_waterTiles[pa_numWaterTiles].nearSurf =
 						PA_WaterGridSurf( tx0, tx1,
 						ty0, ty1, vol->z + 1, tnx, tny,
+						vol->envImg ?
+						R_PA_CreateMaterialShader(
+							"<pa_ocean_near>",
+							NULL, NULL,
+							vol->envImg,
+							qtrue, qfalse,
+							qfalse, 3, 0.55f,
+							0.0f, 0.0f, 0.0f,
+							qfalse ) :
 						R_PA_CreateLayerShader(
 						"<pa_water_near>", NULL, 3 ),
 						qtrue, base, vol );
@@ -3518,16 +3720,29 @@ static int PA_BakeMeshGroups( const paWldInstance_t *inst,
 	}
 	if ( mesh->numGroups <= 1 || !mesh->groups ||
 			( r_pa_trigroups && !r_pa_trigroups->integer ) ) {
-		return PA_BakeMesh( inst, mesh, m, color,
+		int r;
+		pa_lmOverrideTex = PA_LmOverrideForMesh( inst,
+			mesh, NULL );
+		if ( pa_lmOverrideTex ) pa_lmOverrideHits++;
+		r = PA_BakeMesh( inst, mesh, m, color,
 			PA_MeshShader( mesh ), instMin, instMax,
 			0, -1, qtrue );
+		pa_lmOverrideTex = NULL;
+		return r;
 	}
 	for ( gi = 0; gi < mesh->numGroups; gi++ ) {
 		const paGr2TriGroup_t *gr = &mesh->groups[gi];
+		int bi;
 		if ( gr->triCount <= 0 ) continue;
+		bi = PA_Gr2_GroupBindingIndex( mesh, gr );
+		pa_lmOverrideTex = PA_LmOverrideForMesh( inst, mesh,
+			bi > 0 ? mesh->materialBindings[bi].name :
+				NULL );
+		if ( pa_lmOverrideTex ) pa_lmOverrideHits++;
 		chunks += PA_BakeMesh( inst, mesh, m, color,
 			PA_GroupShader( mesh, gr ), instMin, instMax,
 			gr->triFirst, gr->triCount, gi == 0 );
+		pa_lmOverrideTex = NULL;
 	}
 	return chunks;
 }
@@ -3588,16 +3803,42 @@ static void PA_BakeSkybox( const char *mapName ) {
 	   margin, floor below baked min. */
 	{
 		float need = 15000.0f, cx = 0.0f, cy = 0.0f;
-		float floorZ = strstr( mapName, "dm/" ) ? -200.0f : 446.0f;
+		/* floor well below water/terrain horizon: cards
+		   ending at scene base left a seam line where
+		   sky met ocean at grazing angles (shells) */
+		float floorZ = strstr( mapName, "dm/" ) ? -2000.0f : -1000.0f;
+		/* authored sky_extent (half-extent, MP maps
+		   6000..12000) / sky_altitude where present */
+		{
+			const char *ents = ri.CM_EntityString();
+			const char *hit;
+			float v;
+			if ( ents && ( hit = strstr( ents,
+					"\"sky_extent\"" ) ) &&
+			     sscanf( hit + 12, " \" %f", &v ) == 1 &&
+			     v > 1000.0f && v * 2.0f > need ) {
+				need = v * 2.0f;
+			}
+			if ( ents && ( hit = strstr( ents,
+					"\"sky_altitude\"" ) ) &&
+			     sscanf( hit + 14, " \" %f", &v ) == 1 &&
+			     v > -4000.0f && v < 8000.0f ) {
+				/* altitude = card centre height;
+				   floor follows from card height
+				   (extent z ~ half xy) */
+				float fz = v - need * 0.25f;
+				if ( fz < floorZ ) floorZ = fz;
+			}
+		}
 		if ( pa_haveBounds ) {
 			float ex = pa_bakedMax[0] - pa_bakedMin[0];
 			float ey = pa_bakedMax[1] - pa_bakedMin[1];
-			need = ( ex > ey ? ex : ey ) + 8000.0f;
-			if ( need < 15000.0f ) need = 15000.0f;
+			float cover = ( ex > ey ? ex : ey ) + 8000.0f;
+			if ( cover > need ) need = cover;
 			cx = 0.5f * ( pa_bakedMin[0] + pa_bakedMax[0] );
 			cy = 0.5f * ( pa_bakedMin[1] + pa_bakedMax[1] );
-			if ( pa_bakedMin[2] - 500.0f < floorZ ) {
-				floorZ = pa_bakedMin[2] - 500.0f;
+			if ( pa_bakedMin[2] - 2000.0f < floorZ ) {
+				floorZ = pa_bakedMin[2] - 2000.0f;
 			}
 		}
 		scale = need / extent;
@@ -3909,6 +4150,8 @@ void R_InitPAWorld( const char *mapName ) {
 			PA_Gr2_CacheCount(), ri.Milliseconds() );
 	}
 
+	pa_lmOverrideTex = NULL;
+	pa_lmOverrideHits = 0;
 	pa_grade[0] = pa_grade[1] = pa_grade[2] = 1.0f;
 	pa_gradeAdd[0] = pa_gradeAdd[1] = pa_gradeAdd[2] = 0.0f;
 	pa_gradeSat = 1.0f;
@@ -4037,6 +4280,50 @@ void R_InitPAWorld( const char *mapName ) {
 				}
 				ri.Free( text );
 				ri.FS_FreeFile( buf );
+			}
+		}
+		/* BSP worldspawn global_light_* is the editor
+		   authored sun; .wld PGlobalLight normally mirrors
+		   it exactly, but Wake's .wld ships generic
+		   0.2/0.8 grey where the BSP authors moonlight
+		   233 242 255 / ambient 44 50 68.  Prefer BSP
+		   colour/ambient when present (0..255). */
+		{
+			const char *es = ri.CM_EntityString();
+			static const char *sunKeys[2] = {
+				"\"global_light_color\"",
+				"\"Global_light_color\"" };
+			static const char *ambKeys[2] = {
+				"\"global_light_ambientcolor\"",
+				"\"Global_light_ambientcolor\"" };
+			int ki;
+			for ( ki = 0; es && ki < 2; ki++ ) {
+				const char *hit = strstr( es, sunKeys[ki] );
+				float v[3];
+				if ( hit && sscanf( hit + strlen( sunKeys[ki] ),
+						" \" %f %f %f", &v[0], &v[1],
+						&v[2] ) == 3 &&
+				     ( v[0] > 1.0f || v[1] > 1.0f ||
+				       v[2] > 1.0f ) ) {
+					pa_sunColor[0] = v[0] / 255.0f;
+					pa_sunColor[1] = v[1] / 255.0f;
+					pa_sunColor[2] = v[2] / 255.0f;
+					break;
+				}
+			}
+			for ( ki = 0; es && ki < 2; ki++ ) {
+				const char *hit = strstr( es, ambKeys[ki] );
+				float v[3];
+				if ( hit && sscanf( hit + strlen( ambKeys[ki] ),
+						" \" %f %f %f", &v[0], &v[1],
+						&v[2] ) == 3 &&
+				     ( v[0] > 1.0f || v[1] > 1.0f ||
+				       v[2] > 1.0f ) ) {
+					pa_ambient[0] = v[0] / 255.0f;
+					pa_ambient[1] = v[1] / 255.0f;
+					pa_ambient[2] = v[2] / 255.0f;
+					break;
+				}
 			}
 		}
 		ri.Printf( PRINT_ALL, "PA_Light: ambient %.3f %.3f %.3f sun "
@@ -4283,9 +4570,10 @@ void R_InitPAWorld( const char *mapName ) {
 	ri.Printf( PRINT_ALL,
 		"PA_World: materials %i generated, %i flat fallback; "
 		"diffuse textures %i ok %i missing (placeholder), "
-		"lightmaps %i ok %i missing\n",
+		"lightmaps %i ok %i missing, lum overrides %i/%i applied\n",
 		pa_matAssigned, pa_matFlat, pa_texDiffuseOk,
-		pa_texDiffuseMiss, pa_texLightmapOk, pa_texLightmapMiss );
+		pa_texDiffuseMiss, pa_texLightmapOk, pa_texLightmapMiss,
+		pa_lmOverrideHits, PA_Wld_NumLightOverrides() );
 	if ( pa_haveBounds ) {
 		ri.Printf( PRINT_ALL,
 			"PA_World: baked scene bounds (%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n",
@@ -4309,6 +4597,7 @@ int R_PA_WorldActive( void ) {
 static void PA_ShellAmbient( void );
 static void PA_ViewModelFrame( void );
 static void PA_PlayerBodiesFrame( void );
+static void PA_MgTurretFrame( void );
 static void PA_ExplosivesFrame( void );
 
 void R_AddPAWorldSurfaces( void ) {
@@ -4345,6 +4634,7 @@ void R_AddPAWorldSurfaces( void ) {
 	PA_ShellAmbient();
 	PA_ViewModelFrame();
 	PA_PlayerBodiesFrame();
+	PA_MgTurretFrame();
 	PA_ExplosivesFrame();
 }
 
@@ -7546,9 +7836,21 @@ typedef struct paVmCache_s {
 	const paGr2Anim_t *animReload2, *animReloadSingle, *animReloadEnd;
 	const paGr2Anim_t *animPullout, *animPutaway, *animCharge;
 	const paGr2Anim_t *animRechamber, *animAimRechamber;
+	const paGr2Anim_t *animMelee; /* fps *_melee (bash) */
 	float fireRate, chargeRate, reloadRate, rechamberRate;
-	int gunBone, eyesBone;
+	int gunBone, eyesBone, propBone;
 	float muzzleX;	/* weapon bounds max x (barrel tip, local) */
+	vec3_t muzzle;	/* tag_barrel bone pos, weapon local game axes */
+	vec3_t eject;	/* tag_eject bone pos, weapon local */
+	/* reload clip/drum/shell model (anims_*.hag framed
+	   attachmodel): drawn at the posed JO_prop (JO_gun for
+	   Garand/Arisaka/JPN44/Riot) during reload.  Was
+	   missing on every gun, FP and TP. */
+	paAmbSurf_t clipSurfs[PA_VM_MAX_SURFS];
+	int numClipSurfs;
+	paAmbSurf_t clipSurfsNE[PA_VM_MAX_SURFS];
+	int numClipSurfsNE;
+	int clipJoint;	/* 0 JO_prop, 1 JO_gun */
 	qboolean init, failed;
 	vec3_t offset;	/* JO_gun-JO_eyes, game axes fwd/left/up */
 	vec3_t axis[3];	/* JO_gun local X/Y/Z in game axes */
@@ -7572,6 +7874,9 @@ static cvar_t *pa_vm_reload_kind, *pa_vm_reload_need;
 static cvar_t *pa_vm_reload_empty, *pa_vm_clip;
 static cvar_t *pa_vm_charge_seq, *pa_vm_charge_on;
 static float pa_vmChargeSeqSeen, pa_vmChargeT;
+static cvar_t *pa_vm_bash_seq, *pa_mg_on;
+static float pa_vmBashSeqSeen, pa_vmBashT;
+static int pa_vmBashIdx = -1;
 static int pa_vmKickIdx = -1, pa_vmReloadIdx = -1, pa_vmChargeIdx = -1;
 static int pa_vmReloadKindCur, pa_vmReloadNeedCur, pa_vmReloadEmptyCur;
 /* weapon switch sequence: putaway(old) then pullout(new),
@@ -7580,6 +7885,9 @@ static int pa_vmReloadKindCur, pa_vmReloadNeedCur, pa_vmReloadEmptyCur;
 static int pa_vmSwitchFrom = -1;
 static float pa_vmSwitchT;
 static int pa_vmDrawIdx = -1;
+static vec3_t pa_vmPropOffset;	/* posed JO_prop rel JO_eyes */
+static vec3_t pa_vmPropAxis[3];
+static qboolean pa_vmPropOk;
 static float pa_vmPutDur;
 
 /* viewmodel mesh path from the retail .hag (setup path+skelmodel);
@@ -7622,6 +7930,43 @@ static qboolean PA_VmModelPath( int idx, char *out, int outSize ) {
 	return qtrue;
 }
 
+/* Reload attach models from anims_*.hag framed attachmodel
+   lines (empty-clip and not-empty variants; NULL = retail
+   authors none, e.g. Springfield/Model97 stripper reload).
+   Joint JO_gun for Garand/Arisaka/JPN44/Riot shell, else
+   JO_prop (the support hand). */
+static const struct { const char *empty, *notEmpty; int joint; }
+pa_clipModels[PA_NUM_WEAPONS] = {
+	{ "models/weapons/us_colt45/us_colt45_clip.gr2",
+	  "models/weapons/us_colt45/us_colt45_clip_notempty.gr2", 0 },
+	{ "models/weapons/us45/us45_clip_full_left.gr2", NULL, 0 },
+	{ "models/weapons/nambu_pistol/nambu_pistol_clip.gr2",
+	  "models/weapons/nambu_pistol/nambu_pistol_clip_notempty.gr2", 0 },
+	{ "models/weapons/us_garand/us_garand_clip.gr2", NULL, 1 },
+	{ "models/weapons/m1_carbine/m1_carbine_clip.gr2",
+	  "models/weapons/m1_carbine/m1_carbine_clip_notempty.gr2", 0 },
+	{ NULL, NULL, 0 },
+	{ "models/weapons/us_springfieldsniper/us_springfieldsniper_clip.gr2",
+	  NULL, 0 },
+	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL, 1 },
+	{ "models/weapons/jpn_44/jpn_44_clip.gr2", NULL, 1 },
+	{ NULL, NULL, 0 },
+	{ "models/weapons/thompson/thompson_drum.gr2",
+	  "models/weapons/thompson/thompson_drum_notempty.gr2", 0 },
+	{ "models/weapons/thompson/thompson30_clip.gr2",
+	  "models/weapons/thompson/thompson30_clip_notempty.gr2", 0 },
+	{ "models/weapons/reising/reising_clip.gr2",
+	  "models/weapons/reising/reising_clip_notempty.gr2", 0 },
+	{ "models/weapons/smgtype100/smgtype100_clip.gr2",
+	  "models/weapons/smgtype100/smgtype100_clip_notempty.gr2", 0 },
+	{ "models/weapons/us_johnson/us_johnson_clip.gr2",
+	  "models/weapons/us_johnson/us_johnson_clip_notempty.gr2", 0 },
+	{ "models/weapons/us_bar/us_bar_clip.gr2",
+	  "models/weapons/us_bar/us_bar_clip_notempty.gr2", 0 },
+	{ "models/weapons/jpn_model96lmg/jpn_model96lmg_clip.gr2",
+	  "models/weapons/jpn_model96lmg/jpn_model96lmg_clip_notempty.gr2", 0 },
+	{ "models/weapons/us_riot/us_riot_shell.gr2", NULL, 1 },
+};
 static paVmCache_t *PA_VmLoad( int idx ) {
 	paVmCache_t *vm = &pa_vmCache[idx];
 	const paGr2Model_t *model, *arms;
@@ -7825,6 +8170,57 @@ static paVmCache_t *PA_VmLoad( int idx ) {
 		}
 	}
 	vm->muzzleX = model->maxs[0];
+	/* exact barrel tip: retail fire entry tagspawn
+	   tag_barrel; the flash used bounds max-x at gun-origin
+	   height, off the barrel axis on every gun */
+	VectorSet( vm->muzzle, model->maxs[0], 0, 0 );
+	VectorSet( vm->eject, model->maxs[0] * 0.4f, 0, 2 );
+	{
+		int bi2;
+		for ( bi2 = 0; bi2 < model->numBones; bi2++ ) {
+			if ( !Q_stricmp( model->bones[bi2].name,
+			                 "tag_barrel" )
+			     || !Q_stricmp( model->bones[bi2].name,
+			                    "tag_barrel_fx" ) ) {
+				VectorCopy( model->bones[bi2].worldPos,
+				            vm->muzzle );
+			} else if ( !Q_stricmp( model->bones[bi2].name,
+			                        "tag_eject" ) ) {
+				VectorCopy( model->bones[bi2].worldPos,
+				            vm->eject );
+			}
+		}
+		ri.Printf( PRINT_ALL,
+			"PA_ViewModel[%i]: tag_barrel (%.1f %.1f %.1f) "
+			"tag_eject (%.1f %.1f %.1f) boundsX %.1f\n",
+			idx, vm->muzzle[0], vm->muzzle[1], vm->muzzle[2],
+			vm->eject[0], vm->eject[1], vm->eject[2],
+			vm->muzzleX );
+	}
+	/* reload clip model surfs */
+	if ( idx < 18 && pa_clipModels[idx].empty ) {
+		const paGr2Model_t *cm = PA_Gr2_LoadModel(
+			pa_clipModels[idx].empty );
+		vm->clipJoint = pa_clipModels[idx].joint;
+		if ( cm && !cm->failed ) {
+			vm->numClipSurfs = PA_AmbBuildModel(
+				cm, vm->clipSurfs, PA_VM_MAX_SURFS );
+		}
+		if ( pa_clipModels[idx].notEmpty ) {
+			cm = PA_Gr2_LoadModel(
+				pa_clipModels[idx].notEmpty );
+			if ( cm && !cm->failed ) {
+				vm->numClipSurfsNE = PA_AmbBuildModel(
+					cm, vm->clipSurfsNE,
+					PA_VM_MAX_SURFS );
+			}
+		}
+		ri.Printf( PRINT_ALL,
+			"PA_ViewModel[%i]: reload clip surfs %i/%i "
+			"joint %s\n", idx, vm->numClipSurfs,
+			vm->numClipSurfsNE,
+			vm->clipJoint ? "JO_gun" : "JO_prop" );
+	}
 	/* arms anims via the fps_anims_*.hag alias table (see
 	   paVmCache_t): most are <prefix>_<alias>.gr2, the
 	   exceptions below are where retail alias != filename
@@ -7833,13 +8229,21 @@ static paVmCache_t *PA_VmLoad( int idx ) {
 		char base[MAX_QPATH], path[MAX_QPATH];
 		const char *idle = pa_weapons[idx].armsIdle;
 		int len = (int)strlen( idle );
-		vm->gunBone = vm->eyesBone = -1;
+		vm->gunBone = vm->eyesBone = vm->propBone = -1;
 		vm->fireRate = vm->chargeRate = 1.0f;
 		vm->reloadRate = vm->rechamberRate = 1.0f;
 		if ( gun && eyes ) {
+			int bi3;
 			vm->gunBone = (int)( gun - arms->bones );
 			vm->eyesBone = (int)( eyes - arms->bones );
 			vm->poseModel = arms;
+			for ( bi3 = 0; bi3 < arms->numBones; bi3++ ) {
+				if ( !Q_stricmp( arms->bones[bi3].name,
+				                 "JO_prop" ) ) {
+					vm->propBone = bi3;
+					break;
+				}
+			}
 		}
 		if ( len > 9 && !Q_stricmp( idle + len - 9, "_idle.gr2" ) ) {
 			const char *fireSuf = "_fire", *reloadSuf = "_reload";
@@ -7874,6 +8278,7 @@ static paVmCache_t *PA_VmLoad( int idx ) {
 				vm->field = PA_Gr2_LoadAnim( fullpath ); \
 				} while ( 0 )
 			PA_VM_ANIM( animFire, fireSuf );
+			PA_VM_ANIM( animMelee, "_melee" );
 			PA_VM_ANIM( animReload, reloadSuf );
 			if ( idx < 18 ) {
 				PA_VM_ANIM( animAimIdle, "_aim_idle" );
@@ -7981,17 +8386,44 @@ static paVmCache_t *PA_VmLoad( int idx ) {
    78/63/59, specular 0, env = sunset_cubemap).  Normal-map
    perturbation of the diffuse term is the remaining GL1
    approximation. */
+/* Smoothed sun visibility at the eye (PA_SunVisibility raycast,
+   resampled after moving 24u like the shell guys): indoors the
+   gun kept full sun through the roof. */
+static float pa_vmSunVis = 1.0f;
+static vec3_t pa_vmSunVisPos;
+static qboolean pa_vmSunVisValid;
+static void PA_VmUpdateSunVis( void ) {
+	vec3_t delta;
+	float target;
+	VectorSubtract( tr.refdef.vieworg, pa_vmSunVisPos, delta );
+	if ( pa_vmSunVisValid
+	     && DotProduct( delta, delta ) < 24.0f * 24.0f ) {
+		return;
+	}
+	VectorCopy( tr.refdef.vieworg, pa_vmSunVisPos );
+	pa_vmSunVisValid = qtrue;
+	target = PA_SunVisibilityEx( tr.refdef.vieworg, -1, 0.0f );
+	pa_vmSunVis += ( target - pa_vmSunVis ) * 0.35f;
+	if ( Q_fabs( target - pa_vmSunVis ) < 0.02f ) {
+		pa_vmSunVis = target;
+	}
+}
+
 static void PA_VmLight( const vec3_t normal, byte color[4],
 		float scale ) {
 	float d = DotProduct( normal, pa_toSun );
 	float bright = ( r_pa_vm_brightness ?
 		r_pa_vm_brightness->value : 1.0f ) * scale;
+	/* occluded-interior factors match the shell guys */
+	float sunScale = 0.10f + 0.90f * pa_vmSunVis;
+	float ambScale = 0.82f + 0.18f * pa_vmSunVis;
 	int ch;
 	if ( d < 0.0f ) d = 0.0f;
 	if ( bright < 0.1f ) bright = 0.1f;
 	if ( bright > 2.0f ) bright = 2.0f;
 	for ( ch = 0; ch < 3; ch++ ) {
-		float lit = pa_ambient[ch] + pa_sunColor[ch] * d;
+		float lit = pa_ambient[ch] * ambScale
+			+ pa_sunColor[ch] * d * sunScale;
 		color[ch] = PA_Graded( lit * bright, ch );
 	}
 	color[3] = 255;
@@ -8008,8 +8440,14 @@ static void PA_VmLight( const vec3_t normal, byte color[4],
    We draw inside the main refdef instead of a second pass,
    so map each authored camera-space vert (cf,cr,cu) to the
    main-pass vert with identical NDC:
-     cf' = r_znear + (cf - 0.5)         (retail near plane
-           lands on the main near plane; authored depth kept)
+     cf' = r_znear + (cf - 0.5) * 0.02  (depth-compressed:
+           retail's FP pass has its own z_near/z_far and clears
+           depth, so the gun never clips into a building; with
+           authored depth in the main pass the barrel vanished
+           into walls within ~35u.  Compression keeps the rig
+           inside r_znear..r_znear+0.8, in front of any wall the
+           eye can reach, monotonic so arms/gun self-sort is
+           unchanged.  NDC identical either way.)
      cr' = cr * (cf'/cf) * tan(mainFovX/2)/tan(vmFovX/2)
      cu' = cu * (cf'/cf) * tan(mainFovY/2)/tan(vmFovY/2)
    vmFovY is the retail 56; vmFovX follows the viewport
@@ -8021,6 +8459,7 @@ static void PA_VmLight( const vec3_t normal, byte color[4],
    retail's near plane does.  r_pa_vm_fovscale/depthscale
    remain as override multipliers; 1 = exact retail. */
 static float paVmTanRatioX = 1.0f, paVmTanRatioY = 1.0f;
+static float paVmLastK = 1.0f; /* PA_VmProject xy scale (muzzle flash) */
 #define PA_VM_ZNEAR 0.5f
 static qboolean PA_VmProject( float cf, float cr, float cu,
 		float *ocf, float *ocr, float *ocu ) {
@@ -8032,9 +8471,13 @@ static qboolean PA_VmProject( float cf, float cr, float cu,
 	if ( fs < 0.05f ) fs = 0.05f;
 	if ( fs > 2.0f ) fs = 2.0f;
 	cf2 = ( r_znear ? r_znear->value : 4.0f )
-		+ ( cf - PA_VM_ZNEAR ) * ds;
+		+ ( cf - PA_VM_ZNEAR ) * ds * 0.02f;
 	if ( cf2 < 0.1f ) cf2 = 0.1f;
+	if ( cf2 > ( r_znear ? r_znear->value : 4.0f ) + 0.8f ) {
+		cf2 = ( r_znear ? r_znear->value : 4.0f ) + 0.8f;
+	}
 	k = ( cf > PA_VM_ZNEAR ? cf2 / cf : 1.0f ) * fs;
+	paVmLastK = k;
 	*ocf = cf2;
 	*ocr = cr * k * paVmTanRatioX;
 	*ocu = cu * k * paVmTanRatioY;
@@ -8085,6 +8528,8 @@ static void PA_ViewModelFrame( void ) {
 		pa_vm_reload_empty = ri.Cvar_Get( "pa_vm_reload_empty", "0", 0 );
 		pa_vm_clip = ri.Cvar_Get( "pa_vm_clip", "0", 0 );
 		pa_vm_charge_seq = ri.Cvar_Get( "pa_vm_charge_seq", "0", 0 );
+		pa_vm_bash_seq = ri.Cvar_Get( "pa_vm_bash_seq", "0", 0 );
+		pa_mg_on = ri.Cvar_Get( "pa_mg_on", "0", 0 );
 		pa_vm_charge_on = ri.Cvar_Get( "pa_vm_charge_on", "0", 0 );
 		pa_aim_frac = ri.Cvar_Get( "pa_aim_frac", "0", 0 );
 		pa_vm_kick_mag = ri.Cvar_Get( "pa_vm_kick_mag", "0", 0 );
@@ -8092,16 +8537,24 @@ static void PA_ViewModelFrame( void ) {
 		pa_vmKickSeqSeen = pa_vm_kick_seq->value;
 		pa_vmReloadSeqSeen = pa_vm_reload_seq->value;
 		pa_vmChargeSeqSeen = pa_vm_charge_seq->value;
+		pa_vmBashSeqSeen = pa_vm_bash_seq->value;
 	}
 	if ( !r_pa_viewmodel->integer ||
 	     ( !pa_viewmodel_on->integer && !r_pa_vm_force->integer ) ||
 	     !R_PA_WorldActive() ) {
 		return;
 	}
+	/* mounted on a map MG: hands are on the gun, no FP
+	   personal weapon */
+	if ( pa_mg_on && pa_mg_on->integer
+	     && !r_pa_vm_force->integer ) {
+		return;
+	}
 	/* shell menus have func_shellcamera; MP/SP maps do not */
 	if ( PA_ShellEnsureEnts() && pa_shellCamPresent ) {
 		return;
 	}
+	PA_VmUpdateSunVis();
 	idx = pa_weapon_index->integer;
 	if ( idx < 0 || idx >= PA_NUM_WEAPONS ) {
 		idx = PA_DEFAULT_WEAPON;
@@ -8128,6 +8581,14 @@ static void PA_ViewModelFrame( void ) {
 		     && pa_vmKickT > pa_vmReloadT ) {
 			pa_vmReloadDurCur = 0.0f; /* early-out fire */
 		}
+	}
+	if ( pa_vm_bash_seq->value != pa_vmBashSeqSeen ) {
+		pa_vmBashSeqSeen = pa_vm_bash_seq->value;
+		pa_vmBashT = now * 0.001f;
+		pa_vmBashIdx = idx;
+		pa_vmSwitchFrom = -2;
+		ri.Printf( PRINT_ALL,
+			"PA_ViewModel: bash anim start [%i]\n", idx );
 	}
 	if ( pa_vm_charge_seq->value != pa_vmChargeSeqSeen ) {
 		pa_vmChargeSeqSeen = pa_vm_charge_seq->value;
@@ -8285,6 +8746,13 @@ static void PA_ViewModelFrame( void ) {
 			if ( vmAnim && vmAnim->failed ) {
 				vmAnim = NULL;
 			}
+		} else if ( pa_vmBashIdx == idx && vm->animMelee
+		            && !vm->animMelee->failed
+		            && now * 0.001f - pa_vmBashT
+		               < vm->animMelee->duration ) {
+			/* right-click bash: fps *_melee arms anim */
+			vmAnim = vm->animMelee;
+			vmAnimT = now * 0.001f - pa_vmBashT;
 		} else if ( pa_vm_charge_on->integer
 		            && pa_vmChargeIdx == idx
 		            && vm->animCharge && !vm->animCharge->failed ) {
@@ -8379,6 +8847,32 @@ static void PA_ViewModelFrame( void ) {
 			VectorNormalize( vmAxis[a2] );
 		}
 		vmAnimOk = qtrue;
+		/* posed JO_prop for the reload clip model */
+		pa_vmPropOk = qfalse;
+		if ( vm->propBone >= 0 ) {
+			const paGr2Bone_t *pb =
+				&vm->poseModel->bones[vm->propBone];
+			const float *mp = &poseMats[vm->propBone * 12];
+			vec3_t propPosed;
+			for ( r2 = 0; r2 < 3; r2++ ) {
+				propPosed[r2] = mp[r2*4+0] * pb->worldPos[0]
+					+ mp[r2*4+1] * pb->worldPos[1]
+					+ mp[r2*4+2] * pb->worldPos[2]
+					+ mp[r2*4+3];
+			}
+			VectorSubtract( propPosed, eyesPosed,
+			                pa_vmPropOffset );
+			for ( a2 = 0; a2 < 3; a2++ ) {
+				for ( r2 = 0; r2 < 3; r2++ ) {
+					pa_vmPropAxis[a2][r2] =
+						mp[r2*4+0] * pb->worldAxis[a2][0]
+						+ mp[r2*4+1] * pb->worldAxis[a2][1]
+						+ mp[r2*4+2] * pb->worldAxis[a2][2];
+				}
+				VectorNormalize( pa_vmPropAxis[a2] );
+			}
+			pa_vmPropOk = qtrue;
+		}
 	}
 	VectorCopy( tr.refdef.viewaxis[0], fwd );
 	VectorCopy( tr.refdef.viewaxis[2], up );
@@ -8476,6 +8970,101 @@ static void PA_ViewModelFrame( void ) {
 		VectorCopy( origin, as->surf->localOrigin );
 		R_AddDrawSurf( (surfaceType_t *)as->surf, as->shader, 0 );
 	}
+	/* Reload clip/drum/shell model at the posed joint
+	   (anims_*.hag attachmodel window, approximated as the
+	   middle of the reload; segmented guns show it through
+	   the single-round phase).  Missing on all guns before. */
+	if ( pa_vmReloadDurCur > 0 && pa_vmReloadIdx == idx
+	     && ( vm->numClipSurfs || vm->numClipSurfsNE ) ) {
+		float reloadAge = now * 0.001f - pa_vmReloadT;
+		float frac = pa_vmReloadDurCur > 0
+			? reloadAge / pa_vmReloadDurCur : 0.0f;
+		if ( frac > 0.08f && frac < 0.92f ) {
+			paAmbSurf_t *clipSurfs = vm->clipSurfs;
+			int numClip = vm->numClipSurfs;
+			vec3_t clipOrigin, clipAxis[3];
+			int a3, si3;
+			if ( !pa_vmReloadEmptyCur && vm->numClipSurfsNE ) {
+				clipSurfs = vm->clipSurfsNE;
+				numClip = vm->numClipSurfsNE;
+			}
+			if ( vm->clipJoint == 1 || !pa_vmPropOk ) {
+				VectorCopy( origin, clipOrigin );
+				memcpy( clipAxis, gunAxis,
+				        sizeof( clipAxis ) );
+			} else {
+				VectorCopy( tr.refdef.vieworg, clipOrigin );
+				VectorMA( clipOrigin,
+					pa_vmPropOffset[0]
+						+ r_pa_vm_fwd->value
+						- kick * 1.6f * kickScale,
+					fwd, clipOrigin );
+				VectorMA( clipOrigin,
+					-( pa_vmPropOffset[1] )
+						+ r_pa_vm_right->value,
+					right, clipOrigin );
+				VectorMA( clipOrigin,
+					pa_vmPropOffset[2]
+						- r_pa_vm_down->value
+						+ kick * 0.7f * kickScale,
+					up, clipOrigin );
+				for ( a3 = 0; a3 < 3; a3++ ) {
+					int ch;
+					for ( ch = 0; ch < 3; ch++ ) {
+						clipAxis[a3][ch] =
+							fwd[ch]
+								* pa_vmPropAxis[a3][0]
+							- right[ch]
+								* pa_vmPropAxis[a3][1]
+							+ up[ch]
+								* pa_vmPropAxis[a3][2];
+					}
+				}
+			}
+			for ( si3 = 0; si3 < numClip; si3++ ) {
+				paAmbSurf_t *as = &clipSurfs[si3];
+				for ( v = 0; v < as->surf->numVerts; v++ ) {
+					const float *sp = &as->srcPos[v * 3];
+					const float *sn = &as->srcNrm[v * 3];
+					drawVert_t *dv = &as->surf->verts[v];
+					vec3_t rel;
+					float cf, cr, cu;
+					int ch;
+					for ( ch = 0; ch < 3; ch++ ) {
+						dv->xyz[ch] = clipOrigin[ch]
+							+ clipAxis[2][ch] * sp[0]
+							+ clipAxis[0][ch] * sp[1]
+							+ clipAxis[1][ch] * sp[2];
+						dv->normal[ch] =
+							clipAxis[2][ch] * sn[0]
+							+ clipAxis[0][ch] * sn[1]
+							+ clipAxis[1][ch] * sn[2];
+					}
+					VectorNormalize( dv->normal );
+					VectorSubtract( dv->xyz,
+						tr.refdef.vieworg, rel );
+					PA_VmProject(
+						DotProduct( rel, fwd ),
+						DotProduct( rel, right ),
+						DotProduct( rel, up ),
+						&cf, &cr, &cu );
+					for ( ch = 0; ch < 3; ch++ ) {
+						dv->xyz[ch] =
+							tr.refdef.vieworg[ch]
+							+ fwd[ch] * cf
+							+ right[ch] * cr
+							+ up[ch] * cu;
+					}
+					PA_VmLight( dv->normal, dv->color,
+					            1.0f );
+				}
+				VectorCopy( clipOrigin,
+				            as->surf->localOrigin );
+				R_AddDrawSurf( (surfaceType_t *)as->surf,
+				               as->shader, 0 );
+			}
+		}
+	}
 	/* Muzzle flash: retail fire anim entry tagspawn tag_barrel
 	   (muzzle_hotspot_2sd sprite, life 0.03) + tagdlight never
 	   executed in the PA path -- no flash at all.  Crossed
@@ -8517,14 +9106,21 @@ static void PA_ViewModelFrame( void ) {
 					"PA_ViewModel: muzzle flash shader %s\n",
 					img ? "muzzle_hotpoint" : "flat fallback" );
 			}
-			/* barrel tip through the same exact projection */
+			/* exact barrel tip: tag_barrel bone through
+			   the same transform + projection as the gun
+			   verts (was bounds max-x at origin height,
+			   off-axis on every gun) */
 			for ( ch = 0; ch < 3; ch++ ) {
-				tip[ch] = origin[ch] + gunAxis[2][ch] * vm->muzzleX;
+				tip[ch] = origin[ch]
+					+ gunAxis[2][ch] * vm->muzzle[0]
+					+ gunAxis[0][ch] * vm->muzzle[1]
+					+ gunAxis[1][ch] * vm->muzzle[2];
 			}
 			VectorSubtract( tip, tr.refdef.vieworg, rel );
 			PA_VmProject( DotProduct( rel, fwd ),
 				DotProduct( rel, right ), DotProduct( rel, up ),
 				&cf, &cr, &cu );
+			size *= paVmLastK; /* compressed depth: angular size */
 			for ( ch = 0; ch < 3; ch++ ) {
 				tip[ch] = tr.refdef.vieworg[ch] + fwd[ch] * cf
 					+ right[ch] * cr + up[ch] * cu;
@@ -8550,6 +9146,126 @@ static void PA_ViewModelFrame( void ) {
 			VectorCopy( tip, flashSurf->localOrigin );
 			R_AddDrawSurf( (surfaceType_t *)flashSurf,
 				flashShader, 0 );
+		}
+	}
+	/* Fire effects (retail fire entry tagspawn): shell
+	   eject at tag_eject + muzzle smoke at tag_barrel were
+	   missing entirely; only the flash quad existed.
+	   Small world-space pool: brass casing quad with
+	   gravity/bounce-less fall (authored velocity 70,
+	   accel -800, life 2) and a smoke sprite (life 0.3,
+	   authored alpha ~0.2) drifting up/forward. */
+	{
+		static struct { vec3_t pos, vel; float born, life;
+			int kind; } fx[64];
+		static int fxNext;
+		static float fxKickSeen = -1.0f;
+		static srfTriangles_t *fxSurf;
+		static shader_t *fxSmokeShader, *fxShellShader;
+		float nowS = now * 0.001f;
+		int fi;
+		if ( pa_vm_kick_seq->value != fxKickSeen ) {
+			vec3_t ep, mp;
+			int ch;
+			fxKickSeen = pa_vm_kick_seq->value;
+			for ( ch = 0; ch < 3; ch++ ) {
+				ep[ch] = origin[ch]
+					+ gunAxis[2][ch] * vm->eject[0]
+					+ gunAxis[0][ch] * vm->eject[1]
+					+ gunAxis[1][ch] * vm->eject[2];
+				mp[ch] = origin[ch]
+					+ gunAxis[2][ch] * vm->muzzle[0]
+					+ gunAxis[0][ch] * vm->muzzle[1]
+					+ gunAxis[1][ch] * vm->muzzle[2];
+			}
+			/* shell casing */
+			VectorCopy( ep, fx[fxNext].pos );
+			for ( ch = 0; ch < 3; ch++ ) {
+				fx[fxNext].vel[ch] = right[ch] * 55.0f
+					+ up[ch] * 65.0f + fwd[ch] * 10.0f;
+			}
+			fx[fxNext].born = nowS;
+			fx[fxNext].life = 1.2f;
+			fx[fxNext].kind = 0;
+			fxNext = ( fxNext + 1 ) & 63;
+			/* muzzle smoke */
+			VectorCopy( mp, fx[fxNext].pos );
+			for ( ch = 0; ch < 3; ch++ ) {
+				fx[fxNext].vel[ch] = fwd[ch] * 35.0f
+					+ up[ch] * 18.0f;
+			}
+			fx[fxNext].born = nowS;
+			fx[fxNext].life = 0.45f;
+			fx[fxNext].kind = 1;
+			fxNext = ( fxNext + 1 ) & 63;
+		}
+		if ( !fxSurf ) {
+			image_t *img = PA_FindTex(
+				"textures/vfx/environmental/alphas/"
+				"dust_smoke_dyn02.dds" );
+			fxSurf = PA_AmbNewSurf( 4, 6 );
+			fxSurf->indexes[0] = 0; fxSurf->indexes[1] = 1;
+			fxSurf->indexes[2] = 2; fxSurf->indexes[3] = 0;
+			fxSurf->indexes[4] = 2; fxSurf->indexes[5] = 3;
+			fxSmokeShader = img
+				? R_PA_CreateMaterialShader( "<pa_muzzlesmoke>",
+					img, NULL, NULL, qtrue, qfalse,
+					qtrue, 3, 0.0f, 0.0f, 0.0f, 0.0f,
+					qfalse )
+				: pa_flatShader;
+			fxShellShader = pa_flatShader;
+			ri.Printf( PRINT_ALL,
+				"PA_ViewModel: fire fx smoke %s\n",
+				img ? "dust_smoke_dyn02" : "flat fallback" );
+		}
+		for ( fi = 0; fi < 64; fi++ ) {
+			float age = nowS - fx[fi].born;
+			vec3_t pos;
+			float size;
+			int q, ch;
+			if ( fx[fi].life <= 0 || age < 0
+			     || age > fx[fi].life ) {
+				continue;
+			}
+			for ( ch = 0; ch < 3; ch++ ) {
+				pos[ch] = fx[fi].pos[ch]
+					+ fx[fi].vel[ch] * age;
+			}
+			if ( fx[fi].kind == 0 ) {
+				pos[2] -= 400.0f * age * age;
+				size = 0.55f;
+			} else {
+				size = 2.0f + age * 14.0f;
+			}
+			for ( q = 0; q < 4; q++ ) {
+				drawVert_t *dv = &fxSurf->verts[q];
+				float sx = ( q & 1 ) ? 1.0f : -1.0f;
+				float sy = ( q & 2 ) ? 1.0f : -1.0f;
+				for ( ch = 0; ch < 3; ch++ ) {
+					dv->xyz[ch] = pos[ch]
+						+ right[ch] * sx * size
+						+ up[ch] * sy * size;
+					dv->normal[ch] = fwd[ch];
+				}
+				dv->st[0] = ( q & 1 ) ? 1.0f : 0.0f;
+				dv->st[1] = ( q & 2 ) ? 1.0f : 0.0f;
+				if ( fx[fi].kind == 0 ) {
+					dv->color[0] = 210;
+					dv->color[1] = 160;
+					dv->color[2] = 60;
+					dv->color[3] = 255;
+				} else {
+					float a = 0.35f
+						* ( 1.0f - age / fx[fi].life );
+					dv->color[0] = dv->color[1]
+						= dv->color[2] = 200;
+					dv->color[3] = (byte)( a * 255.0f );
+				}
+			}
+			VectorCopy( pos, fxSurf->localOrigin );
+			R_AddDrawSurf( (surfaceType_t *)fxSurf,
+				fx[fi].kind ? fxSmokeShader
+				            : fxShellShader, 0 );
 		}
 	}
 	/* FPS arms: srcPos already JO_eyes-relative game axes
@@ -8736,8 +9452,12 @@ static void PA_ExplosivesFrame( void ) {
 						+ left[ch] * sn[1] + up[ch] * nz;
 				}
 				VectorNormalize( dv->normal );
-				PA_ObjectLight( dv->normal, 1.0f, 1.0f,
-					dv->color );
+				{
+					float lit[3];
+					PA_ObjectLight( dv->normal, 1.0f, 1.0f, lit );
+					for ( ch = 0; ch < 3; ch++ )
+						dv->color[ch] = PA_Graded( lit[ch], ch );
+				}
 				dv->color[3] = 255;
 			}
 			VectorCopy( e->origin, as->surf->localOrigin );
@@ -8841,6 +9561,26 @@ static const paGr2Anim_t *PA_BodyAnim( const char *name ) {
 	return pa_bodyAnimCache[i].anim;
 }
 #define PA_BODY_DEATH_ANIM "/models/characters/animation/AI/xxsxx_Death_FinalShot.gr2"
+/* anims_shared.hag directional death set; index is the
+   server-packed variant (hit loc/dir/stance/speed).  Was
+   one generic finalshot for every death. */
+static const char *pa_deathAnims[15] = {
+	"/models/characters/animation/AI/xxsxx_Death_FinalShot.gr2",
+	"/models/characters/animation/AI/xxxxx_death_hit_back01.gr2",
+	"/models/characters/animation/AI/xxsxx_death_chest01.gr2",
+	"/models/characters/animation/AI/xxsxx_death_head01.gr2",
+	"/models/characters/animation/AI/xxsxx_Death_LeftArm.gr2",
+	"/models/characters/animation/AI/xxsxx_Death_RightArm.gr2",
+	"/models/characters/animation/AI/xxsxx_Death_LeftLeg.gr2",
+	"/models/characters/animation/AI/xxsxx_Death_RightLeg.gr2",
+	"/models/characters/animation/AI/xxsxx_Death_Crotch.gr2",
+	"/models/characters/animation/AI/xxsxx_death_chest02.gr2",
+	"/models/characters/animation/AI/xxxxx_shot_running_2_back.gr2",
+	"/models/characters/animation/AI/xxxxx_shot_running_2_belly.gr2",
+	"/models/characters/animation/AI/xrcdx_CrouchAim_Death_Head_01.gr2",
+	"/models/characters/animation/AI/xrcdx_CrouchAim_Death_Chest_01.gr2",
+	"/models/characters/animation/AI/xmpdx_proneaim_death_chest_01.gr2",
+};
 /* Per weapon-class TP sets from anims_*.hag:
    m[class][stance]..., stance s/c/p, loco direction f/b/l/r.
    idle/fire/charge/equip indexed stand/crouch/prone,
@@ -9001,7 +9741,8 @@ typedef struct {
 	qboolean locoMoving;
 	int stance;
 	int airSinceMs;
-	qboolean wasReloading, wasAimCharge;
+	qboolean wasReloading, wasAimCharge, wasBashing;
+	int bashSinceMs;
 	int reloadSinceMs, reloadWeapon, reloadNeed;
 	qboolean reloadEmpty;
 	int aimSinceMs;
@@ -9249,6 +9990,8 @@ static void PA_PlayerBodiesFrame( void ) {
 		int numSpecs = 0;
 		int team, dead, firing, si, v, ch, state, force;
 		int widx, tpSlot;
+		int reloading = 0, onMg = 0;
+		qboolean reloadEmpty = qfalse;
 		float paPitch = 0.0f;
 		qboolean haveGun = qfalse;
 		qboolean animated;
@@ -9263,11 +10006,13 @@ static void PA_PlayerBodiesFrame( void ) {
 		firing = ( e->shaderRGBA[3] & 2 ) ? 1 : 0;
 		{
 			int stance = ( e->shaderRGBA[3] >> 3 ) & 3;
-			int reloading = ( e->shaderRGBA[3] & 4 ) ? 1 : 0;
+			reloading = ( e->shaderRGBA[3] & 4 ) ? 1 : 0;
+			int bashing = ( e->skinNum & PA_SKIN_BASH ) ? 1 : 0;
+			onMg = ( e->skinNum & PA_SKIN_MG ) ? 1 : 0;
 			int aimCharge = ( e->shaderRGBA[3] & 32 ) ? 1 : 0;
 			int reloadCount = ( e->skinNum & PA_SKIN_COUNT_MASK )
 				>> PA_SKIN_COUNT_SHIFT;
-			qboolean reloadEmpty =
+			reloadEmpty =
 				( e->skinNum & PA_SKIN_RELOAD_EMPTY )
 				? qtrue : qfalse;
 			const paTpClass_t *tc;
@@ -9391,6 +10136,10 @@ static void PA_PlayerBodiesFrame( void ) {
 				es->aimSinceMs = now;
 			}
 			es->wasAimCharge = aimCharge ? qtrue : qfalse;
+			if ( bashing && !es->wasBashing ) {
+				es->bashSinceMs = now;
+			}
+			es->wasBashing = bashing ? qtrue : qfalse;
 			if ( stance == PA_STANCE_AIR
 			     && es->stance != PA_STANCE_AIR ) {
 				es->airSinceMs = now;
@@ -9418,9 +10167,18 @@ static void PA_PlayerBodiesFrame( void ) {
 			force = r_pa_bodyanim_force->integer;
 			/* ---- locomotion base ---- */
 			if ( dead ) {
-				Q_strncpyz( locoName, "death",
-					sizeof( locoName ) );
-				locoAnim = PA_BodyAnim( PA_BODY_DEATH_ANIM );
+				int variant = reloadCount;
+				if ( variant < 0 || variant > 14 ) {
+					variant = 0;
+				}
+				Com_sprintf( locoName, sizeof( locoName ),
+				             "death%i", variant );
+				locoAnim = PA_BodyAnim(
+					pa_deathAnims[variant] );
+				if ( !locoAnim ) {
+					locoAnim = PA_BodyAnim(
+						PA_BODY_DEATH_ANIM );
+				}
 				locoTime = ( now - es->deadSinceMs )
 					* 0.001f;
 				locoLoop = qfalse;
@@ -9559,6 +10317,28 @@ static void PA_PlayerBodiesFrame( void ) {
 				} else {
 					upperTime = phaseT;
 				}
+				upperLoop = qfalse;
+				upperActive = upperAnim ? qtrue : qfalse;
+			} else if ( !dead && bashing ) {
+				/* right-click bash TP upper: generic
+				   class melee (anims_*.hag) */
+				const char *fn;
+				int cls = pa_weapons[widx].tpClass;
+				if ( cls == PA_TP_PISTOL ) {
+					fn = stance == PA_STANCE_CROUCH
+						? "mpcxx_melee" : "mpsxx_melee";
+				} else if ( cls == PA_TP_SMG ) {
+					fn = stance == PA_STANCE_CROUCH
+						? "mmcxx_melee" : "mmsxx_melee";
+				} else {
+					fn = stance == PA_STANCE_CROUCH
+						? "mrcxx_melee" : "mrsxx_melee";
+				}
+				Q_strncpyz( upperName, fn,
+				            sizeof( upperName ) );
+				upperAnim = PA_BodyAnim( fn );
+				upperTime = ( now - es->bashSinceMs )
+					* 0.001f;
 				upperLoop = qfalse;
 				upperActive = upperAnim ? qtrue : qfalse;
 			} else if ( !dead && aimCharge
@@ -10049,7 +10829,7 @@ static void PA_PlayerBodiesFrame( void ) {
 				as->shader, 0 );
 		}
 		/* third-person weapon at JO_gun (see pool comment) */
-		if ( haveGun && tpSlot < PA_TP_POOL ) {
+		if ( haveGun && !onMg && tpSlot < PA_TP_POOL ) {
 			paVmCache_t *vm = PA_VmLoad( widx );
 			if ( vm ) {
 				static qboolean tpLogged[PA_NUM_WEAPONS];
@@ -10196,6 +10976,168 @@ static void PA_PlayerBodiesFrame( void ) {
 				pa_tpPoolWeapon[tpSlot] = widx;
 			}
 		}
+		/* TP reload clip at JO_prop/JO_gun (attachmodel) */
+		if ( !dead && reloading && haveGun && !onMg
+		     && tpSlot < PA_TP_POOL ) {
+			paVmCache_t *vm = PA_VmLoad( widx );
+			if ( vm && ( vm->numClipSurfs
+			             || vm->numClipSurfsNE ) ) {
+				paAmbSurf_t *clipSurfs = vm->clipSurfs;
+				int numClip = vm->numClipSurfs;
+				vec3_t clipOrigin, clipAxis[3];
+				qboolean clipOk = qfalse;
+				int wsi;
+				if ( !reloadEmpty && vm->numClipSurfsNE ) {
+					clipSurfs = vm->clipSurfsNE;
+					numClip = vm->numClipSurfsNE;
+				}
+				if ( vm->clipJoint == 1 ) {
+					VectorCopy( gunOrigin, clipOrigin );
+					memcpy( clipAxis, gunAxis,
+					        sizeof( clipAxis ) );
+					clipOk = qtrue;
+				} else if ( animated && bt->models[0]
+				            && bt->models[0]->numBones
+				               <= 1024 ) {
+					const paGr2Model_t *bm =
+						bt->models[0];
+					int bi, propBone = -1;
+					for ( bi = 0; bi < bm->numBones;
+					      bi++ ) {
+						if ( !Q_stricmp(
+							bm->bones[bi].name,
+							"JO_prop" ) ) {
+							propBone = bi;
+							break;
+						}
+					}
+					if ( propBone >= 0 ) {
+						const paGr2Bone_t *pb =
+							&bm->bones[propBone];
+						const float *m;
+						int a, r2;
+						PA_BodyComputeMats( team, bm,
+							specs, numSpecs, mats );
+						m = &mats[propBone * 12];
+						for ( r2 = 0; r2 < 3; r2++ ) {
+							clipOrigin[r2] =
+								m[r2*4+0]
+								  * pb->worldPos[0]
+								+ m[r2*4+1]
+								  * pb->worldPos[1]
+								+ m[r2*4+2]
+								  * pb->worldPos[2]
+								+ m[r2*4+3];
+						}
+						for ( a = 0; a < 3; a++ ) {
+							for ( r2 = 0; r2 < 3;
+							      r2++ ) {
+								clipAxis[a][r2] =
+								m[r2*4+0]
+								  * pb->worldAxis[a][0]
+								+ m[r2*4+1]
+								  * pb->worldAxis[a][1]
+								+ m[r2*4+2]
+								  * pb->worldAxis[a][2];
+							}
+							VectorNormalize(
+								clipAxis[a] );
+						}
+						clipOk = qtrue;
+					}
+				}
+				if ( clipOk ) {
+					static paAmbSurf_t clipPool[PA_TP_POOL][8];
+					static int clipPoolWeapon[PA_TP_POOL];
+					if ( numClip > 8 ) numClip = 8;
+					for ( wsi = 0; wsi < numClip;
+					      wsi++ ) {
+						paAmbSurf_t *src =
+							&clipSurfs[wsi];
+						paAmbSurf_t *as =
+							&clipPool[tpSlot][wsi];
+						int wv;
+						if ( clipPoolWeapon[tpSlot]
+						     != widx + 1
+						     || !as->surf
+						     || as->surf->numVerts
+						        != src->surf->numVerts ) {
+							*as = *src;
+							as->surf = PA_AmbNewSurf(
+								src->surf->numVerts,
+								src->surf->numIndexes );
+							memcpy( as->surf->indexes,
+								src->surf->indexes,
+								sizeof( int )
+								* src->surf->numIndexes );
+						}
+						for ( wv = 0;
+						      wv < as->surf->numVerts;
+						      wv++ ) {
+							const float *sp =
+								&as->srcPos[wv * 3];
+							const float *sn =
+								&as->srcNrm[wv * 3];
+							drawVert_t *dv =
+								&as->surf->verts[wv];
+							float pp[3], pn[3];
+							int r2;
+							for ( r2 = 0; r2 < 3;
+							      r2++ ) {
+								pp[r2] =
+								  clipOrigin[r2]
+								  + clipAxis[2][r2]
+								    * sp[0]
+								  + clipAxis[0][r2]
+								    * sp[1]
+								  + clipAxis[1][r2]
+								    * sp[2];
+								pn[r2] =
+								  clipAxis[2][r2]
+								    * sn[0]
+								  + clipAxis[0][r2]
+								    * sn[1]
+								  + clipAxis[1][r2]
+								    * sn[2];
+							}
+							for ( ch = 0; ch < 3;
+							      ch++ ) {
+								dv->xyz[ch] =
+								  origin[ch]
+								  + fwd[ch] * pp[0]
+								  + left[ch] * pp[1]
+								  + up[ch] * pp[2];
+								dv->normal[ch] =
+								  fwd[ch] * pn[0]
+								  + left[ch] * pn[1]
+								  + up[ch] * pn[2];
+							}
+							VectorNormalize(
+								dv->normal );
+							{
+								float lit[3];
+								PA_ObjectLight(
+									dv->normal,
+									1.0f, 1.0f, lit );
+								for ( ch = 0; ch < 3;
+								      ch++ ) {
+									dv->color[ch] =
+									  PA_Graded(
+									    lit[ch], ch );
+								}
+							}
+							dv->color[3] = 255;
+						}
+						VectorCopy( origin,
+							as->surf->localOrigin );
+						R_AddDrawSurf(
+							(surfaceType_t *)as->surf,
+							as->shader, 0 );
+					}
+					clipPoolWeapon[tpSlot] = widx + 1;
+				}
+			}
+		}
 		drawnTeam[team]++;
 		drawn++;
 	}
@@ -10203,6 +11145,149 @@ static void PA_PlayerBodiesFrame( void ) {
 		lastDrawn = drawn;
 		ri.Printf( PRINT_ALL, "PA_Body: drawing %i player bodies\n",
 			drawn );
+	}
+}
+
+
+/* Mounted map MG: dynamic turret at the clamped aim
+   (pa_mg_* bridge from fgame).  The baked .wld instance
+   still draws the rest pose underneath -- known double
+   draw until bake suppression lands. */
+static void PA_MgTurretFrame( void ) {
+	static cvar_t *mgYaw, *mgPitch, *mgX, *mgY, *mgZ;
+	static cvar_t *mgFiring, *mgTurret;
+	static char cachedTurret[MAX_QPATH];
+	static paAmbSurf_t surfs[PA_VM_MAX_SURFS];
+	static int numSurfs;
+	static srfTriangles_t *flashSurf;
+	vec3_t origin, fwd, left;
+	float yaw, pitch, cy, sy, cp, sp, recoil;
+	int si, v, ch;
+	if ( !mgYaw ) {
+		mgYaw = ri.Cvar_Get( "pa_mg_yaw", "0", 0 );
+		mgPitch = ri.Cvar_Get( "pa_mg_pitch", "0", 0 );
+		mgX = ri.Cvar_Get( "pa_mg_x", "0", 0 );
+		mgY = ri.Cvar_Get( "pa_mg_y", "0", 0 );
+		mgZ = ri.Cvar_Get( "pa_mg_z", "0", 0 );
+		mgFiring = ri.Cvar_Get( "pa_mg_firing", "0", 0 );
+		mgTurret = ri.Cvar_Get( "pa_mg_turret", "", 0 );
+		if ( !pa_mg_on ) {
+			pa_mg_on = ri.Cvar_Get( "pa_mg_on", "0", 0 );
+		}
+	}
+	if ( !pa_mg_on->integer || !R_PA_WorldActive()
+	     || !mgTurret->string[0] ) {
+		return;
+	}
+	if ( Q_stricmp( cachedTurret, mgTurret->string ) ) {
+		char gr2[MAX_QPATH];
+		const paGr2Model_t *model = NULL;
+		Q_strncpyz( cachedTurret, mgTurret->string,
+		            sizeof( cachedTurret ) );
+		numSurfs = 0;
+		if ( PA_HagGr2Path( cachedTurret, gr2,
+		                    sizeof( gr2 ) ) ) {
+			model = PA_Gr2_LoadModel( gr2 );
+		}
+		if ( model && !model->failed ) {
+			numSurfs = PA_AmbBuildModel( model, surfs,
+			                             PA_VM_MAX_SURFS );
+		}
+		ri.Printf( PRINT_ALL,
+			"PA_MG: turret %s gr2 %s surfs %i\n",
+			cachedTurret, gr2, numSurfs );
+	}
+	if ( !numSurfs ) return;
+	yaw = mgYaw->value * (float)M_PI / 180.0f;
+	pitch = mgPitch->value * (float)M_PI / 180.0f;
+	cy = cosf( yaw ); sy = sinf( yaw );
+	cp = cosf( pitch ); sp = sinf( pitch );
+	VectorSet( fwd, cy, sy, 0 );
+	VectorSet( left, -sy, cy, 0 );
+	VectorSet( origin, mgX->value, mgY->value, mgZ->value );
+	recoil = mgFiring->integer
+		? 1.2f + 0.8f * sinf( ri.Milliseconds() * 0.09f )
+		: 0.0f;
+	/* Turret meshes are skinned (pitch bone); raw bind
+	   verts draw as slabs, and the baked .wld instance
+	   already shows the rest pose -- draw only the muzzle
+	   flash at the aimed barrel tip until skinned turret
+	   posing lands. */
+	for ( si = 0; si < 0 && si < numSurfs; si++ ) {
+		paAmbSurf_t *as = &surfs[si];
+		for ( v = 0; v < as->surf->numVerts; v++ ) {
+			const float *lp = &as->srcPos[v * 3];
+			const float *ln = &as->srcNrm[v * 3];
+			drawVert_t *dv = &as->surf->verts[v];
+			float px = lp[0] - recoil, pz = lp[2] - 40.0f;
+			float rx = px * cp + pz * sp;
+			float rz = 40.0f - px * sp + pz * cp;
+			float nx = ln[0] * cp + ln[2] * sp;
+			float nz = -ln[0] * sp + ln[2] * cp;
+			for ( ch = 0; ch < 3; ch++ ) {
+				dv->xyz[ch] = origin[ch]
+					+ fwd[ch] * rx + left[ch] * lp[1];
+				dv->normal[ch] = fwd[ch] * nx
+					+ left[ch] * ln[1];
+			}
+			dv->xyz[2] += rz;
+			dv->normal[2] += nz;
+			VectorNormalize( dv->normal );
+			{
+				float lit[3];
+				PA_ObjectLight( dv->normal, 1.0f, 1.0f,
+				                lit );
+				for ( ch = 0; ch < 3; ch++ ) {
+					dv->color[ch] = PA_Graded(
+						lit[ch], ch );
+				}
+			}
+			dv->color[3] = 255;
+		}
+		VectorCopy( origin, as->surf->localOrigin );
+		R_AddDrawSurf( (surfaceType_t *)as->surf,
+		               as->shader, 0 );
+	}
+	if ( mgFiring->integer ) {
+		/* muzzle flash at barrel tip */
+		vec3_t tip, right, up;
+		float px = 58.0f - recoil, pz = 8.0f;
+		float rx = px * cp + pz * sp;
+		float rz = 48.0f - px * sp + pz * cp;
+		int q;
+		if ( !flashSurf ) {
+			flashSurf = PA_AmbNewSurf( 4, 6 );
+			flashSurf->indexes[0] = 0;
+			flashSurf->indexes[1] = 1;
+			flashSurf->indexes[2] = 2;
+			flashSurf->indexes[3] = 0;
+			flashSurf->indexes[4] = 2;
+			flashSurf->indexes[5] = 3;
+		}
+		VectorCopy( origin, tip );
+		VectorMA( tip, rx, fwd, tip );
+		tip[2] += rz;
+		VectorCopy( tr.refdef.viewaxis[1], right );
+		VectorCopy( tr.refdef.viewaxis[2], up );
+		for ( q = 0; q < 4; q++ ) {
+			drawVert_t *dv = &flashSurf->verts[q];
+			float sx = ( q & 1 ) ? 1.0f : -1.0f;
+			float sy2 = ( q & 2 ) ? 1.0f : -1.0f;
+			for ( ch = 0; ch < 3; ch++ ) {
+				dv->xyz[ch] = tip[ch]
+					+ right[ch] * sx * 7.0f
+					+ up[ch] * sy2 * 7.0f;
+				dv->normal[ch] =
+					tr.refdef.viewaxis[0][ch];
+			}
+			dv->st[0] = ( q & 1 ) ? 1.0f : 0.0f;
+			dv->st[1] = ( q & 2 ) ? 1.0f : 0.0f;
+			dv->color[0] = 255; dv->color[1] = 190;
+			dv->color[2] = 80; dv->color[3] = 220;
+		}
+		VectorCopy( tip, flashSurf->localOrigin );
+		R_AddDrawSurf( (surfaceType_t *)flashSurf,
+		               pa_flatShader, 0 );
 	}
 }
 
