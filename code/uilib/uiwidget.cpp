@@ -2956,6 +2956,22 @@ void UIWidgetContainer::AlignPosition(void)
         m_frame.pos.y = areaY + (areaH - m_frame.size.height) * 0.5;
     }
 
+    if (IsPAFullscreenMenu()) {
+        // Loading/credits: container frame is cover-sized
+        // (1920x1440 at 1920x1080) but foreground children are
+        // authored on the fit-height canvas (640x480 at scale
+        // 2.25, pillarbox x=240).  Centring the cover frame put
+        // the container origin at (0,-180), so the loading bar
+        // rendered 240px left and 180px up at 16:9 (John:
+        // load screen off to the left; centred at 4:3 where
+        // areaX/areaY are 0).  Anchor the container at the
+        // canvas origin instead; the cover background
+        // re-centres itself against the parent origin in
+        // CenterPACoverBackground, so the art still fills.
+        m_frame.pos.x = areaX;
+        m_frame.pos.y = areaY;
+    }
+
     setFrame(m_frame);
     m_startingpos = m_frame.pos;
 }

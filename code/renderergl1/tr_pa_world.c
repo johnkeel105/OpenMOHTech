@@ -3124,8 +3124,8 @@ static void PA_WaterVolMaterial( paWaterVol_t *vol,
 			{
 				float a = vol->waveAngle *
 					(float)M_PI / 180.0f;
-				vol->waveDir[0] = cosf( a );
-				vol->waveDir[1] = sinf( a );
+				vol->waveDir[0] = -cosf( a );
+				vol->waveDir[1] = -sinf( a );
 			}
 		}
 		ri.Printf( PRINT_ALL,
@@ -3163,14 +3163,20 @@ static void PA_WaterVolMaterial( paWaterVol_t *vol,
 	}
 	cst = PA_XMat_FindConst( def, "Angle of the waves" );
 	if ( cst ) {
-		/* v.09 playtest: tide/foam travel flipped on
-		   every map with dir=(-cos a,-sin a) (the old
-		   "180 = shoreward +x" read).  Retail FFT
-		   angle convention in our world axes is
-		   travel = (cos a, sin a). */
+		/* Authored angle = direction waves come FROM:
+		   shell_start angle 180, ocean west of camp,
+		   terrain crosses z=424 at x~1400-1600, camp
+		   east -- shoreward travel is +x =
+		   -(cos 180, sin 180).  Phase k.wx - omega*t
+		   travels along +waveDir, so waveDir must be
+		   -(cos a, sin a).  v.10 flipped to (cos,sin)
+		   and John (video, shell beach) still saw
+		   waves travelling seaward; geometry settles
+		   the sign.  Foam wash already moves landward
+		   along the terrain gradient. */
 		float a = cst->vector[0] * (float)M_PI / 180.0f;
-		vol->waveDir[0] = cosf( a );
-		vol->waveDir[1] = sinf( a );
+		vol->waveDir[0] = -cosf( a );
+		vol->waveDir[1] = -sinf( a );
 	}
 	ri.Printf( PRINT_ALL,
 		"PA_World: water xmat %s deep %.3f %.3f %.3f shallow "
@@ -3545,7 +3551,7 @@ static void PA_WaterFrame( void ) {
 				slopeY * pa_toSun[1] ) * -14.0f;
 			crest = h / ( amp * 1.30f + 0.001f );
 			if ( crest > 0.55f ) {
-				glint += ( crest - 0.55f ) * 0.9f * shore;
+				glint += ( crest - 0.55f ) * 0.45f * shore;
 			}
 			if ( glint < 0.0f ) glint = 0.0f;
 			if ( glint > 1.0f ) glint = 1.0f;
@@ -3555,7 +3561,7 @@ static void PA_WaterFrame( void ) {
 			gv->xyz[2] = pa_waterTiles[tile].z + 2.5f + h;
 			gv->xyz[0] = dv->xyz[0];
 			gv->xyz[1] = dv->xyz[1];
-			gv->color[3] = (byte)( ( 14 + 95 * glint ) *
+			gv->color[3] = (byte)( ( 8 + 52 * glint ) *
 				( 0.35f + 0.65f * shore ) );
 		}
 		}
@@ -6047,6 +6053,12 @@ static void PA_ShellGuysFrame( int now, float dt );
    r_pa_mapfx 0 disables. */
 #define PA_FX_MAX_EMITTERS 128
 #define PA_FX_MAX_PARTS 512
+/* RB_CheckOverflow drops at verts >= SHADER_MAX_VERTEXES (2048):
+   a 512-quad surf is exactly 2048 verts and killed every MP map
+   load in v.10 (ERR_DROP on first frame -> stuck load screen).
+   Chunk particle surfs at 256 quads (1024 verts). */
+#define PA_FX_CHUNK_PARTS 256
+#define PA_FX_CHUNKS (PA_FX_MAX_PARTS / PA_FX_CHUNK_PARTS)
 enum { PA_FX_BATTLE = 0, PA_FX_LOWFOG, PA_FX_COLUMN, PA_FX_FIRE };
 typedef struct {
 	vec3_t pos;
@@ -6063,7 +6075,7 @@ typedef struct {
 static paFxEmitter_t pa_fxEmitters[PA_FX_MAX_EMITTERS];
 static int pa_fxNumEmitters;
 static paFxPart_t pa_fxParts[PA_FX_MAX_PARTS];
-static srfTriangles_t *pa_fxSurf[2];
+static srfTriangles_t *pa_fxSurf[2][PA_FX_CHUNKS];
 static shader_t *pa_fxShader[2];
 static unsigned pa_fxHash;
 static int pa_fxLastMs;
@@ -6231,7 +6243,7 @@ static void PA_FxInit( const char *ents ) {
 		counts[i]++;
 	}
 	if ( !pa_fxNumEmitters ) return;
-	if ( !pa_fxSurf[0] ) {
+	if ( !pa_fxSurf[0][0] ) {
 		image_t *smoke = PA_FindTex(
 			"textures/vfx/environmental/smoke_trailingsmoke.tga" );
 		image_t *fog = PA_FindTex(
@@ -6242,15 +6254,19 @@ static void PA_FxInit( const char *ents ) {
 		pa_fxShader[1] = R_PA_CreateLayerShader(
 			"<pa_mapfx_fog>", fog ? fog : smoke, 3 );
 		for ( t = 0; t < 2; t++ ) {
-			pa_fxSurf[t] = PA_AmbNewSurf(
-				PA_FX_MAX_PARTS * 4, PA_FX_MAX_PARTS * 6 );
-			for ( k = 0; k < PA_FX_MAX_PARTS; k++ ) {
-				pa_fxSurf[t]->indexes[k*6+0] = k*4+0;
-				pa_fxSurf[t]->indexes[k*6+1] = k*4+1;
-				pa_fxSurf[t]->indexes[k*6+2] = k*4+2;
-				pa_fxSurf[t]->indexes[k*6+3] = k*4+0;
-				pa_fxSurf[t]->indexes[k*6+4] = k*4+2;
-				pa_fxSurf[t]->indexes[k*6+5] = k*4+3;
+			int c;
+			for ( c = 0; c < PA_FX_CHUNKS; c++ ) {
+				pa_fxSurf[t][c] = PA_AmbNewSurf(
+					PA_FX_CHUNK_PARTS * 4,
+					PA_FX_CHUNK_PARTS * 6 );
+				for ( k = 0; k < PA_FX_CHUNK_PARTS; k++ ) {
+					pa_fxSurf[t][c]->indexes[k*6+0] = k*4+0;
+					pa_fxSurf[t][c]->indexes[k*6+1] = k*4+1;
+					pa_fxSurf[t][c]->indexes[k*6+2] = k*4+2;
+					pa_fxSurf[t][c]->indexes[k*6+3] = k*4+0;
+					pa_fxSurf[t][c]->indexes[k*6+4] = k*4+2;
+					pa_fxSurf[t][c]->indexes[k*6+5] = k*4+3;
+				}
 			}
 		}
 	}
@@ -6297,7 +6313,7 @@ static void PA_MapFxFrame( void ) {
 		PA_FxInit( ents );
 		pa_fxLastMs = now;
 	}
-	if ( !pa_fxNumEmitters || !pa_fxSurf[0] ) return;
+	if ( !pa_fxNumEmitters || !pa_fxSurf[0][0] ) return;
 	dt = ( now - pa_fxLastMs ) * 0.001f;
 	pa_fxLastMs = now;
 	if ( dt < 0.0f ) dt = 0.0f;
@@ -6352,7 +6368,8 @@ static void PA_MapFxFrame( void ) {
 			base = slot[pt->tex]++;
 			for ( k = 0; k < 4; k++ ) {
 				drawVert_t *dv =
-					&pa_fxSurf[pt->tex]->verts[base*4+k];
+					&pa_fxSurf[pt->tex][base / PA_FX_CHUNK_PARTS]
+						->verts[(base % PA_FX_CHUNK_PARTS)*4+k];
 				float lx = corner[k][0] * c -
 					corner[k][1] * s;
 				float ly = corner[k][0] * s +
@@ -6374,24 +6391,27 @@ static void PA_MapFxFrame( void ) {
 			}
 		}
 		for ( i = 0; i < 2; i++ ) {
-			int k;
+			int k, c;
 			/* collapse unused slots */
 			for ( k = slot[i]; k < PA_FX_MAX_PARTS; k++ ) {
 				int v;
 				for ( v = 0; v < 4; v++ ) {
 					drawVert_t *dv =
-						&pa_fxSurf[i]->verts[k*4+v];
+						&pa_fxSurf[i][k / PA_FX_CHUNK_PARTS]
+							->verts[(k % PA_FX_CHUNK_PARTS)*4+v];
 					VectorCopy( tr.refdef.vieworg,
 						dv->xyz );
 					dv->color[3] = 0;
 				}
 			}
-			if ( slot[i] > 0 ) {
-				VectorCopy( tr.refdef.vieworg,
-					pa_fxSurf[i]->localOrigin );
-				R_AddDrawSurf(
-					(surfaceType_t *)pa_fxSurf[i],
-					pa_fxShader[i], 0 );
+			for ( c = 0; c < PA_FX_CHUNKS; c++ ) {
+				if ( slot[i] > c * PA_FX_CHUNK_PARTS ) {
+					VectorCopy( tr.refdef.vieworg,
+						pa_fxSurf[i][c]->localOrigin );
+					R_AddDrawSurf(
+						(surfaceType_t *)pa_fxSurf[i][c],
+						pa_fxShader[i], 0 );
+				}
 			}
 		}
 	}
@@ -12443,6 +12463,14 @@ static void PA_DynamicStateReset( void ) {
 	pa_mgNumSurfs = 0;
 	pa_mgCachedTurret[0] = '\0';
 	pa_mgFlashSurf = NULL;
+	/* map-fx particle surfs are hunk-allocated too: drop them
+	   (and the entity hash) so the next map rebuilds instead
+	   of writing through stale pre-load hunk pointers */
+	memset( pa_fxSurf, 0, sizeof( pa_fxSurf ) );
+	pa_fxShader[0] = pa_fxShader[1] = NULL;
+	pa_fxHash = 0;
+	pa_fxNumEmitters = 0;
+	memset( pa_fxParts, 0, sizeof( pa_fxParts ) );
 }
 
 /* Preload dynamic models at map load instead of hitching on
