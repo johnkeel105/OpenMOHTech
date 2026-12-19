@@ -49,10 +49,12 @@ void RB_CheckOverflow( int verts, int indexes ) {
 	RB_EndSurface();
 
 	if ( verts >= SHADER_MAX_VERTEXES ) {
-		ri.Error(ERR_DROP, "RB_CheckOverflow: verts > MAX (%d > %d)", verts, SHADER_MAX_VERTEXES );
+		ri.Error(ERR_DROP, "RB_CheckOverflow: verts > MAX (%d > %d) shader %s", verts, SHADER_MAX_VERTEXES,
+			tess.shader ? tess.shader->name : "(null)" );
 	}
 	if ( indexes >= SHADER_MAX_INDEXES ) {
-		ri.Error(ERR_DROP, "RB_CheckOverflow: indices > MAX (%d > %d)", indexes, SHADER_MAX_INDEXES );
+		ri.Error(ERR_DROP, "RB_CheckOverflow: indices > MAX (%d > %d) shader %s", indexes, SHADER_MAX_INDEXES,
+			tess.shader ? tess.shader->name : "(null)" );
 	}
 
 	RB_BeginSurface(tess.shader);
