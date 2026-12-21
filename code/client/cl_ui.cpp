@@ -7715,10 +7715,29 @@ void UI_BeginLoad(const char *pszMapName)
             // bar, off in code since v.12) through the recursive
             // widget pass. AA/SH/BT paths are untouched.
             UIWidget *container = ui_pLoadingMenu->GetContainerWidget();
+            int       i;
 
-            container->PassEventToWidget("continuebutton", new Event(EV_Widget_Disable));
-            container->PassEventToWidget("loadingbar", new Event(EV_Widget_Disable));
-            container->PassEventToWidget("loadingbar_border", new Event(EV_Widget_Disable));
+            // PassEventToWidget stops at the first match and a
+            // disabled widget no longer matches, so repeat to
+            // catch duplicate-named widgets from postincludes.
+            for (i = 0; i < 8; i++) {
+                bool hit = container->PassEventToWidget("continuebutton", new Event(EV_Widget_Disable));
+
+                Com_Printf("UI: PA loading continuebutton disable pass %d hit=%d\n", i, hit ? 1 : 0);
+                if (!hit) {
+                    break;
+                }
+            }
+            for (i = 0; i < 8; i++) {
+                if (!container->PassEventToWidget("loadingbar", new Event(EV_Widget_Disable))) {
+                    break;
+                }
+            }
+            for (i = 0; i < 8; i++) {
+                if (!container->PassEventToWidget("loadingbar_border", new Event(EV_Widget_Disable))) {
+                    break;
+                }
+            }
         }
 
         loadName = "maps/";
