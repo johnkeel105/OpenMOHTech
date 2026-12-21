@@ -1784,10 +1784,13 @@ void UI_ClearBackground(void)
         }
         re.SetColor(NULL);
     }
-    if (paSplash) {
+    if (paSplash || Com_PADataMounted()) {
         // Regular PA load screen only: centred retail backdrop
-        // + logo, no OpenMOHTech bar/text over it. The per-map
-        // loading menu draws its own retail bar when it is up.
+        // + logo, no load bar over it (John, 2026-12-18: kill
+        // the bar we added, in code, no setting). The PA gate
+        // also covers the frames before the backdrop shaders
+        // materialise, so our gold splash bar/text below can
+        // never flash on Pacific data. AA keeps the splash.
         return;
     }
     re.SetColor(track);
@@ -7523,8 +7526,11 @@ void UI_BeginLoad(const char *pszMapName)
 
         if (cls.loading == LOAD_PROGRESS_LOAD) {
             ui_pLoadingMenu->PassEventToWidget("loadingflasher", new Event(EV_Widget_Disable));
-            ui_pLoadingMenu->PassEventToWidget("loadingbar", new Event(EV_Widget_Enable));
-            ui_pLoadingMenu->PassEventToWidget("loadingbar_border", new Event(EV_Widget_Enable));
+            // PA: load bar off in code, no setting (John,
+            // 2026-12-18) -- retail backdrop/logo only. AA/SH/BT
+            // loading menus keep their bar.
+            ui_pLoadingMenu->PassEventToWidget("loadingbar", new Event(Com_PADataMounted() ? EV_Widget_Disable : EV_Widget_Enable));
+            ui_pLoadingMenu->PassEventToWidget("loadingbar_border", new Event(Com_PADataMounted() ? EV_Widget_Disable : EV_Widget_Enable));
 
             currentLoadTime = 0;
         } else {
