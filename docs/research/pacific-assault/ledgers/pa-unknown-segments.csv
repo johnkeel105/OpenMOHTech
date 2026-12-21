@@ -1,0 +1,125 @@
+segment,candidates,unknown_functions,unknown_core_bytes,unknown_pct_of_segment_real,classified_functions,structural,mean_unknown_bytes,unknown_in_server_hash,top_direct_anchors,region_inference,region_basis
+0x400000,628,253,12571,42.81,338,37,49.7,183,ui_menu:73;mp_game:11;net_online:9,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x410000,364,216,23008,63.34,125,23,106.5,86,ui_menu:27;granny_animation:5;mp_game:4,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x420000,561,309,25006,58.52,219,33,80.9,190,ui_menu:34;audio:6;crt_stl:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x430000,487,324,26308,70.13,138,25,81.2,236,ui_menu:20;script:10;crt_stl:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x440000,283,177,36538,66.79,88,18,206.4,47,ui_menu:17;mp_game:6;audio:4,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x450000,532,196,19962,37.4,328,8,101.8,159,net_online:63;filesystem:8;ui_menu:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x460000,386,281,30721,72.8,105,0,109.3,254,net_online:14;profile_medals:4;filesystem:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x470000,445,343,46228,79.77,87,15,134.8,304,net_online:9,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x480000,396,221,30239,56.67,169,6,136.8,174,net_online:32;ui_menu:7,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x490000,445,400,53835,91.32,38,7,134.6,333,client_game:4;ui_menu:3;net_online:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x4a0000,314,195,27077,62.5,117,2,138.9,150,ui_menu:11;client_game:9;mp_game:4,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x4b0000,325,274,42049,85.89,45,6,153.5,232,client_game:7;renderer:3;crt_stl:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x4c0000,320,217,26190,69.33,96,7,120.7,175,mp_game:11;ui_menu:7;client_game:6,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x4d0000,844,575,30231,69.11,257,12,52.6,529,ui_menu:40;client_game:11;bink_video:8,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x4e0000,403,230,24761,58.38,164,9,107.7,178,client_game:24;ui_menu:8;net_online:8,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x4f0000,785,641,32529,83.03,131,13,50.7,611,world_bsp_terrain:19;renderer:12;crt_stl:8,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x500000,511,370,44172,76.6,113,28,119.4,322,config_console:8;script:7;renderer:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x510000,502,408,48259,82.59,86,8,118.3,369,net_online:5;profile_medals:2;config_console:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x520000,469,302,35553,67.87,143,24,117.7,250,audio:27;world_bsp_terrain:8;npc_ai:4,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x530000,409,180,21812,44.44,225,4,121.2,133,game_server:22;audio:19;ui_menu:5,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x540000,632,499,32899,79.84,126,7,65.9,461,game_server:27;crt_stl:3;renderer:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x550000,635,495,33573,79.45,128,12,67.8,462,input_platform:19;net_online:16;crt_stl:8,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x560000,836,638,29808,78.86,171,27,46.7,609,world_bsp_terrain:13;ui_menu:8;crt_stl:7,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x570000,519,392,37393,79.03,104,23,95.4,363,world_bsp_terrain:5;player_movement:4;weapons_combat:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x580000,582,435,37292,75.78,139,8,85.7,409,mp_game:19;game_server:6;player_movement:5,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x590000,663,493,31553,75.73,158,12,64.0,463,world_bsp_terrain:15;audio:4;mp_game:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x5a0000,803,362,23662,56.04,284,157,65.4,324,npc_ai:35;player_movement:12;world_bsp_terrain:10,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x5b0000,740,166,19226,28.87,409,165,115.8,150,world_bsp_terrain:46;npc_ai:27;physics_havok:21,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x5c0000,395,73,16404,21.86,261,61,224.7,64,physics_havok:55;world_bsp_terrain:21;player_movement:6,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x5d0000,330,210,28991,64.81,114,6,138.1,174,game_server:7;crt_stl:6;granny_animation:5,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x5e0000,491,405,37346,83.51,80,6,92.2,362,audio:7;game_server:6;world_bsp_terrain:4,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x5f0000,549,386,31670,70.96,158,5,82.0,336,physics_havok:8;ui_menu:8;player_movement:7,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x600000,137,71,35359,51.82,66,0,498.0,43,physics_havok:10;mp_game:5;game_server:5,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x610000,299,227,31686,75.92,72,0,139.6,164,player_movement:6;game_server:5;weapons_combat:5,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x620000,463,295,32027,64.98,159,9,108.6,260,granny_animation:7;ui_menu:5;weapons_combat:4,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x630000,503,273,24684,55.15,222,8,90.4,248,granny_animation:44;weapons_combat:15;renderer:5,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x640000,391,303,41149,80.16,75,13,135.8,279,weapons_combat:14;physics_havok:5;audio:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x650000,393,337,41222,86.63,52,4,122.3,312,physics_havok:5;weapons_combat:4;crt_stl:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x660000,685,474,41462,73.6,170,41,87.5,429,npc_ai:12;script:1;physics_havok:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x670000,538,475,43126,88.79,60,3,90.8,434,npc_ai:8;weapons_combat:4;script:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x680000,497,413,42631,83.94,79,5,103.2,336,npc_ai:10;weapons_combat:4;game_server:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x690000,421,352,46343,84.01,67,2,131.7,311,npc_ai:12;ui_menu:2;weapons_combat:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x6a0000,522,479,53322,92.65,38,5,111.3,428,game_server:2;npc_ai:2;weapons_combat:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x6b0000,449,372,46408,84.74,67,10,124.8,320,npc_ai:6;script:2;sp_campaign:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x6c0000,633,380,37211,60.8,245,8,97.9,336,script:6;npc_ai:4;weapons_combat:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x6d0000,605,294,33416,49.66,298,13,113.7,255,npc_ai:5;game_server:4;weapons_combat:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x6e0000,594,387,48169,66.72,193,14,124.5,346,weapons_combat:2;npc_ai:1;renderer:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x6f0000,738,610,45306,86.89,92,36,74.3,575,audio:12;game_server:5;world_bsp_terrain:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x700000,144,93,32269,65.49,49,2,347.0,66,physics_havok:10;audio:10;game_server:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x710000,495,443,44844,89.86,50,2,101.2,417,audio:6;ui_menu:6;physics_havok:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x720000,446,371,48708,86.28,59,16,131.3,333,physics_havok:6;audio:5;script:4,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x730000,541,360,42521,67.92,170,11,118.1,273,script:21;game_server:3;mp_game:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x740000,427,351,42939,83.18,71,5,122.3,292,script:10;world_bsp_terrain:2;weapons_combat:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x750000,563,424,43743,76.67,129,10,103.2,364,weapons_combat:10;world_bsp_terrain:3;game_server:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x760000,1171,1004,45213,93.31,72,95,45.0,973,crt_stl:10;net_online:3;filesystem:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x770000,429,361,55415,87.83,50,18,153.5,278,crt_stl:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x780000,883,709,38597,81.03,166,8,54.4,670,renderer:16;crt_stl:11;ui_menu:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x790000,652,533,40431,83.28,107,12,75.9,453,renderer:16;crt_stl:5;world_bsp_terrain:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x7a0000,617,441,37835,73.38,160,16,85.8,400,renderer:26;crt_stl:4;granny_animation:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x7b0000,907,326,13092,38.13,529,52,40.2,314,renderer:83;crt_stl:12;granny_animation:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x7c0000,678,559,40841,84.44,103,16,73.1,539,renderer:18;crt_stl:2;audio:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x7d0000,1227,1178,45046,96.64,41,8,38.2,1161,crt_stl:7;game_server:4;physics_havok:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x7e0000,405,247,33316,67.12,121,37,134.9,229,crt_stl:12;physics_havok:8;game_server:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x7f0000,691,467,32393,72.85,174,50,69.4,456,physics_havok:35;crt_stl:6;granny_animation:4,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x800000,622,540,50425,89.85,61,21,93.4,502,renderer:7;physics_havok:3;crt_stl:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x810000,1046,844,45059,80.69,202,0,53.4,813,granny_animation:11;crt_stl:6,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x820000,713,573,33996,80.93,135,5,59.3,556,granny_animation:23;crt_stl:7,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x830000,929,730,38053,79.0,194,5,52.1,710,granny_animation:23;crt_stl:6;renderer:5,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x840000,732,626,35121,85.52,106,0,56.1,607,granny_animation:19;crt_stl:5;renderer:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x850000,593,404,28749,70.63,168,21,71.2,385,granny_animation:28;crt_stl:5,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x860000,885,553,28837,64.98,298,34,52.1,531,granny_animation:54;crt_stl:12;renderer:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x870000,761,671,49619,90.43,71,19,73.9,619,world_bsp_terrain:8;crt_stl:7;renderer:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x880000,645,527,35754,89.93,59,59,67.8,401,granny_animation:22;world_bsp_terrain:3;renderer:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x890000,438,377,44094,86.67,58,3,117.0,320,renderer:10;granny_animation:3;crt_stl:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x8a0000,630,411,37080,65.55,216,3,90.2,385,filesystem:36;crt_stl:3;profile_medals:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x8b0000,772,688,43847,90.41,73,11,63.7,611,crt_stl:5;filesystem:4;config_console:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x8c0000,439,313,43381,72.12,121,5,138.6,280,granny_animation:28;config_console:6;crt_stl:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x8d0000,452,213,23753,51.82,198,41,111.5,167,granny_animation:31;ui_menu:15;game_server:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x8e0000,580,207,23113,39.88,312,61,111.7,70,ui_menu:73;audio:2;player_movement:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x8f0000,410,239,34147,59.45,163,8,142.9,58,ui_menu:43;renderer:2;audio:1,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x900000,545,407,41479,75.51,132,6,101.9,193,ui_menu:12;renderer:4;audio:2,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x910000,843,634,35397,79.15,167,42,55.8,606,world_bsp_terrain:23;crt_stl:11;granny_animation:3,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x920000,667,385,25056,63.01,226,56,65.1,297,world_bsp_terrain:22;renderer:20;filesystem:5,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x930000,807,724,47933,91.65,66,17,66.2,691,config_console:4;memory_system:4;physics_havok:4,game_code_mixed,dense direct anchors across ui/net/world/npc/script areas
+0x940000,749,744,57418,99.73,2,3,77.2,739,physics_havok:1,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x950000,567,567,61484,100.0,0,0,108.4,553,,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x960000,62,58,63830,93.55,4,0,1100.5,45,physics_havok:2,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x970000,428,426,61417,99.77,1,1,144.2,402,,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x980000,344,344,62655,100.0,0,0,182.1,312,,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x990000,300,300,63797,100.0,0,0,212.7,295,,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x9a0000,231,231,63013,100.0,0,0,272.8,182,,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x9b0000,457,456,61567,99.78,1,0,135.0,439,physics_havok:1,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x9c0000,309,307,62953,100.0,0,2,205.1,294,,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x9d0000,705,698,59617,99.57,3,4,85.4,679,physics_havok:1,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x9e0000,394,390,62035,99.49,2,2,159.1,380,physics_havok:1,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0x9f0000,621,593,53803,98.83,7,21,90.7,583,physics_havok:5,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0xa00000,279,263,51178,98.5,4,12,194.6,221,granny_animation:1,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0xa10000,129,119,49587,95.97,5,5,416.7,63,config_console:1;filesystem:1,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0xa20000,233,214,60441,91.85,19,0,282.4,147,filesystem:4;config_console:1;memory_system:1,likely_havok_library,"near-zero anchors, physics_havok fringe only; string-less"
+0xa30000,99,90,26375,90.91,9,0,293.1,74,renderer:4,likely_d3dx_shader_compiler,"largest mean function size, renderer/compression fringe"
+0xa40000,170,169,65716,99.41,1,0,388.9,122,,likely_d3dx_shader_compiler,"largest mean function size, renderer/compression fringe"
+0xa50000,87,80,49990,91.95,7,0,624.9,61,compression_image:2,likely_d3dx_shader_compiler,"largest mean function size, renderer/compression fringe"
+0xa60000,97,87,63716,89.69,10,0,732.4,59,,likely_d3dx_shader_compiler,"largest mean function size, renderer/compression fringe"
+0xa70000,74,56,31493,75.68,18,0,562.4,42,renderer:3;compression_image:3,likely_d3dx_shader_compiler,"largest mean function size, renderer/compression fringe"
+0xa80000,140,126,63569,90.65,13,1,504.5,115,,likely_d3dx_shader_compiler,"largest mean function size, renderer/compression fringe"
+0xa90000,91,84,63079,92.31,7,0,750.9,52,,likely_d3dx_shader_compiler,"largest mean function size, renderer/compression fringe"
+0xaa0000,99,57,34319,57.58,42,0,602.1,31,renderer:11,likely_d3dx_shader_compiler,"largest mean function size, renderer/compression fringe"
+0xab0000,125,69,45295,55.2,56,0,656.4,53,renderer:3,likely_d3dx_shader_compiler,"largest mean function size, renderer/compression fringe"
+0xac0000,19,18,37590,94.74,1,0,2088.3,8,memory_system:1,likely_fesl_gamespy_crt,"net_online anchors at 0xae0000-0xaf0000, then string-less tail"
+0xad0000,496,384,52572,77.42,112,0,136.9,337,net_online:10,likely_fesl_gamespy_crt,"net_online anchors at 0xae0000-0xaf0000, then string-less tail"
+0xae0000,539,340,22663,63.91,192,7,66.7,315,net_online:74;memory_system:4,likely_fesl_gamespy_crt,"net_online anchors at 0xae0000-0xaf0000, then string-less tail"
+0xaf0000,397,242,34146,62.05,148,7,141.1,204,net_online:16;memory_system:10;filesystem:4,likely_fesl_gamespy_crt,"net_online anchors at 0xae0000-0xaf0000, then string-less tail"
+0xb00000,286,158,35008,55.24,128,0,221.6,101,filesystem:13;memory_system:10;crt_stl:4,likely_fesl_gamespy_crt,"net_online anchors at 0xae0000-0xaf0000, then string-less tail"
+0xb10000,591,506,52474,87.54,72,13,103.7,484,net_online:11;crt_stl:5;filesystem:3,likely_fesl_gamespy_crt,"net_online anchors at 0xae0000-0xaf0000, then string-less tail"
+0xb20000,1041,750,49901,97.53,19,272,66.5,641,crt_stl:2;filesystem:2;memory_system:1,likely_fesl_gamespy_crt,"net_online anchors at 0xae0000-0xaf0000, then string-less tail"
+0xb30000,2076,1203,37087,99.67,4,869,30.8,1143,,likely_template_eh_instantiations,"very high candidate density, tiny mean size, ~no anchors"
+0xb40000,2010,1029,33339,99.71,3,978,32.4,978,,likely_template_eh_instantiations,"very high candidate density, tiny mean size, ~no anchors"
+0xb50000,1930,991,32509,98.31,17,922,32.8,944,,likely_template_eh_instantiations,"very high candidate density, tiny mean size, ~no anchors"
+0xb60000,1804,869,25800,86.21,139,796,29.7,786,ui_menu:28;script:2;world_bsp_terrain:2,likely_template_eh_instantiations,"very high candidate density, tiny mean size, ~no anchors"
+0xb70000,1412,104,2760,50.49,102,1206,26.5,98,world_bsp_terrain:9;physics_havok:9;granny_animation:6,event_registration_tail,event_definition stubs dominate; few real unknowns
+0xb80000,1412,78,1782,38.24,126,1208,22.8,73,world_bsp_terrain:12;physics_havok:9;npc_ai:6,event_registration_tail,event_definition stubs dominate; few real unknowns
+0xb90000,1660,169,4511,24.01,535,956,26.7,141,physics_havok:114;ui_menu:41;world_bsp_terrain:25,event_registration_tail,event_definition stubs dominate; few real unknowns
+0xba0000,3825,304,6650,100.0,0,3521,21.9,297,,adjustor_thunk_tail,adjustor thunks dominate; few real unknowns
+0xbb0000,683,150,6754,100.0,0,533,45.0,136,,adjustor_thunk_tail,adjustor thunks dominate; few real unknowns

@@ -20,6 +20,14 @@ next to any count or claim it produced. Planned tools are listed as planned.
   Capstone cross-references only, no EA code/pseudocode). Produces
   `docs/research/pacific-assault/FUNCTION-CLASSIFICATION.md` counts and
   `ledgers/pa-function-*.csv` (2026-12-20).
+- `docs/research/pacific-assault/tools/pa_event_class_catalog.py` —
+  clean-room Morpheus event-definition + class-name catalog and
+  unknown-mass segment queue from the classifier output
+  (reference-only, not shipped; stub immediate operands / interface
+  strings only, no EA code/pseudocode; no third-party deps). Produces
+  `SCRIPT-SYSTEM-INVENTORY.md`, `UNKNOWN-MASS-QUEUE.md`, and
+  `ledgers/pa-event-*.csv` / `pa-class-names.csv` /
+  `pa-unknown-segments.csv` (2026-12-20).
 - Study tools (not shipped): clean-room REZ lister/decoder
   (`rez_list.py`, `rez_decompress.py`, verified 2026-12-13 against
   pak0.rez: 2,840/2,840 entries), `.gr2`/`.xmat`/`.ter` dumpers, and the

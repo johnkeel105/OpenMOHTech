@@ -1,0 +1,321 @@
+{
+ "classes": {
+  "candidates": 811,
+  "families": {
+   "(other)": 203,
+   "*ComponentData": 10,
+   "*Entity": 8,
+   "Actor*": 3,
+   "Ammo*": 2,
+   "CG*": 1,
+   "Camera*": 1,
+   "Console*": 3,
+   "Cover*": 11,
+   "DM_*": 2,
+   "Door*": 1,
+   "Entity*": 1,
+   "Granny*": 1,
+   "Item*": 1,
+   "Light*": 1,
+   "Material*": 2,
+   "Menu*": 2,
+   "Mover*": 1,
+   "Path*": 16,
+   "Player*": 7,
+   "Script*": 14,
+   "Shader*": 4,
+   "Sound*": 1,
+   "Squad*": 1,
+   "Texture*": 4,
+   "Trigger*": 18,
+   "Turret*": 8,
+   "UI*": 67,
+   "Vehicle*": 19,
+   "Weapon*": 2,
+   "World*": 7
+  },
+  "fragments_excluded": [
+   "0x00b90610",
+   "0x00b90a00",
+   "0x00b90bf0",
+   "0x00b90db0",
+   "0x00b93240",
+   "0x00b95030",
+   "0x00b962e0",
+   "0x00b96a10"
+  ],
+  "getters": 803,
+  "getters_in_source": 540,
+  "names_in_scripts": 31,
+  "names_in_source": 226,
+  "top": [
+   [
+    "Persistent",
+    60
+   ],
+   [
+    "UIWidget",
+    33
+   ],
+   [
+    "Listener",
+    31
+   ],
+   [
+    "Property",
+    22
+   ],
+   [
+    "Entity",
+    17
+   ],
+   [
+    "Trigger",
+    17
+   ],
+   [
+    "PathNode",
+    15
+   ],
+   [
+    "Animate",
+    14
+   ],
+   [
+    "PathNodeNavHint",
+    14
+   ],
+   [
+    "GamePhysicsComponentData",
+    12
+   ],
+   [
+    "WorldDBClientEntity",
+    12
+   ],
+   [
+    "UIListBox",
+    11
+   ],
+   [
+    "USignal",
+    8
+   ],
+   [
+    "UIListCtrl",
+    7
+   ],
+   [
+    "ThrobbingBox_Explosive",
+    7
+   ]
+  ],
+  "unique_names": 422
+ },
+ "events": {
+  "callback_targets": {
+   "(other shape)": 21,
+   "0x0050a020": 3423
+  },
+  "callback_thunks_unique": 3444,
+  "candidates": 3447,
+  "canonical": 3444,
+  "ctor": [
+   "0x00509f90"
+  ],
+  "definitions_in_scripts": 502,
+  "definitions_in_source": 1864,
+  "definitions_no_args": 1060,
+  "definitions_with_args": 2384,
+  "duplicated_names": 489,
+  "families": {
+   "(bare)": 3323,
+   "ai_*": 4,
+   "can_*": 7,
+   "dm_*": 79,
+   "do_*": 1,
+   "get_*": 5,
+   "ia_*": 2,
+   "is_*": 9,
+   "set_*": 12,
+   "weapon_*": 2
+  },
+  "flag2": {
+   "-1": 3214,
+   "0": 6,
+   "1": 94,
+   "2": 123,
+   "4": 1,
+   "8": 6
+  },
+  "flags": {
+   "0": 2508,
+   "1": 125,
+   "2": 469,
+   "3": 342
+  },
+  "max_definitions_per_name": 12,
+  "name_families": {
+   "(bare)": 2532,
+   "ai_*": 4,
+   "can_*": 2,
+   "dm_*": 40,
+   "do_*": 1,
+   "get_*": 5,
+   "ia_*": 2,
+   "is_*": 8,
+   "set_*": 12,
+   "weapon_*": 2
+  },
+  "names_in_scripts": 305,
+  "names_in_source": 1444,
+  "noncanonical": [
+   "0x00431b40",
+   "0x006d4470",
+   "0x006d44a0"
+  ],
+  "register": [
+   "0x00afbd50"
+  ],
+  "topic_area_known": 696,
+  "topic_areas": {
+   "audio": 59,
+   "config_console": 15,
+   "granny_animation": 94,
+   "input_platform": 3,
+   "mp_game": 53,
+   "net_online": 2,
+   "npc_ai": 153,
+   "physics_havok": 21,
+   "player_movement": 26,
+   "profile_medals": 1,
+   "renderer": 40,
+   "script": 18,
+   "sp_campaign": 8,
+   "ui_menu": 66,
+   "weapons_combat": 116,
+   "world_bsp_terrain": 21
+  },
+  "typespec_top": [
+   [
+    "f",
+    538
+   ],
+   [
+    "s",
+    437
+   ],
+   [
+    "i",
+    402
+   ],
+   [
+    "b",
+    188
+   ],
+   [
+    "e",
+    106
+   ],
+   [
+    "ii",
+    77
+   ],
+   [
+    "v",
+    75
+   ],
+   [
+    "ffff",
+    41
+   ],
+   [
+    "fff",
+    36
+   ],
+   [
+    "ss",
+    26
+   ],
+   [
+    "ff",
+    26
+   ],
+   [
+    "sss",
+    20
+   ],
+   [
+    "S",
+    19
+   ],
+   [
+    "sI",
+    15
+   ],
+   [
+    "ffi",
+    14
+   ]
+  ],
+  "unique_names": 2608,
+  "unique_names_case_sensitive": 2619
+ },
+ "unknown": {
+  "real_core_bytes": 7241417,
+  "real_functions": 62149,
+  "regions": {
+   "adjustor_thunk_tail": {
+    "basis": "adjustor thunks dominate; few real unknowns",
+    "pct_of_unknown_functions": 0.94,
+    "unknown_core_bytes": 13404,
+    "unknown_functions": 454
+   },
+   "event_registration_tail": {
+    "basis": "event_definition stubs dominate; few real unknowns",
+    "pct_of_unknown_functions": 0.73,
+    "unknown_core_bytes": 9053,
+    "unknown_functions": 351
+   },
+   "game_code_mixed": {
+    "basis": "dense direct anchors across ui/net/world/npc/script areas",
+    "pct_of_unknown_functions": 71.3,
+    "unknown_core_bytes": 3022483,
+    "unknown_functions": 34341
+   },
+   "likely_d3dx_shader_compiler": {
+    "basis": "largest mean function size, renderer/compression fringe",
+    "pct_of_unknown_functions": 1.7,
+    "unknown_core_bytes": 443552,
+    "unknown_functions": 818
+   },
+   "likely_fesl_gamespy_crt": {
+    "basis": "net_online anchors at 0xae0000-0xaf0000, then string-less tail",
+    "pct_of_unknown_functions": 4.98,
+    "unknown_core_bytes": 284354,
+    "unknown_functions": 2398
+   },
+   "likely_havok_library": {
+    "basis": "near-zero anchors, physics_havok fringe only; string-less",
+    "pct_of_unknown_functions": 11.86,
+    "unknown_core_bytes": 894795,
+    "unknown_functions": 5710
+   },
+   "likely_template_eh_instantiations": {
+    "basis": "very high candidate density, tiny mean size, ~no anchors",
+    "pct_of_unknown_functions": 8.5,
+    "unknown_core_bytes": 128735,
+    "unknown_functions": 4092
+   }
+  },
+  "unknown_core_bytes": 4796376,
+  "unknown_functions": 48164,
+  "unknown_pct_of_real": 77.5
+ },
+ "vocab": {
+  "script_files": 24,
+  "script_tokens": 14778,
+  "source_files": 1593,
+  "source_tokens": 85939
+ }
+}
