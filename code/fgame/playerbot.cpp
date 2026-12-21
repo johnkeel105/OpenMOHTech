@@ -87,6 +87,9 @@ BotController::BotController()
     m_iPAKills         = 0;
     m_iPADeaths        = 0;
     m_iPALastStatsLog  = 0;
+    m_iPAMgMountTime   = 0;
+    m_iPAMgSeekTime    = 0;
+    m_iPAMgCooldown    = 0;
     m_vAimOffset       = vec_zero;
     m_iLastAimTime     = 0;
     m_iAttackStopAimTime = 0;
@@ -402,8 +405,69 @@ void BotController::UpdateBotStates(void)
     CheckValidWeapon();
 }
 
+extern bool PA_BotMgInfo(int entnum, const Vector& from, Vector *origin,
+                         float *dist, float *yaw, bool *mounted);
+
 void BotController::CheckUse(void)
 {
+    /* PA map MGs: mount is proximity + BUTTON_USE edge in
+       PA_TickMachineGun, which CheckUse used to clear for every
+       non-door/ladder trace -- bots could never man an MG.
+       Opportunistic: seek a nearby unoccupied MG when an enemy
+       is in its arc, mount in range, stay while the fight is
+       live, dismount after ~6s with no seen enemy. */
+    if (PA_BotMap()) {
+        Vector mgOrigin;
+        float  mgDist = 1e9f, mgYaw = 0;
+        bool   mounted = false;
+        bool   haveMg  = PA_BotMgInfo(controlledEnt->entnum,
+                                      controlledEnt->origin,
+                                      &mgOrigin, &mgDist, &mgYaw, &mounted);
+        if (mounted) {
+            if (!m_iPAMgMountTime) {
+                m_iPAMgMountTime = level.inttime;
+                gi.Printf("PA_BotMG: %s mounted map MG\n",
+                          controlledEnt->client
+                              ? controlledEnt->client->pers.netname : "?");
+            }
+            movement.ClearMove();
+            m_botCmd.forwardmove = m_botCmd.rightmove = m_botCmd.upmove = 0;
+            m_botCmd.buttons &= ~BUTTON_USE;
+            if (level.inttime - m_iPAMgMountTime > 4000
+                && level.inttime - m_iLastSeenTime > 6000
+                && !m_iCuriousTime) {
+                m_botCmd.buttons |= BUTTON_USE; // dismount edge
+                m_iPAMgMountTime = 0;
+                m_iPAMgCooldown  = level.inttime + 20000;
+                gi.Printf("PA_BotMG: %s dismounting (fight over)\n",
+                          controlledEnt->client
+                              ? controlledEnt->client->pers.netname : "?");
+            }
+            return;
+        }
+        m_iPAMgMountTime = 0;
+        if (haveMg && m_pEnemy && level.inttime >= m_iPAMgCooldown) {
+            Vector toEnemy = m_pEnemy->origin - mgOrigin;
+            float  enemyYaw = atan2f(toEnemy.y, toEnemy.x) * 180.0f / (float)M_PI;
+            float  rel = enemyYaw - mgYaw;
+            while (rel > 180) rel -= 360;
+            while (rel < -180) rel += 360;
+            if (fabsf(rel) < 55.0f) {
+                if (mgDist < 90.0f) {
+                    m_botCmd.buttons |= BUTTON_USE; // mount edge
+                    return;
+                }
+                if (mgDist < 650.0f && level.inttime >= m_iPAMgSeekTime
+                    && (rand() % 3) == 0) {
+                    float yr = mgYaw * (float)M_PI / 180.0f;
+                    movement.MoveTo(mgOrigin
+                                    - Vector(cosf(yr), sinf(yr), 0) * 30.0f);
+                    m_iPAMgSeekTime = level.inttime + 1500;
+                }
+            }
+        }
+    }
+
     Vector  dir;
     Vector  start;
     Vector  end;

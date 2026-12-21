@@ -423,7 +423,29 @@ void PA_Invasion_Init(void)
     // Liberation. The .wld placement file only exists for PA maps.
     if (g_gametype->integer != 6 || !strstr(mapname, "_inv") && !strstr(mapname, "_INV")
         || gi.FS_ReadFile(va("maps/%s.wld", mapname), NULL, qtrue) == -1) {
+        /* Clear every objective cvar a previous Invasion map
+           published: serverinfo persists across map changes, so
+           FFA/TDM after Invasion kept the objective HUD/flags. */
         PA_SetCvar("g_num_objectives", "0");
+        PA_SetCvar("g_invobjno", "0");
+        PA_SetCvar("g_invcurrentobjective", "0");
+        PA_SetCvar("ui_hud_objective", "");
+        for (i = 1; i <= PA_MAX_OBJECTIVES; i++) {
+            char name[64];
+            Com_sprintf(name, sizeof(name), "g_obj%d_attackers", i);
+            PA_SetCvar(name, "");
+            Com_sprintf(name, sizeof(name), "g_obj%d_defenders", i);
+            PA_SetCvar(name, "");
+            Com_sprintf(name, sizeof(name), "g_obj_alliedtext%d", i);
+            PA_SetCvar(name, "");
+            Com_sprintf(name, sizeof(name), "g_obj_axistext%d", i);
+            PA_SetCvar(name, "");
+            Com_sprintf(name, sizeof(name), "cg_show_dmobj%d", i);
+            PA_SetCvar(name, "0");
+            Com_sprintf(name, sizeof(name), "invader_obj%d_flag", i);
+            PA_SetCvar(name, "");
+        }
+        gi.setConfigstring(CS_CURRENT_OBJECTIVE, "-1");
         return;
     }
 
@@ -433,7 +455,10 @@ void PA_Invasion_Init(void)
     PA_ParseMapScript(mapname);
     pa_active    = true;
     PA_ResolveObjectivePositions();
-    pa_startTime = level.time;
+    /* Round clock starts when the round goes active (both teams
+       in), not at map init: waiting-for-players / connect time
+       used to eat the clock and expire it on round start. */
+    pa_startTime = 0;
 
     for (i = 0; i < pa_numObjectives; i++) {
         gi.Printf(
@@ -575,12 +600,20 @@ bool PA_Invasion_Tick(void)
         dt = 0;
     }
 
+    if (!dmManager.IsGameActive()) {
+        return false; /* warmup: no clock, no capture progress */
+    }
+    if (!pa_startTime) {
+        pa_startTime = level.time;
+        gi.Printf("PA_Invasion: round clock started at %.1f\n", pa_startTime);
+    }
+
     // Round clock: retail dmroundlimit, else server timelimit.
     limitMin = pa_roundLimitMin;
     if (!limitMin && timelimit) {
         limitMin = timelimit->integer;
     }
-    if (limitMin > 0 && dmManager.IsGameActive()
+    if (limitMin > 0
         && level.time - pa_startTime >= limitMin * 60.0f) {
         PA_Finish(pa_clockSide, "round clock expired");
         return true;

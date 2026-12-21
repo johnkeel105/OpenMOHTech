@@ -198,6 +198,9 @@ private:
     int    m_iPAKills;
     int    m_iPADeaths;
     int    m_iPALastStatsLog;
+    int    m_iPAMgMountTime; // when bot mounted a map MG (ms)
+    int    m_iPAMgSeekTime;  // next MG seek-order throttle (ms)
+    int    m_iPAMgCooldown;  // no MG seek/mount until (ms)
 
     Vector            m_vLastCuriousPos;
     Vector            m_vNewCuriousPos;

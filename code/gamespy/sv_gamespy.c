@@ -30,6 +30,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "gcdkey/gcdkeys.h"
 #include "common/gsCommon.h"
 #include "common/gsAvailable.h"
+#include "qr2/qr2.h"
 
 static char        gamemode[128];
 static qboolean    gcdInitialized = qfalse;
@@ -179,6 +180,7 @@ static void info_callback(char *outbuf, int maxlen, void *userdata)
     Info_SetValueForKey(infostring, "sprinton", Cvar_Get("sv_sprinton", "1", 0)->string);
     Info_SetValueForKey(infostring, "realism", Cvar_Get("g_realismmode", "0", 0)->string);
     Info_SetValueForKey(infostring, "pure", va("%i", sv_pure->integer));
+    Info_SetValueForKey(infostring, "needpass", *Cvar_VariableString("password") ? "1" : "0");
     if ((Cvar_VariableIntegerValue("dmflags") & DF_ALLOW_LEAN_MOVEMENT) != 0) {
         allowlean = 1;
     }
@@ -370,7 +372,20 @@ qboolean SV_InitGamespy()
             Q_strncpyz(secret_key, pa_secret, sizeof(secret_key));
         }
     }
-    Com_Printf("Gamespy heartbeat gamename %s\n", gs_game_name);
+    // Heartbeat destination: qr2 defaults to
+    // <gamename>.master.gamespy.com (dead since GameSpy shut
+    // down), while the PA client queries pa_master_host
+    // (master.333networks.com). PA servers therefore never
+    // listed even where a master would accept mohpa. Point
+    // the heartbeat at the same master the client asks.
+    if (Com_PADataMounted()) {
+        const char *masterHost = Cvar_Get("pa_master_host", "master.333networks.com", CVAR_ARCHIVE)->string;
+        if (masterHost && *masterHost) {
+            Q_strncpyz(qr2_hostname, masterHost, sizeof(qr2_hostname));
+        }
+    }
+    Com_Printf("Gamespy heartbeat gamename %s master %s\n", gs_game_name,
+               qr2_hostname[0] ? qr2_hostname : "(gamespy default)");
 
     net_ip           = Cvar_Get("net_ip", "localhost", CVAR_LATCH);
     net_gamespy_port = Cvar_Get("net_gamespy_port", va("%i", GAMESPY_DEFAULT_PORT), CVAR_LATCH);

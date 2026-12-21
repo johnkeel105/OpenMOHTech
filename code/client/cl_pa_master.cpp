@@ -308,6 +308,9 @@ static void PA_Master_AddServer(const char *ip, int queryPort)
     server.maxClients  = -1;
     server.ping        = -1;
     server.gameType    = 0;
+    server.needpass    = false;
+    server.dedicated   = false;
+    server.pure        = false;
     g_servers.push_back(server);
     g_sentAt.push_back(0);
     g_attempts.push_back(0);
@@ -557,6 +560,15 @@ static bool PA_Master_PollUdp(void)
                 }
                 if (PA_Master_InfoValue(info, "gametype_i", value)) {
                     g_servers[i].gameType = atoi(value.c_str());
+                }
+                if (PA_Master_InfoValue(info, "needpass", value)) {
+                    g_servers[i].needpass = atoi(value.c_str()) != 0;
+                }
+                if (PA_Master_InfoValue(info, "dedicated", value)) {
+                    g_servers[i].dedicated = atoi(value.c_str()) != 0;
+                }
+                if (PA_Master_InfoValue(info, "pure", value)) {
+                    g_servers[i].pure = atoi(value.c_str()) != 0;
                 }
                 if (PA_Master_InfoValue(info, "hostport", value) && atoi(value.c_str()) > 0) {
                     size_t colon = address.rfind(':');

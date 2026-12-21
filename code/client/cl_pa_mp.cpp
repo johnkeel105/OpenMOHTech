@@ -1161,6 +1161,15 @@ static void PA_MP_InitDisplayModel_f(void)
     Com_Printf("initDisplayModel: player model preview not implemented yet\n");
 }
 
+// Player Setup model arrows (mp_background_setup.inc): same
+// preview stub as initDisplayModel -- register so the buttons
+// are not dead Unknown-command spam; cycling waits on the
+// .hag preview itself.
+static void PA_MP_SwitchDisplayModel_f(void)
+{
+    Com_Printf("switchDisplayModel: player model preview not implemented yet\n");
+}
+
 // Wizard/advanced Reset buttons.
 static void PA_MP_DefaultServerSettings_f(void)
 {
@@ -1989,6 +1998,7 @@ void CL_PA_MP_InitCommands(void)
     Cmd_AddCommand("exitMenu", PA_MP_ExitMenu_f);
     Cmd_AddCommand("applySettings", PA_MP_ApplySettings_f);
     Cmd_AddCommand("initDisplayModel", PA_MP_InitDisplayModel_f);
+    Cmd_AddCommand("switchDisplayModel", PA_MP_SwitchDisplayModel_f);
     Cmd_AddCommand("placedmmapinrotation", PA_MP_PlaceDMMapInRotation_f);
     Cmd_AddCommand("addtorotation", PA_MP_AddToRotation_f);
     Cmd_AddCommand("removefromrotation", PA_MP_RemoveFromRotation_f);
