@@ -511,17 +511,16 @@ soon as a GL context exists, so startup never sits on a black
 screen while filesystem/UI/server load (which can take a while
 before the game's own loading bar appears). Draws the OpenMOHTech
 icon (same pixels as the window icon) centred on a dark background
-with a loading bar under it, then swaps. The image stays in the
+then swaps (load bar removed in code, John 2026-12-18: kill the bar we added, no setting). The image stays in the
 front buffer until the renderer draws its first real frame.
 Fixed-function only for the icon quad; core-profile contexts get
-the background + bar via scissored clears.
+the background clear only.
 ===============
 */
 static void GLimp_BootSplash( qboolean fixedFunction )
 {
 	int w = glConfig.vidWidth;
 	int h = glConfig.vidHeight;
-	int barW, barH, barX, barY;
 
 	if ( !SDL_window || w <= 0 || h <= 0 ) {
 		return;
@@ -535,11 +534,6 @@ static void GLimp_BootSplash( qboolean fixedFunction )
 	/* icon.png background is a very dark blue-grey */
 	qglClearColor( 0.07f, 0.09f, 0.11f, 1.0f );
 	qglClear( GL_COLOR_BUFFER_BIT );
-
-	barW = w / 3;
-	barH = h / 90 + 4;
-	barX = ( w - barW ) / 2;
-	barY = h / 4;
 
 	if ( fixedFunction ) {
 		GLuint tex = 0;
@@ -555,23 +549,6 @@ static void GLimp_BootSplash( qboolean fixedFunction )
 		qglDisable( GL_DEPTH_TEST );
 		qglDisable( GL_CULL_FACE );
 		qglDisable( GL_BLEND );
-
-		/* loading bar track + fill (indeterminate: part-filled) */
-		qglDisable( GL_TEXTURE_2D );
-		qglColor4f( 0.25f, 0.28f, 0.25f, 1.0f );
-		qglBegin( GL_QUADS );
-		qglVertex2f( barX, barY );
-		qglVertex2f( barX + barW, barY );
-		qglVertex2f( barX + barW, barY + barH );
-		qglVertex2f( barX, barY + barH );
-		qglEnd();
-		qglColor4f( 0.76f, 0.64f, 0.38f, 1.0f ); /* icon gold */
-		qglBegin( GL_QUADS );
-		qglVertex2f( barX, barY );
-		qglVertex2f( barX + barW / 3, barY );
-		qglVertex2f( barX + barW / 3, barY + barH );
-		qglVertex2f( barX, barY + barH );
-		qglEnd();
 
 #ifdef USE_ICON
 		qglGenTextures( 1, &tex );
@@ -594,15 +571,7 @@ static void GLimp_BootSplash( qboolean fixedFunction )
 		qglDeleteTextures( 1, &tex );
 #endif
 	} else {
-		/* core profile: scissored clears only */
-		qglEnable( GL_SCISSOR_TEST );
-		qglScissor( barX, barY, barW, barH );
-		qglClearColor( 0.25f, 0.28f, 0.25f, 1.0f );
-		qglClear( GL_COLOR_BUFFER_BIT );
-		qglScissor( barX, barY, barW / 3, barH );
-		qglClearColor( 0.76f, 0.64f, 0.38f, 1.0f );
-		qglClear( GL_COLOR_BUFFER_BIT );
-		qglDisable( GL_SCISSOR_TEST );
+		/* core profile: background clear only */
 	}
 
 	qglFinish();
