@@ -123,6 +123,16 @@ struct PAWeaponDef {
     float fireAdd, fireFalloff, fireCap, fireTimeCap;
     int   clipsize, startammo, semiauto, bulletcount;
     int   cantpartial, tracerfreq;
+    /* authored dm movementspeed (pistol 1.35-1.45, carbine
+       1.3, BAR 0.94, Model96 0.925), zoommovement (sniper
+       scoped), bulletlarge (rifles/MG only; pistols/SMGs
+       small impacts), meansofdeath, crosshair flag.
+       All were parsed by nobody: every gun moved at 1.0,
+       every impact was large, axe/sword/mortar showed a
+       crosshair retail does not author. */
+    float moveSpeed, zoomMoveSpeed;
+    int   bulletLarge, crosshair;
+    char  meansOfDeath[24];
     int   addGrenade, addSmoke; /* dm additionalstartammo */
     int   ammoClips;    /* turret ammoclips (mortar shells) */
     /* projectile/landmine firetypes (grenade/satchel/mine) */
@@ -148,7 +158,7 @@ static void PA_ParseHagFile(const char *path, PAWeaponDef *d, int depth)
 struct PAFieldRank {
     int damage, delay, range, spread, crouch, prone, fire, startammo,
         bulletcount, clipsize, projectile, explDamage, explRadius,
-        bashDamage, bashRange, tracer;
+        bashDamage, bashRange, tracer, moveSpeed;
 };
 static PAFieldRank pa_rank;
 /* When non-NULL, PA_ParseHagText also fills this projectile def
@@ -340,6 +350,16 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
         else if (!mode && !Q_stricmp(key, "aimedfov")) d->aimedFov = atof(val);
         else if (!mode && !Q_stricmp(key, "zoom")) d->zoomFov = atof(val);
         else if (!Q_stricmp(key, "zoomspreadmult")) d->zoomSpreadMult = atof(val);
+        else if (!pa_projTarget && !Q_stricmp(key, "movementspeed")
+                 && rank >= pa_rank.moveSpeed) {
+            pa_rank.moveSpeed = rank; d->moveSpeed = atof(val);
+        }
+        else if (!pa_projTarget && !Q_stricmp(key, "zoommovement")) d->zoomMoveSpeed = atof(val);
+        else if (!pa_projTarget && !mode && !Q_stricmp(key, "bulletlarge")) d->bulletLarge = atoi(val) ? 1 : 0;
+        else if (!pa_projTarget && !mode && !Q_stricmp(key, "crosshair")) d->crosshair = atoi(val) ? 1 : 0;
+        else if (!pa_projTarget && !mode && !Q_stricmp(key, "meansofdeath")) {
+            Q_strncpyz(d->meansOfDeath, val, sizeof(d->meansOfDeath));
+        }
         /* projectile .hag / explosion .tik keys (pa_projTarget) */
         else if (pa_projTarget && !mode && !Q_stricmp(key, "speed")) pa_projTarget->speed = atof(val);
         else if (pa_projTarget && !mode && !Q_stricmp(key, "minspeed")) pa_projTarget->minspeed = atof(val);
@@ -415,6 +435,7 @@ static void PA_ParseWeaponDefs()
         memset(&pa_rank, 0, sizeof(pa_rank));
         d.bulletcount = 1;
         d.knockback   = 25.0f;
+        d.moveSpeed   = 1.0f;
         char path[MAX_QPATH];
         Com_sprintf(path, sizeof(path), "models/weapons/%s", pa_weapons[i].hag);
         PA_ParseHagFile(path, &d, 0);
@@ -453,12 +474,15 @@ static void PA_ParseWeaponDefs()
                          : (d.damage > 0 && d.delay > 0);
         gi.Printf("PA_WeaponDef[%i] %s (%s/%s) dmg=%.0f delay=%.3f clip=%i "
                    "start=%i semi=%i spread=%.0f-%.0f range=%.0f pellets=%i snd=%s "
-                   "aimfov=%.0f zoom=%.0f vk=%.2f/%.2f rec=%.2f %c tracer=%i cantpartial=%i%s\n",
+                   "aimfov=%.0f zoom=%.0f vk=%.2f/%.2f rec=%.2f %c tracer=%i cantpartial=%i "
+                   "move=%.3f large=%i xhair=%i mod=%s%s\n",
                    i, d.name, d.type, d.firetype, d.damage, d.delay, d.clipsize,
                    d.startammo, d.semiauto, d.spreadMin, d.spreadMax, d.range, d.bulletcount,
                    d.sound, d.aimedFov, d.zoomFov, d.vkPitchMin, d.vkYawMin,
                    d.vkRecenter, d.vkPattern ? d.vkPattern : '-', d.tracerfreq,
-                   d.cantpartial, d.ok ? "" : " [PARSE FAIL]");
+                   d.cantpartial, d.moveSpeed, d.bulletLarge,
+                   d.crosshair, d.meansOfDeath,
+                   d.ok ? "" : " [PARSE FAIL]");
         if (d.hasBash) {
             gi.Printf("PA_WeaponDef[%i] %s bash dmg=%.0f range=%.0f kb=%.0f\n",
                        i, d.name, d.bashDamage, d.bashRange,
@@ -512,7 +536,9 @@ struct PAWeaponState {
     int   reloadSoundIdx;  /* next framed sound to play */
     int   reloadSoundCount;
     struct { float at; const char *alias; } reloadSounds[24];
-    int   fireLoopWeapon; /* auto fire-loop alias playing for this weapon, -1 none */
+    int   fireLoopWeapon; /* auto fire-loop alias playing for this weapon, -1 none, -2 map MG */
+    char  fireLoopSound[64]; /* alias actually started (gun or MG turret) */
+    char  fireLoopDecay[64];
     float nextBash;       /* right-click bash cooldown end */
     int   mgIndex;        /* mounted map MG index, -1 none */
     float mgReloadDone;
@@ -606,23 +632,48 @@ static bool PA_IsLoopSound(const PAWeaponDef &d)
 }
 static void PA_StopFireLoop(PAWeaponState &st, Entity *owner, const char *why)
 {
-    if (st.fireLoopWeapon < 0) {
+    if (st.fireLoopWeapon == -1) {
         return;
     }
-    const PAWeaponDef &d = pa_defs[st.fireLoopWeapon];
+    /* -2 is a mounted map MG: pa_defs[-2] was read on death
+       while the MG loop played (OOB).  Stop by the alias
+       actually started, which covers gun and turret alike. */
+    char sound[64], decay[64];
+    Q_strncpyz(sound, st.fireLoopSound, sizeof(sound));
+    Q_strncpyz(decay, st.fireLoopDecay, sizeof(decay));
+    if (!sound[0] && st.fireLoopWeapon >= 0
+        && st.fireLoopWeapon < PA_NUM_WEAPONS) {
+        Q_strncpyz(sound, pa_defs[st.fireLoopWeapon].sound,
+                   sizeof(sound));
+        Q_strncpyz(decay, pa_defs[st.fireLoopWeapon].decaySound,
+                   sizeof(decay));
+    }
     st.fireLoopWeapon    = -1;
-    if (!owner) {
+    st.fireLoopSound[0]  = 0;
+    st.fireLoopDecay[0]  = 0;
+    if (!owner || !sound[0]) {
         return;
     }
     AliasListNode_t *node = NULL;
-    gi.GlobalAlias_FindRandom(d.sound, &node);
+    gi.GlobalAlias_FindRandom(sound, &node);
     gi.StopSound(owner->entnum, node ? node->channel : CHAN_WEAPON);
     gi.StopSound(owner->entnum, CHAN_WEAPON);
-    if (d.decaySound[0]) {
-        owner->Sound(d.decaySound, CHAN_WEAPON, 1.0f, 300.0f);
+    if (decay[0]) {
+        owner->Sound(decay, CHAN_WEAPON, 1.0f, 300.0f);
     }
     gi.Printf("PA_Weapon: fire loop stop %s decay=%s (%s)\n",
-              d.name, d.decaySound[0] ? d.decaySound : "-", why);
+              sound, decay[0] ? decay : "-", why);
+}
+static void PA_StartFireLoop(PAWeaponState &st, Entity *owner,
+                             int weaponIdx, const PAWeaponDef &d,
+                             float minDist)
+{
+    PA_StopFireLoop(st, owner, "switch");
+    owner->Sound(d.sound, CHAN_WEAPON, 1.0f, minDist);
+    st.fireLoopWeapon = weaponIdx;
+    Q_strncpyz(st.fireLoopSound, d.sound, sizeof(st.fireLoopSound));
+    Q_strncpyz(st.fireLoopDecay, d.decaySound,
+               sizeof(st.fireLoopDecay));
 }
 
 /* Framed reload sounds from the retail TP anims_*.hag client
@@ -1067,6 +1118,8 @@ static void PA_ScanMachineGuns()
         memset(&pa_rank, 0, sizeof(pa_rank));
         mg.def.bulletcount = 1;
         mg.def.knockback   = 25.0f;
+        mg.def.moveSpeed   = 1.0f;
+        mg.def.crosshair   = 1; /* turret default; authored 0 wins */
         PA_ParseHagFile(turret, &mg.def, 0);
         bool isMortar = !Q_stricmp(mg.def.firetype, "projectile")
                         && mg.def.proj.path[0];
@@ -1166,17 +1219,7 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
             gi.Printf("PA_MG: %s dismount %s clip=%i\n",
                       player->client ? player->client->pers.netname : "?",
                       mg.def.name, mg.clip);
-            if (pw.fireLoopWeapon == -2) {
-                AliasListNode_t *node = NULL;
-                gi.GlobalAlias_FindRandom(mg.def.sound, &node);
-                gi.StopSound(player->entnum,
-                             node ? node->channel : CHAN_WEAPON);
-                if (mg.def.decaySound[0]) {
-                    player->Sound(mg.def.decaySound, CHAN_WEAPON,
-                                  1.0f, 300.0f);
-                }
-                pw.fireLoopWeapon = -1;
-            }
+            PA_StopFireLoop(pw, player, "dismount");
             mg.userEnt = -1;
             pw.mgIndex = -1;
             pw.mgReloadDone = 0;
@@ -1261,22 +1304,23 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
             gi.Printf("PA_MG: %s reloaded clip=%i reserve=%i\n",
                       mg.def.name, mg.clip, mg.reserve);
         }
+        if (mg.def.fireAdd != 0) {
+            float dt2 = level.frametime;
+            if (level.time - pw.lastShotTime
+                > mg.def.fireTimeCap) {
+                pw.fireMult = 0;
+            } else {
+                pw.fireMult -= dt2 * mg.def.fireFalloff;
+                if (pw.fireMult < 0) pw.fireMult = 0;
+            }
+        }
         bool wantFire = (buttons & BUTTON_ATTACKLEFT) != 0
                         && !pw.mgReloadDone;
         if (level.time < pa_mgTestFireUntil) {
             wantFire = !pw.mgReloadDone;
         }
         if (pw.fireLoopWeapon == -2 && !wantFire) {
-            AliasListNode_t *node = NULL;
-            gi.GlobalAlias_FindRandom(mg.def.sound, &node);
-            gi.StopSound(player->entnum,
-                         node ? node->channel : CHAN_WEAPON);
-            if (mg.def.decaySound[0]) {
-                player->Sound(mg.def.decaySound, CHAN_WEAPON,
-                              1.0f, 300.0f);
-            }
-            pw.fireLoopWeapon = -1;
-            gi.Printf("PA_MG: fire loop stop %s\n", mg.def.name);
+            PA_StopFireLoop(pw, player, "MG release");
         }
         if (wantFire && level.time >= pw.nextFire) {
             if (mg.clip > 0) {
@@ -1325,12 +1369,22 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
                         }
                     }
                 } else {
-                float spread = mg.def.spreadMax > 0
-                                   ? mg.def.spreadMax : mg.def.spread;
+                /* authored firespreadmult bloom (was flat
+                   spread forever on a held MG trigger) */
+                float spread = (mg.def.spreadMax > 0
+                                    ? mg.def.spreadMax
+                                    : mg.def.spread)
+                               * (1.0f + pw.fireMult);
+                pw.fireMult += mg.def.fireAdd;
+                if (mg.def.fireCap > 0
+                    && pw.fireMult > mg.def.fireCap) {
+                    pw.fireMult = mg.def.fireCap;
+                }
                 float dealt = BulletAttack(
                     barrel, barrel, f, r, u,
                     mg.def.range > 0 ? mg.def.range : 4000.0f,
-                    mg.def.damage, 1, mg.def.knockback, 0, MOD_BULLET,
+                    mg.def.damage, mg.def.bulletLarge,
+                    mg.def.knockback, 0, MOD_BULLET,
                     Vector(spread, spread, 0), 1, player,
                     mg.def.tracerfreq, &pw.tracerCount,
                     0, 0, NULL, 0);
@@ -1338,9 +1392,8 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
                 pw.lastShotTime = level.time;
                 if (mg.def.sound[0] && PA_IsLoopSound(mg.def)) {
                     if (pw.fireLoopWeapon != -2) {
-                        player->Sound(mg.def.sound, CHAN_WEAPON,
-                                      1.0f, 600.0f);
-                        pw.fireLoopWeapon = -2;
+                        PA_StartFireLoop(pw, player, -2, mg.def,
+                                         600.0f);
                         gi.Printf("PA_MG: fire loop start %s %s\n",
                                   mg.def.name, mg.def.sound);
                     }
@@ -1550,6 +1603,7 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
     pw.mgIndex = best;
     pw.mgReloadDone = 0;
     PA_StopFireLoop(pw, player, "mount MG");
+    pw.fireMult = 0;
     PA_CancelReload(pw, "mount MG");
     player->SetViewAngles(Vector(
         mg.kind == 1 ? 0.0f : mg.gunPitch, mg.gunYaw, 0));
@@ -1559,6 +1613,30 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
               mg.kind, mg.def.name, bestDist, mg.clip, mg.reserve,
               mg.stance, mg.gunYaw, mg.gunPitch);
     return true;
+}
+
+/* Bot MG use (playerbot.cpp): nearest unoccupied map MG
+   (kind 0; mortars excluded) + whether this ent is mounted.
+   Mount/dismount/fire stay in PA_TickMachineGun via the same
+   BUTTON_USE edge a human presses. */
+bool PA_BotMgInfo(int entnum, const Vector& from, Vector *origin,
+                  float *dist, float *yaw, bool *mounted)
+{
+    PA_ScanMachineGuns();
+    *mounted = entnum >= 0 && entnum < 64 && pa_weap[entnum].initAll
+               && pa_weap[entnum].mgIndex >= 0;
+    *dist = 1e9f;
+    for (int i = 0; i < pa_mgCount; i++) {
+        PAMg &mg = pa_mgs[i];
+        if (mg.kind != 0 || mg.userEnt >= 0) continue;
+        float d = (mg.origin - from).length();
+        if (d < *dist) {
+            *dist = d;
+            *origin = mg.origin;
+            *yaw = mg.yaw;
+        }
+    }
+    return *dist < 1e8f;
 }
 
 /* ---- PA grenades / satchel / landmines ----
@@ -1608,6 +1686,10 @@ static int PA_MeansOfDeath(const char *name)
     if (!Q_stricmp(name, "grenade")) return MOD_GRENADE;
     if (!Q_stricmp(name, "satchel")) return MOD_GRENADE;
     if (!Q_stricmp(name, "landmine")) return MOD_LANDMINE;
+    if (!Q_stricmp(name, "bullet")) return MOD_BULLET;
+    if (!Q_stricmp(name, "shotgun")) return MOD_SHOTGUN;
+    if (!Q_stricmp(name, "bash")) return MOD_BASH;
+    if (!Q_stricmp(name, "rocket")) return MOD_ROCKET;
     return MOD_EXPLOSION;
 }
 static void PA_Detonate(PAExplosive *ex, const char *why)
@@ -1654,6 +1736,12 @@ static void PA_Detonate(PAExplosive *ex, const char *why)
 static void PA_TickExplosives()
 {
     if (pa_explosivesTicked == level.time) return;
+    if (level.time < pa_explosivesTicked) {
+        /* map restart in the same game .so: entity pointers
+           are dangling, drop slots without dereferencing */
+        for (int i = 0; i < 64; i++) pa_explosives[i].ent = NULL;
+        pa_mgMap[0] = 0; /* force MG rescan (userEnt/clip) */
+    }
     pa_explosivesTicked = level.time;
     for (int i = 0; i < 64; i++) {
         PAExplosive *ex = &pa_explosives[i];
@@ -1892,6 +1980,16 @@ static void PA_ApplySelection(int entnum, const char *why, int team)
     PAWeaponState &st = PA_WeapState(entnum);
     if (st.selWeapon < 0) {
         return;
+    }
+    /* A selection carried across a gametype/team change must not
+       grant the other side's gun in a team mode. */
+    if ((g_gametype->integer == GT_TEAM || g_gametype->integer == GT_LIBERATION)
+        && ((team == TEAM_AXIS && st.selWeapon != 7 && st.selWeapon != 8
+             && st.selWeapon != 9 && st.selWeapon != 13 && st.selWeapon != 16)
+            || (team != TEAM_AXIS && (st.selWeapon == 7 || st.selWeapon == 8
+                                      || st.selWeapon == 9 || st.selWeapon == 13
+                                      || st.selWeapon == 16)))) {
+        st.selWeapon = team == TEAM_AXIS ? 8 : PA_DEFAULT_WEAPON;
     }
     PA_GrantKit(st, team, st.selClass >= 0 ? st.selClass : 0,
                 st.selWeapon, why);
@@ -2633,9 +2731,9 @@ Event EV_Player_JoinDMTeam
 (
     "join_team",
     EV_CONSOLE,
-    "s",
-    "team",
-    "Join the specified team (allies or axis)",
+    "sS",
+    "team force_switch",
+    "Join the specified team (allies or axis), optional arg to force the switch",
     EV_NORMAL
 );
 Event EV_Player_AutoJoinDMTeam
@@ -6187,6 +6285,22 @@ void Player::ClientMove(usercmd_t *ucmd)
             } else {
                 client->ps.speed = (float)client->ps.speed * pWeap->GetZoomMovement();
             }
+        } else if (g_gametype->integer != GT_SINGLE_PLAYER
+                   && PA_IsPacificMap()) {
+            /* PA guns have no Weapon entity: authored dm
+               movementspeed (Colt 1.35, Nambu 1.45, carbine
+               1.3, BAR 0.94) / zoommovement scoped.  Was
+               1.0 for every weapon.  Mounted MG locks
+               origin in PA_TickMachineGun regardless. */
+            PAWeaponState &pw2 = PA_WeapState(entnum);
+            const PAWeaponDef &d2 = pa_defs[pw2.cur];
+            float ms = (pw2.aiming && d2.zoomFov > 0
+                        && d2.zoomMoveSpeed > 0)
+                           ? d2.zoomMoveSpeed
+                           : d2.moveSpeed;
+            if (ms > 0 && pw2.mgIndex < 0) {
+                client->ps.speed = (float)client->ps.speed * ms;
+            }
         }
     }
 
@@ -7159,15 +7273,20 @@ void Player::Think(void)
                                   def.name, def.noAmmoSound);
                     }
                 } else if (newR && level.time >= pw.nextFire) {
-                    /* secondary firetype defuse (bulletrange 120) */
+                    /* secondary defuse: retail landmine.scr
+                       requires forward cone + within maxrange
+                       (was radius+40 in any direction) */
                     float range = def.maxRange > 0 ? def.maxRange : 120.0f;
                     PAExplosive *best = NULL;
-                    float bestDist = range + 40.0f;
+                    float bestDist = range;
                     for (int i = 0; i < 64; i++) {
                         PAExplosive *e2 = &pa_explosives[i];
                         if (!e2->ent || !e2->mine) continue;
-                        float dist = (e2->ent->origin - origin).length();
-                        if (dist < bestDist) {
+                        Vector to = e2->ent->origin - EyePosition();
+                        float dist = to.length();
+                        if (dist < bestDist && dist > 0.01f
+                            && (to.x * fwd.x + to.y * fwd.y
+                                + to.z * fwd.z) / dist > 0.5f) {
                             bestDist = dist;
                             best     = e2;
                         }
@@ -7289,13 +7408,18 @@ void Player::Think(void)
             pw.nextFire  = level.time + delay * 0.7f;
             pw.bashUntil = level.time + delay;
             PA_StopFireLoop(pw, this, "bash");
-            float dealt = BulletAttack(
-                EyePosition(), EyePosition() + fwd * 24.0f,
-                fwd, right, up,
-                def.bashRange > 0 ? def.bashRange : 72.0f,
-                def.bashDamage, 1, def.bashKnockback, 0, MOD_BASH,
-                Vector(0, 0, 0), 1, this, 0, NULL, 0, 0, NULL, 0
-            );
+            /* MeleeAttack, not BulletAttack: BulletAttack's
+               range is only the spread reference, its trace
+               runs 16216u, so bash/axe/sword hit across the
+               map (and spawned bullet impacts).  AA FT_MELEE
+               uses this bounded sweep. */
+            float dealt = MeleeAttack(
+                EyePosition(),
+                EyePosition() + fwd * (def.bashRange > 0
+                                           ? def.bashRange : 72.0f),
+                def.bashDamage, this, MOD_BASH,
+                8, -8, 8, def.bashKnockback, true, NULL)
+                              ? def.bashDamage : 0.0f;
             Sound("melee_rifleswing_npc01", CHAN_WEAPON, 1.0f, 300.0f);
             if (dealt > 0) {
                 Sound("melee_dirt01", CHAN_WEAPON, 1.0f, 300.0f);
@@ -7336,12 +7460,28 @@ void Player::Think(void)
                        the eye, so tracers leave the gun */
                     Vector barrel = EyePosition() + fwd * 32.0f - up * 3.0f
                                     + (pw.aiming ? vec_zero : right * 4.0f);
-                    float dealt = BulletAttack(
-                        EyePosition(), barrel, fwd, right, up,
-                        def.range, def.damage, 1, def.knockback, 0, MOD_BULLET,
-                        Vector(curSpread, curSpread, 0), def.bulletcount, this,
-                        def.tracerfreq, &pw.tracerCount, 0, 0, NULL, 0
-                    );
+                    /* axe/sword: bounded MeleeAttack at the
+                       authored dm range (96), not the 16216u
+                       BulletAttack trace; guns keep
+                       BulletAttack with authored bulletlarge
+                       + meansofdeath (shotgun/bullet/bash) */
+                    float dealt = melee
+                        ? (MeleeAttack(
+                               EyePosition(),
+                               EyePosition() + fwd * def.range,
+                               def.damage, this, MOD_BASH,
+                               8, -8, 8, def.knockback, true, NULL)
+                               ? def.damage : 0.0f)
+                        : BulletAttack(
+                              EyePosition(), barrel, fwd, right, up,
+                              def.range, def.damage, def.bulletLarge,
+                              def.knockback, 0,
+                              def.meansOfDeath[0]
+                                  ? PA_MeansOfDeath(def.meansOfDeath)
+                                  : MOD_BULLET,
+                              Vector(curSpread, curSpread, 0),
+                              def.bulletcount, this, def.tracerfreq,
+                              &pw.tracerCount, 0, 0, NULL, 0);
                     gi.Printf("PA_Weapon: %s fire %s dealt=%.0f clip=%i\n",
                               client ? client->pers.netname : "?",
                               def.name, dealt, pw.clip[pw.cur]);
@@ -7374,9 +7514,8 @@ void Player::Think(void)
                     Sound(def.lastSound, CHAN_WEAPON, 1.0f, 300.0f);
                 } else if (def.sound[0] && PA_IsLoopSound(def)) {
                     if (pw.fireLoopWeapon != pw.cur) {
-                        PA_StopFireLoop(pw, this, "switch");
-                        Sound(def.sound, CHAN_WEAPON, 1.0f, 300.0f);
-                        pw.fireLoopWeapon = pw.cur;
+                        PA_StartFireLoop(pw, this, pw.cur, def,
+                                         300.0f);
                         gi.Printf("PA_Weapon: fire loop start %s %s\n",
                                   def.name, def.sound);
                     }
@@ -7439,6 +7578,9 @@ void Player::Think(void)
         // started while alive must not outlive the burst, and
         // a reload must not grant into the respawn.
         PAWeaponState &dw = PA_WeapState(entnum);
+        /* fuses/mines keep ticking even if every player is
+           dead/spectating (was: only alive think ticked) */
+        PA_TickExplosives();
         PA_StopFireLoop(dw, this, "death");
         PA_CancelReload(dw, "death");
         dw.chargeStart = 0;
@@ -10317,13 +10459,16 @@ void Player::UpdateStats(void)
         ((!client->ps.stats[STAT_INZOOM] || client->ps.stats[STAT_INZOOM] > 30)
          && (activeweap && !activeweap->IsSubclassOfInventoryItem() && activeweap->GetUseCrosshair()))
         || m_pTurret || (m_pVehicle && m_pVehicle->IsSubclassOfVehicleTank())
-        /* PA FFA: Garand has no Weapon entity (see PAWeaponState),
-           but retail PA ships textures/hud/crosshair.dds and the
-           player is armed -- show the crosshair while alive. */
+        /* PA: no Weapon entity; authored crosshair flag
+           per .hag (guns/grenade/satchel 1, axe/sword/
+           landmine none, most MG/mortar turrets 0).  Was on for everything alive. */
         || (!activeweap && !m_pTurret && !IsSpectator() && !IsDead()
             && deadflag == DEAD_NO
             && g_gametype->integer != GT_SINGLE_PLAYER
-            && PA_IsPacificMap());
+            && PA_IsPacificMap()
+            && (PA_WeapState(entnum).mgIndex >= 0
+                    ? pa_mgs[PA_WeapState(entnum).mgIndex].def.crosshair
+                    : pa_defs[PA_WeapState(entnum).cur].crosshair));
 
     client->ps.stats[STAT_COMPASSNORTH] = ANGLE2SHORT(world->m_fNorth);
 
@@ -12250,8 +12395,25 @@ void Player::Join_DM_Team(Event *ev)
     const char *join_message;
     Entity     *ent;
 
+    /* PA select flow: a blocked switch must not be a silent
+       dead end. The retail team menu stuffs "join_team X;
+       popmenu 0", so a block (switch delay, team balance,
+       team change disabled) closed the menu with at most a
+       console print -- team select appeared broken, while
+       auto_join_team bypassed the checks and worked. Re-push
+       the team menu so the player sees why and can retry. */
+    auto paBlockedSwitch = [this](const char *why) {
+        if (PA_SelectFlow() && !G_IsBot(edict)) {
+            gi.Printf("PA_Select: %s team switch blocked (%s), team select re-pushed\n",
+                      client->pers.netname, why);
+            gi.SendServerCommand(edict - g_entities,
+                                 "stufftext \"wait 250;pushmenu_teamselect\"");
+        }
+    };
+
     if (ev->isSubclassOf(ConsoleEvent) && disable_team_change) {
         // Added in OPM
+        paBlockedSwitch("team change disabled");
         return;
     }
 
@@ -12294,6 +12456,7 @@ void Player::Join_DM_Team(Event *ev)
     }
 
     if (ev->isSubclassOf(ConsoleEvent) && !CheckCanSwitchTeam(team)) {
+        paBlockedSwitch("switch delay or team balance");
         return;
     }
 
@@ -12379,6 +12542,22 @@ void Player::Auto_Join_DM_Team(Event *ev)
     Event event(EV_Player_JoinDMTeam, 1);
 
     teamtype_t autoTeam = dmManager.GetAutoJoinTeam();
+    if (ev->isSubclassOf(ConsoleEvent) && PA_SelectFlow() && !G_IsBot(edict)
+        && (GetTeam() == TEAM_ALLIES || GetTeam() == TEAM_AXIS)
+        && autoTeam != GetTeam()
+        && (disable_team_change || !CheckCanSwitchTeam(autoTeam))) {
+        /* A human Auto Select click is a team switch like any
+           other: it used to bypass the switch delay/balance
+           checks manual join_team is subject to (the internal
+           join event is not a ConsoleEvent), so auto worked
+           while team select appeared broken. Bots and the
+           initial auto-join from spectator are unaffected. */
+        gi.Printf("PA_Select: %s auto team switch blocked, team select re-pushed\n",
+                  client->pers.netname);
+        gi.SendServerCommand(edict - g_entities,
+                             "stufftext \"wait 250;pushmenu_teamselect\"");
+        return;
+    }
     G_PA_AssignBotName(edict, autoTeam);
     if (G_IsBot(edict) && PA_IsPacificMap()) {
         /* Bots never see the select menus: infantry with the
@@ -13090,6 +13269,30 @@ void Player::EventPASecondarySelect(Event *ev)
         );
         return;
     }
+    /* Team modes: only the side's retail variable-equip list.
+       Without this, allies could spawn with axis guns (and vice
+       versa) via console/menu stufftext.  FFA keeps both lists. */
+    if (g_gametype->integer == GT_TEAM || g_gametype->integer == GT_LIBERATION) {
+        static const int alliedGuns[] = {3, 4, 5, 6, 10, 11, 12, 14, 15, 17};
+        static const int axisGuns[]   = {7, 8, 9, 13, 16};
+        const int *list = GetTeam() == TEAM_AXIS ? axisGuns : alliedGuns;
+        int count = GetTeam() == TEAM_AXIS
+                        ? (int)(sizeof(axisGuns) / sizeof(axisGuns[0]))
+                        : (int)(sizeof(alliedGuns) / sizeof(alliedGuns[0]));
+        bool ok = false;
+        for (int i = 0; i < count; i++) {
+            if (list[i] == idx) ok = true;
+        }
+        if (!ok) {
+            gi.SendServerCommand(
+                edict - g_entities,
+                "print \"That weapon is not available to your team\n\"");
+            gi.Printf("PA_Select: %s weapon=%s [%i] denied team=%i\n",
+                      client->pers.netname, pa_defs[idx].name, idx,
+                      (int)GetTeam());
+            return;
+        }
+    }
     PAWeaponState &st = PA_WeapState(entnum);
     st.selWeapon      = idx;
     gi.Printf("PA_Select: %s weapon=%s [%i] team=%i\n",
@@ -13113,7 +13316,16 @@ void Player::EventPAClassSelectionDone(Event *ev)
     /* dm_primary is the generic "has a primary / may spawn"
        marker; the actual PA gun is selWeapon. */
     Q_strncpyz(client->pers.dm_primary, "rifle", sizeof(client->pers.dm_primary));
-    PA_ApplySelection(entnum, "classselectiondone", (int)GetTeam());
+    /* Alive mid-match (Esc loadout): the new kit is pending until
+       respawn (EquipWeapons re-applies it).  Applying it here
+       instantly swapped the gun and refilled all ammo mid-life. */
+    if (IsSpectator() || deadflag != DEAD_NO) {
+        PA_ApplySelection(entnum, "classselectiondone", (int)GetTeam());
+    } else {
+        gi.SendServerCommand(
+            edict - g_entities,
+            "print \"New class/weapon will apply next time you respawn\n\"");
+    }
     gi.Printf("PA_Select: %s done class=%s weapon=%s team=%i spectator=%i\n",
               client->pers.netname, pa_classNames[st.selClass],
               pa_defs[st.selWeapon].name, (int)GetTeam(), (int)IsSpectator());
@@ -14643,6 +14855,14 @@ qboolean Player::CheckCanSwitchTeam(teamtype_t team)
             seconds + 1,
             gi.LV_ConvertString("seconds")
         );
+        if (PA_SelectFlow()) {
+            /* The team menu already popped itself; a console
+               print alone reads as "team select does nothing". */
+            gi.centerprintf(
+                edict, "%s %i %s",
+                gi.LV_ConvertString("Cannot change teams again for another"),
+                seconds + 1, gi.LV_ConvertString("seconds"));
+        }
         return qfalse;
     }
 

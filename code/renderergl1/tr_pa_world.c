@@ -5281,6 +5281,7 @@ typedef struct {
 	const paGr2Model_t *skinModel;	/* for Granny skinning */
 	const paGr2Mesh_t *skinMesh;
 	int *skinVert;		/* source vertex per expanded vert */
+	unsigned char *hideVert; /* VM gun: magazine/falseClipJO verts */
 } paAmbSurf_t;
 
 typedef struct {
@@ -8505,7 +8506,17 @@ typedef struct paVmCache_s {
 	int numClipSurfs;
 	paAmbSurf_t clipSurfsNE[PA_VM_MAX_SURFS];
 	int numClipSurfsNE;
+	/* US45 extra moon clips (empty_right / full_right) */
+	paAmbSurf_t clipSurfs2[16], clipSurfs3[16];
+	int numClipSurfs2, numClipSurfs3;
 	int clipJoint;	/* 0 JO_prop, 1 JO_gun */
+	/* weapon-mesh reload anims (slide/magazine/cylinder
+	   motion; the gun mesh was rigid bind pose) */
+	const paGr2Model_t *gunModel;
+	const paGr2Anim_t *gunAnimReload, *gunAnimReloadSingle;
+	const paGr2Anim_t *gunAnimReloadEnd, *gunAnimEmptyIdle;
+	vec3_t bulletSpawn, bulletL, bulletR; /* weapon-local */
+	int magVerts;	/* magazine/falseClipJO-weighted verts */
 	/* Retail fire entry tagdlight/tagspawn tag_barrel
 	   (bug 24): per-gun flash colour/radius/life and
 	   muzzle-smoke count/life/alpha, parsed from the
@@ -8549,6 +8560,10 @@ static int pa_vmSwitchFrom = -1;
 static float pa_vmSwitchT;
 static int pa_vmDrawIdx = -1;
 static vec3_t pa_vmPropOffset;	/* posed JO_prop rel JO_eyes */
+static const float *pa_vmGunMats; /* FP gun pose, frame-local */
+static qboolean pa_vmHideMag;
+static const float *pa_tpGunMats;
+static qboolean pa_tpHideMag;
 static vec3_t pa_vmPropAxis[3];
 static qboolean pa_vmPropOk;
 static float pa_vmPutDur;
@@ -8593,93 +8608,266 @@ static qboolean PA_VmModelPath( int idx, char *out, int outSize ) {
 	return qtrue;
 }
 
-/* Reload attach models + framed attach/swap timing from
-   retail anims_*.hag (audit 2026-12-18, bug 17):
-   - Springfield/Model97 DO author a clip: arisaka_clip on
-     JO_gun frame 38 (was missing); Springfield sniper
-     single-round clip is JO_gun frame 10 (was JO_prop).
-   - Mag guns attach the EMPTY clip at attachFrame and
-     swap to the not-empty (full) clip at swapFrame;
-     not-empty reloads attach only the full clip at
-     attachFrame.  Nambu empty reload never swaps (full
-     clip is reload2-only).  Drawing one model for the
-     whole reload (old 8-92% window) showed the wrong
-     clip in hand for most of the anim.
+/* Reload attach models + framed attach/swap/remove timing
+   and magazine hidejoint windows from retail anims_*.hag
+   (audit 2026-12-18 bug 17; remove/hide audit 2026-12-20
+   slice 3).  Frames are 30fps authored:
+   - Mag guns attach the EMPTY clip at attachFrame, swap to
+     the full clip at swapFrame, and REMOVE it at
+     removeFrame (inserted); the gun's own magazine joint
+     is hidden hideFrom..hideTo.  The old code had neither:
+     the hand clip lingered to reload end (BAR 55->118f,
+     Model96 97->156f, Thompson 71->113f) while a duplicate
+     magazine stayed in the gun the whole reload.
+   - Nambu empty reload never swaps (full clip reload2).
+   - Springfield transfers JO_gun -> bulletSpawn at 80,
+     removed 110.  US45: empty moon clip(s) in hand
+     29..36 of the dump (right one only when need>3),
+     full_left in hand then into bulletJO_L, second clip
+     (need>3) in hand 45..71 then bulletJO_R; falseClipJO
+     hidden until frame 62 (one) / 104 (two).
    - Segmented (Riot/SpringSniper): shell/round only
-     during each single phase.  Revolver: full moon clip
-     during reload_one/two, not the dump. */
+     during each single phase, removed at phase exit. */
+#define PA_CLIP_JOINT_PROP 0
+#define PA_CLIP_JOINT_GUN 1
+#define PA_CLIP_JOINT_BULLETSPAWN 2
+#define PA_CLIP_JOINT_BULLETL 3
+#define PA_CLIP_JOINT_BULLETR 4
 static const struct {
 	const char *empty, *notEmpty;
-	int joint;          /* 0 JO_prop, 1 JO_gun */
+	const char *extraEmpty, *extraFull; /* US45 only */
+	int joint;          /* PA_CLIP_JOINT_* */
 	int attachFrame;    /* 30fps framed attachmodel */
 	int swapFrame;      /* empty->full swap, -1 none */
+	int removeFrame;    /* removeattachedmodel, -1 exit */
+	int hideFrom, hideTo; /* hidejoint magazine window */
 } pa_clipModels[PA_NUM_WEAPONS] = {
 	{ "models/weapons/us_colt45/us_colt45_clip.gr2",
-	  "models/weapons/us_colt45/us_colt45_clip_notempty.gr2", 0, 0, 20 },
-	{ "models/weapons/us45/us45_clip_full_left.gr2", NULL, 0, 0, -1 },
+	  "models/weapons/us_colt45/us_colt45_clip_notempty.gr2",
+	  NULL, NULL, 0, 0, 20, 71, 0, 70 },
+	{ "models/weapons/us45/us45_clip_empty_left.gr2",
+	  "models/weapons/us45/us45_clip_full_left.gr2",
+	  "models/weapons/us45/us45_clip_empty_right.gr2",
+	  "models/weapons/us45/us45_clip_full_right.gr2",
+	  0, 29, -1, -1, -1, -1 },
 	{ "models/weapons/nambu_pistol/nambu_pistol_clip.gr2",
 	  "models/weapons/nambu_pistol/nambu_pistol_clip_notempty.gr2",
-	  0, 11, -1 },
-	{ "models/weapons/us_garand/us_garand_clip.gr2", NULL, 1, 10, -1 },
+	  NULL, NULL, 0, 11, -1, 54, 11, 52 },
+	{ "models/weapons/us_garand/us_garand_clip.gr2", NULL,
+	  NULL, NULL, 1, 10, -1, 75, -1, -1 },
 	{ "models/weapons/m1_carbine/m1_carbine_clip.gr2",
 	  "models/weapons/m1_carbine/m1_carbine_clip_notempty.gr2",
-	  0, 9, 15 },
-	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL, 1, 38, -1 },
+	  NULL, NULL, 0, 9, 15, 37, 9, 35 },
+	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL,
+	  NULL, NULL, 1, 38, -1, 110, -1, -1 },
 	{ "models/weapons/us_springfieldsniper/us_springfieldsniper_clip.gr2",
-	  NULL, 1, 10, -1 },
-	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL, 1, 38, -1 },
-	{ "models/weapons/jpn_44/jpn_44_clip.gr2", NULL, 1, 53, -1 },
-	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL, 1, 38, -1 },
+	  NULL, NULL, NULL, 1, 10, -1, -1, -1, -1 },
+	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL,
+	  NULL, NULL, 1, 38, -1, 100, -1, -1 },
+	{ "models/weapons/jpn_44/jpn_44_clip.gr2", NULL,
+	  NULL, NULL, 1, 53, -1, 115, -1, -1 },
+	{ "models/weapons/arisaka/arisaka_clip.gr2", NULL,
+	  NULL, NULL, 1, 38, -1, 95, -1, -1 },
 	{ "models/weapons/thompson/thompson_drum.gr2",
-	  "models/weapons/thompson/thompson_drum_notempty.gr2", 0, 23, 35 },
+	  "models/weapons/thompson/thompson_drum_notempty.gr2",
+	  NULL, NULL, 0, 23, 35, 71, 23, 70 },
 	{ "models/weapons/thompson/thompson30_clip.gr2",
 	  "models/weapons/thompson/thompson30_clip_notempty.gr2",
-	  0, 23, 35 },
+	  NULL, NULL, 0, 23, 35, 71, 23, 70 },
 	{ "models/weapons/reising/reising_clip.gr2",
-	  "models/weapons/reising/reising_clip_notempty.gr2", 0, 16, 30 },
+	  "models/weapons/reising/reising_clip_notempty.gr2",
+	  NULL, NULL, 0, 16, 30, 66, 16, 66 },
 	{ "models/weapons/smgtype100/smgtype100_clip.gr2",
 	  "models/weapons/smgtype100/smgtype100_clip_notempty.gr2",
-	  0, 17, 30 },
+	  NULL, NULL, 0, 17, 30, 52, 17, 50 },
 	{ "models/weapons/us_johnson/us_johnson_clip.gr2",
 	  "models/weapons/us_johnson/us_johnson_clip_notempty.gr2",
-	  0, 25, 35 },
+	  NULL, NULL, 0, 25, 35, 66, 25, 64 },
 	{ "models/weapons/us_bar/us_bar_clip.gr2",
-	  "models/weapons/us_bar/us_bar_clip_notempty.gr2", 0, 19, 30 },
+	  "models/weapons/us_bar/us_bar_clip_notempty.gr2",
+	  NULL, NULL, 0, 19, 30, 55, 20, 55 },
 	{ "models/weapons/jpn_model96lmg/jpn_model96lmg_clip.gr2",
 	  "models/weapons/jpn_model96lmg/jpn_model96lmg_clip_notempty.gr2",
-	  0, 37, 50 },
-	{ "models/weapons/us_riot/us_riot_shell.gr2", NULL, 1, 5, -1 },
+	  NULL, NULL, 0, 37, 50, 97, 37, 95 },
+	{ "models/weapons/us_riot/us_riot_shell.gr2", NULL,
+	  NULL, NULL, 1, 5, -1, -1, -1, -1 },
 };
-/* Which clip model (0 empty, 1 not-empty/full, -1 none)
-   is in hand at reload age `age` seconds. */
-static int PA_ClipModelAt( int idx, float age, int need,
-		qboolean clipEmpty ) {
+/* Clip models in hand / in gun at reload age `age`:
+   slot 0 empty, 1 not-empty/full, 2 US45 empty_right,
+   3 US45 full_right.  Returns count (0..3). */
+typedef struct { int slot, joint; } paClipDraw_t;
+static int PA_ClipDrawList( int idx, float age, int need,
+		qboolean clipEmpty, paClipDraw_t *out ) {
 	const paWeaponEntry_t *we = &pa_weapons[idx];
 	float frame = age * 30.0f;
-	if ( idx >= 18 || !pa_clipModels[idx].empty ) return -1;
+	int n = 0;
+	if ( idx >= 18 || !pa_clipModels[idx].empty ) return 0;
 	if ( we->reloadKind == PA_RELOAD_SEGMENTED ) {
 		float segStart = we->reloadDur;
 		float segEnd = segStart + we->reloadSeg
 			* ( need > 0 ? need : 1 );
 		/* Riot segments run at rate 1.5: frame in seg time */
 		float rate = idx == 17 ? 1.5f : 1.0f;
-		if ( age < segStart || age >= segEnd ) return -1;
+		if ( age < segStart || age >= segEnd ) return 0;
 		frame = ( age - segStart ) * 30.0f * rate;
 		frame -= (int)( frame / ( we->reloadSeg * 30.0f * rate ) )
 			* ( we->reloadSeg * 30.0f * rate );
-		return frame >= pa_clipModels[idx].attachFrame ? 0 : -1;
+		if ( frame < pa_clipModels[idx].attachFrame ) return 0;
+		out[n].slot = 0;
+		out[n++].joint = pa_clipModels[idx].joint;
+		return n;
 	}
 	if ( we->reloadKind == PA_RELOAD_REVOLVER ) {
-		return age >= we->reloadDur ? 0 : -1;
+		if ( age < we->reloadDur ) {
+			/* dump: empties in hand 29..36 */
+			if ( frame >= 29.0f && frame < 36.0f ) {
+				out[n].slot = 0;
+				out[n++].joint = PA_CLIP_JOINT_PROP;
+				if ( need > 3 ) {
+					out[n].slot = 2;
+					out[n++].joint = PA_CLIP_JOINT_PROP;
+				}
+			}
+			return n;
+		}
+		frame = ( age - we->reloadDur ) * 30.0f;
+		if ( need > 3 ) { /* reload_two */
+			if ( frame < 28.0f ) {
+				out[n].slot = 1;
+				out[n++].joint = PA_CLIP_JOINT_PROP;
+			}
+			if ( frame >= 28.0f ) {
+				out[n].slot = 1;
+				out[n++].joint = PA_CLIP_JOINT_BULLETL;
+			}
+			if ( frame >= 45.0f && frame < 71.0f ) {
+				out[n].slot = 1;
+				out[n++].joint = PA_CLIP_JOINT_PROP;
+			}
+			if ( frame >= 71.0f ) {
+				out[n].slot = 3;
+				out[n++].joint = PA_CLIP_JOINT_BULLETR;
+			}
+		} else { /* reload_one */
+			if ( frame < 29.0f ) {
+				out[n].slot = 1;
+				out[n++].joint = PA_CLIP_JOINT_PROP;
+			}
+			if ( frame >= 28.0f ) {
+				out[n].slot = 1;
+				out[n++].joint = PA_CLIP_JOINT_BULLETL;
+			}
+		}
+		return n;
 	}
-	if ( frame < pa_clipModels[idx].attachFrame ) return -1;
-	if ( !clipEmpty && pa_clipModels[idx].notEmpty ) return 1;
-	if ( clipEmpty && pa_clipModels[idx].swapFrame >= 0
+	if ( frame < pa_clipModels[idx].attachFrame ) return 0;
+	if ( pa_clipModels[idx].removeFrame >= 0
+	     && frame >= pa_clipModels[idx].removeFrame ) {
+		return 0;
+	}
+	if ( idx == 5 ) { /* Springfield JO_gun -> bulletSpawn */
+		out[n].slot = 0;
+		out[n++].joint = frame < 80.0f
+			? PA_CLIP_JOINT_GUN
+			: PA_CLIP_JOINT_BULLETSPAWN;
+		return n;
+	}
+	out[n].joint = pa_clipModels[idx].joint;
+	if ( !clipEmpty && pa_clipModels[idx].notEmpty ) {
+		out[n].slot = 1;
+	} else if ( clipEmpty && pa_clipModels[idx].swapFrame >= 0
 	     && frame >= pa_clipModels[idx].swapFrame
 	     && pa_clipModels[idx].notEmpty ) {
-		return 1;
+		out[n].slot = 1;
+	} else {
+		out[n].slot = 0;
 	}
-	return 0;
+	return n + 1;
+}
+/* Authored hidejoint magazine (falseClipJO on US45):
+   the gun's own magazine is out while the hand clip is. */
+static qboolean PA_MagHiddenAt( int idx, float age, int need ) {
+	const paWeaponEntry_t *we;
+	float frame;
+	if ( idx >= 18 ) return qfalse;
+	we = &pa_weapons[idx];
+	if ( we->reloadKind == PA_RELOAD_REVOLVER ) {
+		if ( age < we->reloadDur ) return qtrue;
+		frame = ( age - we->reloadDur ) * 30.0f;
+		return frame < ( need > 3 ? 104.0f : 62.0f );
+	}
+	if ( pa_clipModels[idx].hideFrom < 0 ) return qfalse;
+	frame = age * 30.0f;
+	return frame >= pa_clipModels[idx].hideFrom
+		&& frame < pa_clipModels[idx].hideTo;
+}
+
+/* Weapon-mesh anim + time for a reload at `age`, shared
+   FP/TP.  Full reloads scale the gun anim to the server
+   duration (Colt/Nambu reload2 is shorter than the empty
+   gun anim); segmented/revolver phases play 1:1. */
+static const paGr2Anim_t *PA_GunReloadAnimAt( paVmCache_t *vm,
+		int idx, float age, int need, qboolean clipEmpty,
+		float *outT );
+static const paGr2Anim_t *PA_GunReloadAnimAt( paVmCache_t *vm,
+		int idx, float age, int need, qboolean clipEmpty,
+		float *outT ) {
+	const paWeaponEntry_t *we = &pa_weapons[idx];
+	const paGr2Anim_t *anim = NULL;
+	float t = age;
+	if ( idx >= 18 || !vm->gunModel ) return NULL;
+	if ( we->reloadKind == PA_RELOAD_SEGMENTED ) {
+		if ( age < we->reloadDur ) {
+			anim = vm->gunAnimReload;
+			t = anim && !anim->failed && we->reloadDur > 0
+				? age * anim->duration / we->reloadDur
+				: age;
+		} else if ( age < we->reloadDur
+				+ we->reloadSeg * ( need > 0 ? need : 1 ) ) {
+			float segT = age - we->reloadDur;
+			segT -= (int)( segT / we->reloadSeg )
+				* we->reloadSeg;
+			anim = vm->gunAnimReloadSingle;
+			t = segT;
+		} else {
+			anim = vm->gunAnimReloadEnd;
+			t = age - we->reloadDur
+				- we->reloadSeg * ( need > 0 ? need : 1 );
+		}
+	} else if ( we->reloadKind == PA_RELOAD_REVOLVER ) {
+		if ( age < we->reloadDur ) {
+			/* US45 gun dump anim is 2.10s vs 1.40s arms */
+			anim = vm->gunAnimReload;
+			t = anim && !anim->failed && we->reloadDur > 0
+				? age * anim->duration / we->reloadDur
+				: age;
+		} else {
+			anim = need > 3 ? vm->gunAnimReloadEnd
+				: vm->gunAnimReloadSingle;
+			t = age - we->reloadDur;
+		}
+	} else {
+		float total = PA_ReloadTotalDur( idx, need,
+			clipEmpty ? 1 : 0 );
+		anim = vm->gunAnimReload;
+		if ( anim && !anim->failed && total > 0.0f ) {
+			t = age * anim->duration / total;
+		}
+	}
+	if ( !anim || anim->failed ) return NULL;
+	if ( t < 0.0f ) t = 0.0f;
+	if ( t > anim->duration ) t = anim->duration;
+	*outT = t;
+	return anim;
+}
+static paAmbSurf_t *PA_ClipSurfsFor( paVmCache_t *vm, int slot,
+		int *num ) {
+	switch ( slot ) {
+	case 1: *num = vm->numClipSurfsNE; return vm->clipSurfsNE;
+	case 2: *num = vm->numClipSurfs2; return vm->clipSurfs2;
+	case 3: *num = vm->numClipSurfs3; return vm->clipSurfs3;
+	default: *num = vm->numClipSurfs; return vm->clipSurfs;
+	}
 }
 
 /* ---- bug 24: retail per-gun muzzle flash/smoke ---- */
@@ -8818,18 +9006,24 @@ static void PA_SpawnMuzzleSmoke( const vec3_t pos,
 	pa_smokePool[i].color[2] = color[2];
 }
 static void PA_SmokeFrame( void ) {
-	static srfTriangles_t *surf;
+	static srfTriangles_t *surfPool[PA_SMOKE_POOL];
+	srfTriangles_t *surf;
 	static shader_t *shader;
 	float nowS = ri.Milliseconds() * 0.001f;
 	int i, q, ch;
-	if ( !surf ) {
+	if ( !surfPool[0] ) {
 		image_t *img = PA_FindTex(
 			"textures/vfx/environmental/alphas/"
 			"dust_smoke_dyn02.dds" );
-		surf = PA_AmbNewSurf( 4, 6 );
-		surf->indexes[0] = 0; surf->indexes[1] = 1;
-		surf->indexes[2] = 2; surf->indexes[3] = 0;
-		surf->indexes[4] = 2; surf->indexes[5] = 3;
+		for ( i = 0; i < PA_SMOKE_POOL; i++ ) {
+			surfPool[i] = PA_AmbNewSurf( 4, 6 );
+			surfPool[i]->indexes[0] = 0;
+			surfPool[i]->indexes[1] = 1;
+			surfPool[i]->indexes[2] = 2;
+			surfPool[i]->indexes[3] = 0;
+			surfPool[i]->indexes[4] = 2;
+			surfPool[i]->indexes[5] = 3;
+		}
 		shader = img
 			? R_PA_CreateMaterialShader( "<pa_smoke>",
 				img, NULL, NULL, qtrue, qfalse,
@@ -8849,6 +9043,7 @@ static void PA_SmokeFrame( void ) {
 			pos[ch] = pa_smokePool[i].pos[ch]
 				+ pa_smokePool[i].vel[ch] * age;
 		}
+		surf = surfPool[i];
 		pos[2] += 12.0f * age;
 		size = pa_smokePool[i].size + age * 14.0f;
 		a = pa_smokePool[i].alpha
@@ -8907,7 +9102,82 @@ static paVmCache_t *PA_VmLoad( int idx ) {
 		vm->failed = qtrue;
 		return NULL;
 	}
+	vm->gunModel = model;
 	vm->numSurfs = PA_AmbBuildModel( model, vm->surfs, PA_VM_MAX_SURFS );
+	/* magazine/falseClipJO verts (hidejoint during reload)
+	   + bulletSpawn/bulletJO_L/R weapon-local positions */
+	{
+		int bi4, si4, v4;
+		for ( bi4 = 0; bi4 < model->numBones; bi4++ ) {
+			const char *bn = model->bones[bi4].name;
+			if ( !Q_stricmp( bn, "bulletSpawn" ) ) {
+				VectorCopy( model->bones[bi4].worldPos,
+					vm->bulletSpawn );
+			} else if ( !Q_stricmp( bn, "bulletJO_L" ) ) {
+				VectorCopy( model->bones[bi4].worldPos,
+					vm->bulletL );
+			} else if ( !Q_stricmp( bn, "bulletJO_R" ) ) {
+				VectorCopy( model->bones[bi4].worldPos,
+					vm->bulletR );
+			}
+		}
+		vm->magVerts = 0;
+		for ( si4 = 0; si4 < vm->numSurfs; si4++ ) {
+			paAmbSurf_t *as = &vm->surfs[si4];
+			const paGr2Mesh_t *mesh = as->skinMesh;
+			as->hideVert = (unsigned char *)ri.Malloc(
+				as->surf->numVerts );
+			memset( as->hideVert, 0, as->surf->numVerts );
+			/* Thompson30 stick mag is its own mesh,
+			   verts not magazine-weighted */
+			if ( Q_stristr( as->meshName, "stickMag" )
+			     || Q_stristr( as->meshName, "magazine" ) ) {
+				memset( as->hideVert, 1,
+					as->surf->numVerts );
+				vm->magVerts += as->surf->numVerts;
+				continue;
+			}
+			if ( !mesh || !mesh->skinned
+			     || !mesh->boneWeights
+			     || !mesh->boneIndices
+			     || !mesh->boneBindingNames ) {
+				continue;
+			}
+			for ( v4 = 0; v4 < as->surf->numVerts; v4++ ) {
+				int sv = as->skinVert[v4], k4, best = -1;
+				int bestW = -1;
+				if ( sv < 0 || sv >= mesh->numVerts ) {
+					continue;
+				}
+				for ( k4 = 0; k4 < 4; k4++ ) {
+					int w = mesh->boneWeights[sv*4+k4];
+					if ( w > bestW ) {
+						bestW = w;
+						best = mesh->boneIndices[sv*4+k4];
+					}
+				}
+				if ( best >= 0
+				     && best < mesh->numBoneBindings
+				     && ( !Q_stricmp(
+						mesh->boneBindingNames[best],
+						"magazine" )
+				          || !Q_stricmp(
+						mesh->boneBindingNames[best],
+						"falseClipJO" ) ) ) {
+					as->hideVert[v4] = 1;
+					vm->magVerts++;
+				}
+			}
+		}
+		ri.Printf( PRINT_ALL,
+			"PA_ViewModel[%i]: magVerts %i bulletSpawn "
+			"(%.1f %.1f %.1f) bulletL (%.1f %.1f %.1f) "
+			"bulletR (%.1f %.1f %.1f)\n", idx,
+			vm->magVerts, vm->bulletSpawn[0],
+			vm->bulletSpawn[1], vm->bulletSpawn[2],
+			vm->bulletL[0], vm->bulletL[1], vm->bulletL[2],
+			vm->bulletR[0], vm->bulletR[1], vm->bulletR[2] );
+	}
 	ri.Printf( PRINT_ALL,
 		"PA_ViewModel[%i]: %s meshes=%i surfs=%i bounds (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n",
 		idx, modelPath, model->numMeshes, vm->numSurfs,
@@ -9128,11 +9398,75 @@ static paVmCache_t *PA_VmLoad( int idx ) {
 					PA_VM_MAX_SURFS );
 			}
 		}
+		if ( pa_clipModels[idx].extraEmpty ) {
+			cm = PA_Gr2_LoadModel(
+				pa_clipModels[idx].extraEmpty );
+			if ( cm && !cm->failed ) {
+				vm->numClipSurfs2 = PA_AmbBuildModel(
+					cm, vm->clipSurfs2, 16 );
+			}
+		}
+		if ( pa_clipModels[idx].extraFull ) {
+			cm = PA_Gr2_LoadModel(
+				pa_clipModels[idx].extraFull );
+			if ( cm && !cm->failed ) {
+				vm->numClipSurfs3 = PA_AmbBuildModel(
+					cm, vm->clipSurfs3, 16 );
+			}
+		}
 		ri.Printf( PRINT_ALL,
-			"PA_ViewModel[%i]: reload clip surfs %i/%i "
+			"PA_ViewModel[%i]: reload clip surfs %i/%i/%i/%i "
 			"joint %s\n", idx, vm->numClipSurfs,
-			vm->numClipSurfsNE,
+			vm->numClipSurfsNE, vm->numClipSurfs2,
+			vm->numClipSurfs3,
 			vm->clipJoint ? "JO_gun" : "JO_prop" );
+	}
+	/* weapon-mesh reload/empty anims: <model>_reload.gr2
+	   beside the gun mesh (Reising/Riot author none;
+	   Thompson30 reuses the Thompson set).  Skinning the
+	   gun by these gives slide rack / magazine drop /
+	   cylinder swing; bind pose alone read as stretched,
+	   frozen parts against the moving arms. */
+	if ( idx < 18 ) {
+		char gbase[MAX_QPATH], gpath[MAX_QPATH];
+		int glen = (int)strlen( modelPath );
+		Q_strncpyz( gbase, modelPath, sizeof( gbase ) );
+		if ( glen > 4
+		     && !Q_stricmp( gbase + glen - 4, ".gr2" ) ) {
+			gbase[glen - 4] = '\0';
+		}
+		Com_sprintf( gpath, sizeof( gpath ),
+			"%s_reload.gr2", gbase );
+		vm->gunAnimReload = PA_Gr2_LoadAnim( gpath );
+		if ( ( !vm->gunAnimReload
+		       || vm->gunAnimReload->failed ) && idx == 11 ) {
+			vm->gunAnimReload = PA_Gr2_LoadAnim(
+				"models/weapons/thompson/thompson_reload.gr2" );
+		}
+		Com_sprintf( gpath, sizeof( gpath ),
+			"%s_reload_single.gr2", gbase );
+		vm->gunAnimReloadSingle = PA_Gr2_LoadAnim( gpath );
+		Com_sprintf( gpath, sizeof( gpath ),
+			"%s_reload_end.gr2", gbase );
+		vm->gunAnimReloadEnd = PA_Gr2_LoadAnim( gpath );
+		Com_sprintf( gpath, sizeof( gpath ),
+			"%s_empty_idle.gr2", gbase );
+		vm->gunAnimEmptyIdle = PA_Gr2_LoadAnim( gpath );
+		ri.Printf( PRINT_ALL,
+			"PA_ViewModel[%i]: gun anims reload %.3fs "
+			"single %.3fs end %.3fs empty_idle %.3fs\n",
+			idx,
+			vm->gunAnimReload && !vm->gunAnimReload->failed
+				? vm->gunAnimReload->duration : -1.0f,
+			vm->gunAnimReloadSingle
+				&& !vm->gunAnimReloadSingle->failed
+				? vm->gunAnimReloadSingle->duration : -1.0f,
+			vm->gunAnimReloadEnd
+				&& !vm->gunAnimReloadEnd->failed
+				? vm->gunAnimReloadEnd->duration : -1.0f,
+			vm->gunAnimEmptyIdle
+				&& !vm->gunAnimEmptyIdle->failed
+				? vm->gunAnimEmptyIdle->duration : -1.0f );
 	}
 	/* arms anims via the fps_anims_*.hag alias table (see
 	   paVmCache_t): most are <prefix>_<alias>.gr2, the
@@ -9814,11 +10148,54 @@ static void PA_ViewModelFrame( void ) {
 				+ up[ch] * vmAxis[a][2];
 		}
 	}
+	/* weapon-mesh pose: reload anim (slide/mag/cylinder)
+	   or empty_idle slide-lock hold; magazine joint
+	   hidden in its authored window */
+	{
+		static float gunMats[1024 * 12];
+		const paGr2Anim_t *gunAnim = NULL;
+		float gunAnimT = 0.0f;
+		qboolean hideMag = qfalse;
+		float reloadAge = now * 0.001f - pa_vmReloadT;
+		if ( pa_vmReloadDurCur > 0 && pa_vmReloadIdx == idx
+		     && reloadAge >= 0
+		     && reloadAge < pa_vmReloadDurCur ) {
+			gunAnim = PA_GunReloadAnimAt( vm, idx,
+				reloadAge, pa_vmReloadNeedCur,
+				pa_vmReloadEmptyCur ? qtrue : qfalse,
+				&gunAnimT );
+			hideMag = PA_MagHiddenAt( idx, reloadAge,
+				pa_vmReloadNeedCur );
+		} else if ( pa_vm_clip && pa_vm_clip->integer == 0
+		     && vm->gunAnimEmptyIdle
+		     && !vm->gunAnimEmptyIdle->failed ) {
+			gunAnim = vm->gunAnimEmptyIdle;
+			gunAnimT = gunAnim->duration;
+		}
+		if ( gunAnim && vm->gunModel
+		     && vm->gunModel->numBones <= 1024 ) {
+			PA_Gr2_ComputeBoneMatrices( vm->gunModel,
+				gunAnim, gunAnimT, qfalse, gunMats );
+		} else {
+			gunAnim = NULL;
+		}
+		pa_vmGunMats = gunAnim ? gunMats : NULL;
+		pa_vmHideMag = hideMag;
+	}
 	for ( si = 0; si < vm->numSurfs; si++ ) {
 		paAmbSurf_t *as = &vm->surfs[si];
 		static float vmVertCf[8192];
 		for ( v = 0; v < as->surf->numVerts; v++ ) {
+			float posedPos[3], posedNrm[3];
 			const float *sp = &as->srcPos[v * 3];
+			const float *sn0 = &as->srcNrm[v * 3];
+			if ( pa_vmGunMats && as->skinMesh ) {
+				PA_Gr2_SkinVertex( as->skinMesh,
+					as->skinVert[v], pa_vmGunMats,
+					sp, sn0, posedPos, posedNrm );
+				sp = posedPos;
+				sn0 = posedNrm;
+			}
 			drawVert_t *dv = &as->surf->verts[v];
 			int ch;
 			for ( ch = 0; ch < 3; ch++ ) {
@@ -9848,7 +10225,7 @@ static void PA_ViewModelFrame( void ) {
 			/* authored normal through the same rotation
 			   (was flat fwd: env sheen washed BAR white) */
 			{
-				const float *sn = &as->srcNrm[v * 3];
+				const float *sn = sn0;
 				int ch3;
 				for ( ch3 = 0; ch3 < 3; ch3++ ) {
 					dv->normal[ch3] =
@@ -9871,7 +10248,11 @@ static void PA_ViewModelFrame( void ) {
 				if ( i0 < 8192 && i1 < 8192 && i2 < 8192 &&
 				     ( vmVertCf[i0] < PA_VM_ZNEAR ||
 				       vmVertCf[i1] < PA_VM_ZNEAR ||
-				       vmVertCf[i2] < PA_VM_ZNEAR ) ) {
+				       vmVertCf[i2] < PA_VM_ZNEAR ||
+			       ( pa_vmHideMag && as->hideVert &&
+			         ( as->hideVert[i0] ||
+			           as->hideVert[i1] ||
+			           as->hideVert[i2] ) ) ) ) {
 					int k2;
 					for ( k2 = 0; k2 < 3; k2++ ) {
 						VectorCopy( tr.refdef.vieworg,
@@ -9883,29 +10264,47 @@ static void PA_ViewModelFrame( void ) {
 		VectorCopy( origin, as->surf->localOrigin );
 		R_AddDrawSurf( (surfaceType_t *)as->surf, as->shader, 0 );
 	}
-	/* Reload clip/drum/shell model at the posed joint
-	   (anims_*.hag attachmodel window, approximated as the
-	   middle of the reload; segmented guns show it through
-	   the single-round phase).  Missing on all guns before. */
-	if ( pa_vmReloadDurCur > 0 && pa_vmReloadIdx == idx
-	     && ( vm->numClipSurfs || vm->numClipSurfsNE ) ) {
+	/* Reload clip/drum/shell models at their posed joints
+	   (anims_*.hag attach/remove windows, PA_ClipDrawList) */
+	if ( pa_vmReloadDurCur > 0 && pa_vmReloadIdx == idx ) {
 		float reloadAge = now * 0.001f - pa_vmReloadT;
-		int clipWhich = PA_ClipModelAt( idx, reloadAge,
+		paClipDraw_t draws[4];
+		int numDraws = PA_ClipDrawList( idx, reloadAge,
 			pa_vmReloadNeedCur,
-			pa_vmReloadEmptyCur ? qtrue : qfalse );
-		if ( clipWhich >= 0 ) {
-			paAmbSurf_t *clipSurfs = vm->clipSurfs;
-			int numClip = vm->numClipSurfs;
+			pa_vmReloadEmptyCur ? qtrue : qfalse, draws );
+		int di;
+		for ( di = 0; di < numDraws; di++ ) {
+			int numClip = 0;
+			paAmbSurf_t *clipSurfs = PA_ClipSurfsFor( vm,
+				draws[di].slot, &numClip );
 			vec3_t clipOrigin, clipAxis[3];
 			int a3, si3;
-			if ( clipWhich == 1 && vm->numClipSurfsNE ) {
-				clipSurfs = vm->clipSurfsNE;
-				numClip = vm->numClipSurfsNE;
-			}
-			if ( vm->clipJoint == 1 || !pa_vmPropOk ) {
+			if ( !numClip ) continue;
+			if ( draws[di].joint != PA_CLIP_JOINT_PROP
+			     || !pa_vmPropOk ) {
+				const float *off = NULL;
 				VectorCopy( origin, clipOrigin );
 				memcpy( clipAxis, gunAxis,
 				        sizeof( clipAxis ) );
+				if ( draws[di].joint
+				     == PA_CLIP_JOINT_BULLETSPAWN ) {
+					off = vm->bulletSpawn;
+				} else if ( draws[di].joint
+				     == PA_CLIP_JOINT_BULLETL ) {
+					off = vm->bulletL;
+				} else if ( draws[di].joint
+				     == PA_CLIP_JOINT_BULLETR ) {
+					off = vm->bulletR;
+				}
+				if ( off ) {
+					int ch;
+					for ( ch = 0; ch < 3; ch++ ) {
+						clipOrigin[ch] +=
+							gunAxis[2][ch] * off[0]
+							+ gunAxis[0][ch] * off[1]
+							+ gunAxis[1][ch] * off[2];
+					}
+				}
 			} else {
 				VectorCopy( tr.refdef.vieworg, clipOrigin );
 				VectorMA( clipOrigin,
@@ -9927,11 +10326,11 @@ static void PA_ViewModelFrame( void ) {
 					for ( ch = 0; ch < 3; ch++ ) {
 						clipAxis[a3][ch] =
 							fwd[ch]
-								* pa_vmPropAxis[a3][0]
+							* pa_vmPropAxis[a3][0]
 							- right[ch]
-								* pa_vmPropAxis[a3][1]
+							* pa_vmPropAxis[a3][1]
 							+ up[ch]
-								* pa_vmPropAxis[a3][2];
+							* pa_vmPropAxis[a3][2];
 					}
 				}
 			}
@@ -9992,7 +10391,8 @@ static void PA_ViewModelFrame( void ) {
 		if ( !r_pa_muzzleflash ) {
 			r_pa_muzzleflash = ri.Cvar_Get( "r_pa_muzzleflash", "1", 0 );
 		}
-		if ( r_pa_muzzleflash->integer && fireAge >= 0.0f
+		if ( r_pa_muzzleflash->integer && idx < 18
+		     && fireAge >= 0.0f
 		     && fireAge < 0.06f && pa_vm_kick_mag->value > 0.0f ) {
 			vec3_t tip, rel;
 			float cf, cr, cu;
@@ -10091,11 +10491,12 @@ static void PA_ViewModelFrame( void ) {
 			float alpha; int kind; } fx[64];
 		static int fxNext;
 		static float fxKickSeen = -1.0f;
-		static srfTriangles_t *fxSurf;
+		static srfTriangles_t *fxSurfPool[64];
+		srfTriangles_t *fxSurf;
 		static shader_t *fxSmokeShader, *fxShellShader;
 		float nowS = now * 0.001f;
 		int fi;
-		if ( pa_vm_kick_seq->value != fxKickSeen ) {
+		if ( pa_vm_kick_seq->value != fxKickSeen && idx < 18 ) {
 			vec3_t ep, mp;
 			int ch;
 			fxKickSeen = pa_vm_kick_seq->value;
@@ -10147,14 +10548,22 @@ static void PA_ViewModelFrame( void ) {
 				}
 			}
 		}
-		if ( !fxSurf ) {
+		if ( idx >= 18 ) {
+			fxKickSeen = pa_vm_kick_seq->value;
+		}
+		if ( !fxSurfPool[0] ) {
 			image_t *img = PA_FindTex(
 				"textures/vfx/environmental/alphas/"
 				"dust_smoke_dyn02.dds" );
-			fxSurf = PA_AmbNewSurf( 4, 6 );
-			fxSurf->indexes[0] = 0; fxSurf->indexes[1] = 1;
-			fxSurf->indexes[2] = 2; fxSurf->indexes[3] = 0;
-			fxSurf->indexes[4] = 2; fxSurf->indexes[5] = 3;
+			for ( fi = 0; fi < 64; fi++ ) {
+				fxSurfPool[fi] = PA_AmbNewSurf( 4, 6 );
+				fxSurfPool[fi]->indexes[0] = 0;
+				fxSurfPool[fi]->indexes[1] = 1;
+				fxSurfPool[fi]->indexes[2] = 2;
+				fxSurfPool[fi]->indexes[3] = 0;
+				fxSurfPool[fi]->indexes[4] = 2;
+				fxSurfPool[fi]->indexes[5] = 3;
+			}
 			fxSmokeShader = img
 				? R_PA_CreateMaterialShader( "<pa_muzzlesmoke>",
 					img, NULL, NULL, qtrue, qfalse,
@@ -10179,6 +10588,7 @@ static void PA_ViewModelFrame( void ) {
 				pos[ch] = fx[fi].pos[ch]
 					+ fx[fi].vel[ch] * age;
 			}
+			fxSurf = fxSurfPool[fi];
 			if ( fx[fi].kind == 0 ) {
 				pos[2] -= 400.0f * age * age;
 				size = 0.55f;
@@ -10761,8 +11171,8 @@ static paAmbSurf_t pa_tpPool[PA_TP_POOL][PA_VM_MAX_SURFS];
 static int pa_tpPoolWeapon[PA_TP_POOL];
 static qboolean pa_tpPoolInit;
 static int pa_bodyGunBone[2] = { -2, -2 };
-static paAmbSurf_t pa_clipPool[PA_TP_POOL][8];
-static int pa_clipPoolWeapon[PA_TP_POOL];
+static paAmbSurf_t pa_clipPool[PA_TP_POOL][4][8];
+static int pa_clipPoolWeapon[PA_TP_POOL][4];
 static cvar_t *r_pa_tpweapon;
 
 static const char *pa_bodyParts[2][3] = {
@@ -11807,6 +12217,38 @@ static void PA_PlayerBodiesFrame( void ) {
 						gunAxis[2][0], gunAxis[2][1],
 						gunAxis[2][2] );
 				}
+				/* weapon-mesh reload pose + magazine
+				   hidejoint, same authored windows
+				   as FP */
+				{
+					static float tpGunMats[1024 * 12];
+					const paGr2Anim_t *ga = NULL;
+					float gaT = 0.0f;
+					float rAge = ( now
+						- es->reloadSinceMs )
+						* 0.001f;
+					pa_tpGunMats = NULL;
+					pa_tpHideMag = qfalse;
+					if ( reloading && !dead ) {
+						ga = PA_GunReloadAnimAt(
+							vm, widx, rAge,
+							es->reloadNeed,
+							reloadEmpty, &gaT );
+						pa_tpHideMag =
+							PA_MagHiddenAt(
+							widx, rAge,
+							es->reloadNeed );
+					}
+					if ( ga && vm->gunModel
+					     && vm->gunModel->numBones
+					        <= 1024 ) {
+						PA_Gr2_ComputeBoneMatrices(
+							vm->gunModel, ga,
+							gaT, qfalse,
+							tpGunMats );
+						pa_tpGunMats = tpGunMats;
+					}
+				}
 				for ( wsi = 0; wsi < vm->numSurfs;
 				      wsi++ ) {
 					paAmbSurf_t *src =
@@ -11834,10 +12276,23 @@ static void PA_PlayerBodiesFrame( void ) {
 					for ( wv = 0;
 					      wv < as->surf->numVerts;
 					      wv++ ) {
+						float posedPos[3], posedNrm[3];
 						const float *sp =
 							&as->srcPos[wv * 3];
 						const float *sn =
 							&as->srcNrm[wv * 3];
+						if ( pa_tpGunMats
+						     && as->skinMesh ) {
+							PA_Gr2_SkinVertex(
+								as->skinMesh,
+								as->skinVert[wv],
+								pa_tpGunMats,
+								sp, sn,
+								posedPos,
+								posedNrm );
+							sp = posedPos;
+							sn = posedNrm;
+						}
 						drawVert_t *dv =
 							&as->surf->verts[wv];
 						float pp[3], pn[3];
@@ -11918,6 +12373,29 @@ static void PA_PlayerBodiesFrame( void ) {
 						}
 						dv->color[3] = 255;
 					}
+					if ( pa_tpHideMag && as->hideVert ) {
+						int t2;
+						for ( t2 = 0; t2 + 2
+						      < as->surf->numIndexes;
+						      t2 += 3 ) {
+							int i0 = as->surf
+								->indexes[t2];
+							int i1 = as->surf
+								->indexes[t2+1];
+							int i2 = as->surf
+								->indexes[t2+2];
+							if ( as->hideVert[i0]
+							     || as->hideVert[i1]
+							     || as->hideVert[i2] ) {
+								VectorCopy(
+									as->surf->verts[i0].xyz,
+									as->surf->verts[i1].xyz );
+								VectorCopy(
+									as->surf->verts[i0].xyz,
+									as->surf->verts[i2].xyz );
+							}
+						}
+					}
 					VectorCopy( origin,
 						as->surf->localOrigin );
 					R_AddDrawSurf(
@@ -11932,7 +12410,7 @@ static void PA_PlayerBodiesFrame( void ) {
 		   tagspawn/tagdlight per gun; was FP-only.
 		   Firing bit is continuous, so re-flash at
 		   ~90ms cadence while it holds. */
-		if ( !dead && firing && haveGun && !onMg ) {
+		if ( !dead && firing && haveGun && !onMg && widx < 18 ) {
 			paVmCache_t *vm = PA_VmLoad( widx );
 			if ( vm && now - es->lastFlashMs >= 90 ) {
 				static srfTriangles_t *tpFlash[16];
@@ -12029,29 +12507,49 @@ static void PA_PlayerBodiesFrame( void ) {
 				}
 			}
 		}
-		/* TP reload clip at JO_prop/JO_gun (attachmodel) */
+		/* TP reload clips at JO_prop/JO_gun/bullet joints
+		   (attachmodel windows, PA_ClipDrawList) */
 		if ( !dead && reloading && haveGun && !onMg
 		     && tpSlot < PA_TP_POOL ) {
 			paVmCache_t *vm = PA_VmLoad( widx );
-			int clipWhich = PA_ClipModelAt( widx,
+			paClipDraw_t draws[4];
+			int numDraws = vm ? PA_ClipDrawList( widx,
 				( now - es->reloadSinceMs ) * 0.001f,
-				es->reloadNeed, reloadEmpty );
-			if ( vm && clipWhich >= 0
-			     && ( vm->numClipSurfs
-			          || vm->numClipSurfsNE ) ) {
-				paAmbSurf_t *clipSurfs = vm->clipSurfs;
-				int numClip = vm->numClipSurfs;
+				es->reloadNeed, reloadEmpty, draws ) : 0;
+			int di;
+			for ( di = 0; di < numDraws; di++ ) {
+				int numClip = 0;
+				paAmbSurf_t *clipSurfs = PA_ClipSurfsFor(
+					vm, draws[di].slot, &numClip );
 				vec3_t clipOrigin, clipAxis[3];
 				qboolean clipOk = qfalse;
 				int wsi;
-				if ( clipWhich == 1 && vm->numClipSurfsNE ) {
-					clipSurfs = vm->clipSurfsNE;
-					numClip = vm->numClipSurfsNE;
-				}
-				if ( vm->clipJoint == 1 ) {
+				if ( !numClip ) continue;
+				if ( draws[di].joint
+				     != PA_CLIP_JOINT_PROP ) {
+					const float *off = NULL;
 					VectorCopy( gunOrigin, clipOrigin );
 					memcpy( clipAxis, gunAxis,
 					        sizeof( clipAxis ) );
+					if ( draws[di].joint
+					     == PA_CLIP_JOINT_BULLETSPAWN ) {
+						off = vm->bulletSpawn;
+					} else if ( draws[di].joint
+					     == PA_CLIP_JOINT_BULLETL ) {
+						off = vm->bulletL;
+					} else if ( draws[di].joint
+					     == PA_CLIP_JOINT_BULLETR ) {
+						off = vm->bulletR;
+					}
+					if ( off ) {
+						int r2;
+						for ( r2 = 0; r2 < 3; r2++ ) {
+							clipOrigin[r2] +=
+								gunAxis[2][r2] * off[0]
+								+ gunAxis[0][r2] * off[1]
+								+ gunAxis[1][r2] * off[2];
+						}
+					}
 					clipOk = qtrue;
 				} else if ( animated && bt->models[0]
 				            && bt->models[0]->numBones
@@ -12079,23 +12577,23 @@ static void PA_PlayerBodiesFrame( void ) {
 						for ( r2 = 0; r2 < 3; r2++ ) {
 							clipOrigin[r2] =
 								m[r2*4+0]
-								  * pb->worldPos[0]
+								* pb->worldPos[0]
 								+ m[r2*4+1]
-								  * pb->worldPos[1]
+								* pb->worldPos[1]
 								+ m[r2*4+2]
-								  * pb->worldPos[2]
+								* pb->worldPos[2]
 								+ m[r2*4+3];
 						}
 						for ( a = 0; a < 3; a++ ) {
 							for ( r2 = 0; r2 < 3;
 							      r2++ ) {
 								clipAxis[a][r2] =
-								m[r2*4+0]
-								  * pb->worldAxis[a][0]
-								+ m[r2*4+1]
-								  * pb->worldAxis[a][1]
-								+ m[r2*4+2]
-								  * pb->worldAxis[a][2];
+									m[r2*4+0]
+									* pb->worldAxis[a][0]
+									+ m[r2*4+1]
+									* pb->worldAxis[a][1]
+									+ m[r2*4+2]
+									* pb->worldAxis[a][2];
 							}
 							VectorNormalize(
 								clipAxis[a] );
@@ -12103,94 +12601,92 @@ static void PA_PlayerBodiesFrame( void ) {
 						clipOk = qtrue;
 					}
 				}
-				if ( clipOk ) {
-					if ( numClip > 8 ) numClip = 8;
-					for ( wsi = 0; wsi < numClip;
-					      wsi++ ) {
-						paAmbSurf_t *src =
-							&clipSurfs[wsi];
-						paAmbSurf_t *as =
-							&pa_clipPool[tpSlot][wsi];
-						int wv;
-						if ( pa_clipPoolWeapon[tpSlot]
-						     != widx + 1
-						     || !as->surf
-						     || as->surf->numVerts
-						        != src->surf->numVerts ) {
-							*as = *src;
-							as->surf = PA_AmbNewSurf(
-								src->surf->numVerts,
-								src->surf->numIndexes );
-							memcpy( as->surf->indexes,
-								src->surf->indexes,
-								sizeof( int )
-								* src->surf->numIndexes );
+				if ( !clipOk ) continue;
+				if ( numClip > 8 ) numClip = 8;
+				for ( wsi = 0; wsi < numClip; wsi++ ) {
+					paAmbSurf_t *src =
+						&clipSurfs[wsi];
+					paAmbSurf_t *as =
+						&pa_clipPool[tpSlot][di][wsi];
+					int wv;
+					if ( pa_clipPoolWeapon[tpSlot][di]
+					     != ( widx + 1 ) * 4
+					        + draws[di].slot
+					     || !as->surf
+					     || as->surf->numVerts
+					        != src->surf->numVerts ) {
+						*as = *src;
+						as->surf = PA_AmbNewSurf(
+							src->surf->numVerts,
+							src->surf->numIndexes );
+						memcpy( as->surf->indexes,
+							src->surf->indexes,
+							sizeof( int )
+							* src->surf->numIndexes );
+					}
+					for ( wv = 0;
+					      wv < as->surf->numVerts;
+					      wv++ ) {
+						const float *sp =
+							&as->srcPos[wv * 3];
+						const float *sn =
+							&as->srcNrm[wv * 3];
+						drawVert_t *dv =
+							&as->surf->verts[wv];
+						float pp[3], pn[3];
+						int r2;
+						for ( r2 = 0; r2 < 3; r2++ ) {
+							pp[r2] =
+								clipOrigin[r2]
+								+ clipAxis[2][r2]
+								  * sp[0]
+								+ clipAxis[0][r2]
+								  * sp[1]
+								+ clipAxis[1][r2]
+								  * sp[2];
+							pn[r2] =
+								clipAxis[2][r2]
+								* sn[0]
+								+ clipAxis[0][r2]
+								* sn[1]
+								+ clipAxis[1][r2]
+								* sn[2];
 						}
-						for ( wv = 0;
-						      wv < as->surf->numVerts;
-						      wv++ ) {
-							const float *sp =
-								&as->srcPos[wv * 3];
-							const float *sn =
-								&as->srcNrm[wv * 3];
-							drawVert_t *dv =
-								&as->surf->verts[wv];
-							float pp[3], pn[3];
-							int r2;
-							for ( r2 = 0; r2 < 3;
-							      r2++ ) {
-								pp[r2] =
-								  clipOrigin[r2]
-								  + clipAxis[2][r2]
-								    * sp[0]
-								  + clipAxis[0][r2]
-								    * sp[1]
-								  + clipAxis[1][r2]
-								    * sp[2];
-								pn[r2] =
-								  clipAxis[2][r2]
-								    * sn[0]
-								  + clipAxis[0][r2]
-								    * sn[1]
-								  + clipAxis[1][r2]
-								    * sn[2];
-							}
+						for ( ch = 0; ch < 3; ch++ ) {
+							dv->xyz[ch] =
+								origin[ch]
+								+ fwd[ch] * pp[0]
+								+ left[ch] * pp[1]
+								+ up[ch] * pp[2];
+							dv->normal[ch] =
+								fwd[ch] * pn[0]
+								+ left[ch] * pn[1]
+								+ up[ch] * pn[2];
+						}
+						VectorNormalize(
+							dv->normal );
+						{
+							float lit[3];
+							PA_ObjectLight(
+								dv->normal,
+								1.0f, 1.0f, lit );
 							for ( ch = 0; ch < 3;
 							      ch++ ) {
-								dv->xyz[ch] =
-								  origin[ch]
-								  + fwd[ch] * pp[0]
-								  + left[ch] * pp[1]
-								  + up[ch] * pp[2];
-								dv->normal[ch] =
-								  fwd[ch] * pn[0]
-								  + left[ch] * pn[1]
-								  + up[ch] * pn[2];
+								dv->color[ch] =
+									PA_Graded(
+									lit[ch], ch );
 							}
-							VectorNormalize(
-								dv->normal );
-							{
-								float lit[3];
-								PA_ObjectLight(
-									dv->normal,
-									1.0f, 1.0f, lit );
-								for ( ch = 0; ch < 3;
-								      ch++ ) {
-									dv->color[ch] =
-									  PA_Graded(
-									    lit[ch], ch );
-								}
-							}
-							dv->color[3] = 255;
 						}
-						VectorCopy( origin,
-							as->surf->localOrigin );
-						R_AddDrawSurf(
-							(surfaceType_t *)as->surf,
-							as->shader, 0 );
+						dv->color[3] = 255;
 					}
-					pa_clipPoolWeapon[tpSlot] = widx + 1;
+					VectorCopy( origin,
+						as->surf->localOrigin );
+					R_AddDrawSurf(
+						(surfaceType_t *)as->surf,
+						as->shader, 0 );
 				}
+				pa_clipPoolWeapon[tpSlot][di] =
+					( widx + 1 ) * 4 + draws[di].slot;
 			}
 		}
 		drawnTeam[team]++;
@@ -12424,6 +12920,7 @@ static void PA_FreeAmbSurfSrc( paAmbSurf_t *surfs, int num ) {
 		if ( surfs[i].srcPos ) ri.Free( surfs[i].srcPos );
 		if ( surfs[i].srcNrm ) ri.Free( surfs[i].srcNrm );
 		if ( surfs[i].skinVert ) ri.Free( surfs[i].skinVert );
+		if ( surfs[i].hideVert ) ri.Free( surfs[i].hideVert );
 	}
 }
 static void PA_DynamicStateReset( void ) {
@@ -12435,6 +12932,8 @@ static void PA_DynamicStateReset( void ) {
 		PA_FreeAmbSurfSrc( vm->animArmSurfs, vm->numAnimArmSurfs );
 		PA_FreeAmbSurfSrc( vm->clipSurfs, vm->numClipSurfs );
 		PA_FreeAmbSurfSrc( vm->clipSurfsNE, vm->numClipSurfsNE );
+		PA_FreeAmbSurfSrc( vm->clipSurfs2, vm->numClipSurfs2 );
+		PA_FreeAmbSurfSrc( vm->clipSurfs3, vm->numClipSurfs3 );
 	}
 	memset( pa_vmCache, 0, sizeof( pa_vmCache ) );
 	pa_vmCur = -1;

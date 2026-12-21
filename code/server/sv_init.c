@@ -1094,7 +1094,7 @@ void SV_Init (void)
 	} else {
 		g_gametype = Cvar_Get ( "g_gametype", "0", CVAR_SERVERINFO | CVAR_LATCH );
 	}
-	g_gametypestring = Cvar_Get( "g_gametypestring", "0", CVAR_SERVERINFO | CVAR_LATCH );
+	g_gametypestring = Cvar_Get( "g_gametypestring", com_dedicated->integer ? "Free-For-All" : "0", CVAR_SERVERINFO | CVAR_LATCH );
 	Cvar_Get( "sv_keywords", "", CVAR_SERVERINFO );
 	Cvar_Get( "protocol", va( "%i", PROTOCOL_VERSION ), CVAR_SERVERINFO | CVAR_ROM );
 	sv_mapname = Cvar_Get( "mapname", "nomap", CVAR_SERVERINFO | CVAR_ROM );

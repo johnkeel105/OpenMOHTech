@@ -629,6 +629,12 @@ void SVC_Info( netadr_t from ) {
 	Info_SetValueForKey( infostring, "gametype", va("%i", g_gametype->integer ) );
 	Info_SetValueForKey( infostring, "gametypestring", g_gametypestring->string );
 	Info_SetValueForKey( infostring, "pure", va("%i", sv_pure->integer ) );
+	Info_SetValueForKey( infostring, "needpass", *Cvar_VariableString("password") ? "1" : "0" );
+#ifdef DEDICATED
+	Info_SetValueForKey( infostring, "dedicated", "1" );
+#else
+	Info_SetValueForKey( infostring, "dedicated", com_dedicated->integer ? "1" : "0" );
+#endif
 
 #ifdef USE_VOIP
 	if (sv_voipProtocol->string && *sv_voipProtocol->string) {

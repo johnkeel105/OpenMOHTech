@@ -314,6 +314,9 @@ typedef struct {
 	int			maxPing;
 	int			ping;
 	qboolean	visible;
+	qboolean	needpass;
+	qboolean	dedicated;
+	qboolean	pure;
 } serverInfo_t;
 
 typedef struct {

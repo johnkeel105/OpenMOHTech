@@ -176,6 +176,7 @@ static int                      g_nickSuffix = 0;
 static bool                     g_reconnectUsed = false;
 static bool                     g_disconnectRequested = false;
 static int                      g_reconnectAt = 0;
+static int                      g_phaseSince  = 0; // cls.realtime phase entered
 static std::string              g_inBuffer;
 static std::string              g_outBuffer;
 static std::vector<std::string> g_users;
@@ -526,7 +527,8 @@ static bool PA_Chat_Connect(void)
         g_phase = PA_CHAT_IDLE;
         return false;
     }
-    g_phase = PA_CHAT_CONNECTING;
+    g_phase      = PA_CHAT_CONNECTING;
+    g_phaseSince = cls.realtime;
     PA_Chat_Log(va("Connecting to chat (%s %s, no login)...", host, PA_Chat_Channel()));
     return true;
 #else
@@ -705,7 +707,8 @@ static void PA_Chat_HandleLine(const std::string& rawLine)
                             : parts.size() > 1 ? parts[1] : "";
         PA_Chat_SendRaw("PONG :" + token);
     } else if (command == "001") {
-        g_phase = PA_CHAT_JOINING;
+        g_phase      = PA_CHAT_JOINING;
+        g_phaseSince = cls.realtime;
         PA_Chat_SendRaw(std::string("JOIN ") + PA_Chat_Channel());
     } else if (command == "433") {
         // Nickname in use: append digits and try again.
@@ -825,6 +828,16 @@ void CL_PA_Chat_Frame(void)
     if (g_phase == PA_CHAT_IDLE || g_socket == PA_CHAT_INVALID_SOCKET) {
         return;
     }
+    // A dropped SYN / silent server used to leave chat in
+    // CONNECTING/REGISTERING/JOINING forever (no retry, status
+    // stuck on "connecting"). Time out into the reconnect-once
+    // path like any other drop.
+    if ((g_phase == PA_CHAT_CONNECTING || g_phase == PA_CHAT_REGISTERING
+         || g_phase == PA_CHAT_JOINING)
+        && cls.realtime - g_phaseSince > 15000) {
+        PA_Chat_Dropped("timed out connecting");
+        return;
+    }
     if (g_phase == PA_CHAT_CONNECTING) {
         fd_set         writeSet, exceptSet;
         struct timeval tv = {0, 0};
@@ -844,7 +857,8 @@ void CL_PA_Chat_Frame(void)
                 PA_Chat_Dropped(va("connect failed (%d)", err));
                 return;
             }
-            g_phase = PA_CHAT_REGISTERING;
+            g_phase      = PA_CHAT_REGISTERING;
+            g_phaseSince = cls.realtime;
             PA_Chat_SendRaw("NICK " + g_nick);
             PA_Chat_SendRaw("USER " + g_nick + " 0 * :OpenMOHTech Pacific Assault");
         } else {
