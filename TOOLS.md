@@ -15,6 +15,11 @@ next to any count or claim it produced. Planned tools are listed as planned.
   (`code/qcommon/pa_gr2.c`), PA world renderer draw, terrain/water,
   shell menu UI/camera and shell audio (`code/renderergl1/tr_pa_world.c`,
   `code/uilib/`, `code/client/`).
+- `docs/research/pacific-assault/tools/pe_function_classify.py` — clean-room
+  `mohpa.exe` function area classification (reference-only, not shipped;
+  Capstone cross-references only, no EA code/pseudocode). Produces
+  `docs/research/pacific-assault/FUNCTION-CLASSIFICATION.md` counts and
+  `ledgers/pa-function-*.csv` (2026-12-20).
 - Study tools (not shipped): clean-room REZ lister/decoder
   (`rez_list.py`, `rez_decompress.py`, verified 2026-12-13 against
   pak0.rez: 2,840/2,840 entries), `.gr2`/`.xmat`/`.ter` dumpers, and the
