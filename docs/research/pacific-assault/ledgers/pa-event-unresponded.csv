@@ -1,0 +1,105 @@
+event_name,event_type,event_flags,typespec,argspec,event_object,definition_stub,in_prior_catalog
+activateshield,0,-1,,,0x01c277f4,0x00b77940,1
+any_mouse_up,0,-1,ffi,xpos ypos buttons,0x02028c84,0x00b9c0a0,1
+breathsteam,2,-1,,,0x01c2dc0c,0x00b83500,1
+breathsteam,3,-1,i,can_breathe_out,0x01c2d978,0x00b83530,1
+breathsteam,0,-1,i,can_breathe_out,0x01c2c6e0,0x00b83560,1
+broadcast,1,-1,,,0x01878ef4,0x00b6f430,1
+center_mouse_down,0,-1,ffi,xpos ypos buttons,0x02028ce8,0x00b9c010,1
+center_mouse_up,0,-1,ffi,xpos ypos buttons,0x02028d60,0x00b9c040,1
+center_mousedragged,0,-1,ffi,xpos ypos buttons,0x02028d38,0x00b9bef0,1
+checkanims,0,-1,,,0x01c27a60,0x00b79050,1
+clear,0,-1,s,var_group,0x01cc1204,0x00b91350,1
+collision_material_name,0,-1,,,0x01cc3b40,0x00b97d90,1
+color,0,-1,,,0x01cc29dc,0x00b94d50,0
+deactivateshield,0,-1,,,0x01c278a8,0x00b77970,1
+deadbody,0,-1,,,0x01c28348,0x00b782d0,1
+decal_texture,0,-1,s,decal_texture,0x01cc3c2c,0x00b97f40,1
+dmroundlimit,0,-1,i,timelimit,0x01c26824,0x00b750f0,1
+draw_widget,0,-1,,,0x0202843c,0x00b9b370,1
+endalpha,0,-1,f,alpha,0x00d3e12c,0x00b6c1a0,1
+entity_trace,0,4,,,0x01cc29b4,0x00b94e70,0
+fallheight,0,-1,f,height,0x01c2dcc0,0x00b83020,1
+falloff,0,4,,,0x01cc2940,0x00b94d80,0
+falloff,0,4,,,0x01cc2990,0x00b94db0,0
+firedelay,0,-1,f,fFireDelay,0x01cc24d0,0x00b94040,1
+frame_changed,0,-1,,,0x02028540,0x00b9b1c0,1
+havok_world_maxs,0,-1,,,0x01cc39c4,0x00b97d30,1
+havok_world_mins,0,-1,,,0x01cc3df4,0x00b97d00,1
+horizon_water,0,-1,,,0x01cc3a50,0x00b97c10,1
+horizon_water_height,0,-1,,,0x01cc3cb4,0x00b97ca0,1
+horizon_water_material,0,-1,,,0x01cc3ed0,0x00b97c40,1
+horizon_water_tessellation,0,-1,,,0x01cc3e58,0x00b97c70,1
+horizon_water_tiling,0,-1,,,0x01cc3cf0,0x00b97cd0,1
+inset1_extents,0,-1,,,0x01cc3af0,0x00b97b80,1
+inset2_extents,0,-1,,,0x01cc3dcc,0x00b97bb0,1
+inset3_extents,0,-1,,,0x01cc3988,0x00b97be0,1
+map_time,0,-1,i,version,0x01cc3adc,0x00b96f80,1
+morale_basemax,0,-1,i,base,0x01c2de3c,0x00b84250,1
+morale_basemax,3,-1,i,base,0x01c2cbe0,0x00b84280,1
+morale_basemax,2,-1,i,base,0x01c2d7e4,0x00b842b0,1
+mouthangle,0,-1,f,mouth_angle,0x01c2931c,0x00b7a770,1
+nextbreathtime,0,-1,f,time_in_sec,0x01c2e610,0x00b83590,1
+no_entity_light,0,4,,,0x01cc29c8,0x00b94e40,0
+num_nodes,0,-1,,,0x01cc3ac8,0x00b97d60,1
+origin_changed,0,-1,,,0x0202835c,0x00b9b1f0,1
+pickspawntag,0,2,s,Bone name,0x00d3e21c,0x00b6c800,1
+pitch,0,-1,f,pitch,0x01cc367c,0x00b96aa0,1
+playerleash_max,0,-1,f,fLeashDistance,0x01c2e9c4,0x00b87950,1
+playerleash_max,3,-1,f,fLeashDistance,0x01c2ec14,0x00b87980,1
+playerleash_max,2,-1,f,fLeashDistance,0x01c2ec78,0x00b879b0,1
+playerleash_min,0,-1,f,fLeashDistance,0x01c2ebd8,0x00b879e0,1
+playerleash_min,3,-1,f,fLeashDistance,0x01c2ee48,0x00b87a10,1
+playerleash_min,2,-1,f,fLeashDistance,0x01c2ea78,0x00b87a40,1
+register,0,-1,s,label,0x018790b8,0x00b6f3d0,1
+right_mouse_down,0,-1,ffi,xpos ypos buttons,0x02028c98,0x00b9bfb0,1
+right_mouse_up,0,-1,ffi,xpos ypos buttons,0x02028d4c,0x00b9bfe0,1
+right_mousedragged,0,-1,ffi,xpos ypos buttons,0x02028cc4,0x00b9bec0,1
+scale,0,4,,,0x01cc292c,0x00b94f00,0
+scatter_rules,0,-1,,,0x01cc3b54,0x00b97b50,1
+scrollbar_positioned,0,-1,i,new_position,0x0202828c,0x00b9b090,1
+secondaryuse,0,-1,,,0x01c2a43c,0x00b7d460,1
+setdialogscript,0,-1,s,dialog_script,0x01cc1560,0x00b91bc0,1
+settiki,0,-1,,,0x01cc0800,0x00b90cc0,1
+shader,0,4,,,0x01cc2954,0x00b94ed0,0
+shadow1_height,0,-1,,,0x01cc3d40,0x00b977f0,1
+shadow1_texture,0,-1,,,0x01cc3e94,0x00b97880,1
+shadow1_texture_1,0,-1,,,0x01cc3c78,0x00b97910,1
+shadow1_texture_2,0,-1,,,0x01cc3ca0,0x00b979a0,1
+shadow1_texture_3,0,-1,,,0x01cc38e8,0x00b97a30,1
+shadow2_height,0,-1,,,0x01cc3b9c,0x00b97820,1
+shadow2_texture,0,-1,,,0x01cc3f9c,0x00b978b0,1
+shadow2_texture_1,0,-1,,,0x01cc39d8,0x00b97940,1
+shadow2_texture_2,0,-1,,,0x01cc3b04,0x00b979d0,1
+shadow2_texture_3,0,-1,,,0x01cc3a28,0x00b97a60,1
+shadow3_height,0,-1,,,0x01cc3ea8,0x00b97850,1
+shadow3_texture,0,-1,,,0x01cc3b18,0x00b978e0,1
+shadow3_texture_1,0,-1,,,0x01cc3bc4,0x00b97970,1
+shadow3_texture_2,0,-1,,,0x01cc3f74,0x00b97a00,1
+shadow3_texture_3,0,-1,,,0x01cc3d54,0x00b97a90,1
+shadow_dapple,0,-1,,,0x01cc38d4,0x00b977c0,1
+shadowflags,0,-1,,,0x01c04758,0x00b73b70,1
+showlocation,0,-1,s,locationNum,0x01cc36a8,0x00b96860,1
+sky,0,-1,s,skyTextureFile,0x01cc3c14,0x00b97730,1
+sky_altitude,0,-1,,,0x01cc3cdc,0x00b97790,1
+sky_extent,0,-1,,,0x01cc3d04,0x00b97760,1
+spot_angle,0,4,,,0x01cc2968,0x00b94ea0,0
+spot_dir,0,4,,,0x01cc29f0,0x00b94de0,0
+spot_radiusbydistance,0,4,,,0x01cc297c,0x00b94e10,0
+squad_move_leash,0,-1,f,fPlayerLeash,0x01c2ee98,0x00b878f0,1
+squadrun,0,-1,,,0x01c2c5a0,0x00b85240,1
+squadwalk,0,-1,,,0x01c2e1c0,0x00b85210,1
+stayonpath,0,-1,i,bStayOnPath,0x01c2dd10,0x00b84520,1
+stayonpath,3,-1,i,bStayOnPath,0x01c2cdf4,0x00b84550,1
+stayonpath,2,-1,,,0x01c2c050,0x00b84580,1
+sunflare,0,-1,s,Sun flare material,0x01cc3f38,0x00b97dc0,1
+terrain,0,-1,s,terrainFile,0x01cc38fc,0x00b97700,1
+terrain_lightmap_1,0,-1,,,0x01cc3f4c,0x00b97ac0,1
+terrain_lightmap_1,0,-1,,,0x01cc394c,0x00b97af0,1
+terrain_lightmap_1,0,-1,,,0x01cc3bd8,0x00b97b20,1
+testanim,0,-1,,,0x01c2ddec,0x00b80da0,0
+texanimtime,0,-1,f,time,0x00d3e074,0x00b6bf00,1
+textchanged,0,-1,,,0x020273f8,0x00b991f0,1
+tracespawn,0,-1,s,modelname,0x00d3d980,0x00b6c230,1
+triggereffectalt,0,-1,e,triggering_entity,0x01cc35d8,0x00b96710,1
+uselasttraceend,0,-1,,,0x00d3de90,0x00b6c110,1

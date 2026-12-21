@@ -28,6 +28,40 @@ next to any count or claim it produced. Planned tools are listed as planned.
   `SCRIPT-SYSTEM-INVENTORY.md`, `UNKNOWN-MASS-QUEUE.md`, and
   `ledgers/pa-event-*.csv` / `pa-class-names.csv` /
   `pa-unknown-segments.csv` (2026-12-20).
+- `docs/research/pacific-assault/tools/pa_stringless_segments.py` —
+  clean-room identity evidence for string-less 64 KB segments of
+  `mohpa.exe`: direct-anchor call-graph neighbourhood, vtable
+  co-membership, Morpheus event-response-table handler decode,
+  imports, client/server hash presence, shape stats
+  (reference-only, not shipped; Capstone cross-references only, no
+  EA code/pseudocode; no per-function relabelling). Produces
+  `docs/research/pacific-assault/STRINGLESS-SEGMENTS.md` counts and
+  `ledgers/pa-stringless-segments.csv` /
+  `pa-stringless-segments-summary.json` (2026-12-20).
+- `docs/research/pacific-assault/tools/pa_event_ownership.py` —
+  clean-room Morpheus event ownership/handler mapping: decodes
+  class-registration stubs (classname/classID/responses table) and
+  12-byte response-table entries {event, handler, def} in `mohpa.exe`
+  (reference-only, not shipped; stub immediates / pointer-table
+  metadata only, no EA code/pseudocode; no third-party deps).
+  Produces `EVENT-OWNERSHIP.md` and
+  `ledgers/pa-event-ownership.csv` / `pa-event-classes.csv` /
+  `pa-event-unresponded.csv` / `pa-event-ownership-summary.json`
+  (2026-12-20).
+- `docs/research/pacific-assault/tools/pa_console_surface.py` —
+  clean-room console-surface inventory of `mohpa.exe`: cvar/command
+  registration sites found by call-target frequency + push-operand
+  shape, validated with registrar anchors (`Cvar_Get:` diagnostic
+  strings; cmdlist/exec/vstr/echo/wait/alias registration; refimport
+  slot offsets), plus set/get/remove reference names, ambiguous
+  sites, a static-table scan, server string presence, and source
+  vocabulary cross-check (reference-only, not shipped; Capstone
+  cross-references only, no EA code/pseudocode). Produces
+  `docs/research/pacific-assault/CONSOLE-SURFACE.md` counts and
+  `ledgers/pa-cvars.csv` / `pa-cvar-sites.csv` / `pa-commands.csv` /
+  `pa-command-sites.csv` / `pa-console-references.csv` /
+  `pa-console-ambiguous.csv` / `pa-console-summary.json`
+  (2026-12-20).
 - Study tools (not shipped): clean-room REZ lister/decoder
   (`rez_list.py`, `rez_decompress.py`, verified 2026-12-13 against
   pak0.rez: 2,840/2,840 entries), `.gr2`/`.xmat`/`.ter` dumpers, and the

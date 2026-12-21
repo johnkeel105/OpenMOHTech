@@ -1,0 +1,186 @@
+{
+ "class_ctor": "0x00512d50",
+ "class_ctor_getter_name_score": 262,
+ "class_ctor_runner_up_score": 0,
+ "classes": {
+  "empty_bss_table": 94,
+  "getter_names_not_registered": 160,
+  "getter_names_total": 422,
+  "in_class_name_getters": 262,
+  "largest_tables": [
+   [
+    552,
+    "Actor"
+   ],
+   [
+    259,
+    "Player"
+   ],
+   [
+    197,
+    "Entity"
+   ],
+   [
+    196,
+    "ScriptThread"
+   ],
+   [
+    171,
+    "VehicleRidablePlane"
+   ],
+   [
+    169,
+    "Sentient"
+   ],
+   [
+    156,
+    "Level"
+   ],
+   [
+    154,
+    "ClientGameCommandManager"
+   ],
+   [
+    134,
+    "Weapon"
+   ],
+   [
+    131,
+    "Vehicle"
+   ],
+   [
+    93,
+    "TurretGun"
+   ],
+   [
+    92,
+    "ActorSquad"
+   ],
+   [
+    79,
+    "AID"
+   ],
+   [
+    74,
+    "ScriptSlave"
+   ],
+   [
+    54,
+    "UIWidget"
+   ]
+  ],
+  "nonempty_table": 173,
+  "registered": 267,
+  "registered_not_in_getters": [
+   "AID",
+   "Camera",
+   "FlightBoundary",
+   "SimpleEntity",
+   "UIWindowManager"
+  ],
+  "unique_names": 267,
+  "with_classid": 128
+ },
+ "definitions": {
+  "flags_distribution": {
+   "-1": 3287,
+   "0": 6,
+   "1": 99,
+   "2": 124,
+   "4": 10,
+   "8": 6
+  },
+  "in_prior_catalog": 3444,
+  "recovered_beyond_catalog": 88,
+  "total_ctor_call_sites": 3532,
+  "type_distribution": {
+   "0": 2575,
+   "1": 132,
+   "2": 481,
+   "3": 344
+  },
+  "typespec_presence_by_type": {
+   "0": [
+    1864,
+    2575
+   ],
+   "1": [
+    106,
+    132
+   ],
+   "2": [
+    132,
+    481
+   ],
+   "3": [
+    325,
+    344
+   ]
+  },
+  "unique_names_case_insensitive": 2671,
+  "with_response_entry": 3428,
+  "without_response_entry": 104
+ },
+ "entries": {
+  "def_field_nonzero": 0,
+  "distinct_class_event_pairs": 3271,
+  "entries_per_definition": {
+   "1": 3178,
+   "2": 211,
+   "3": 15,
+   "4": 4,
+   "6": 4,
+   "7": 4,
+   "8": 2,
+   "9": 4,
+   "12": 1,
+   "13": 1,
+   "16": 1,
+   "17": 2,
+   "23": 1
+  },
+  "event_object_not_a_definition": 0,
+  "handler_exact_classified_start": 3692,
+  "handler_in_text": 3848,
+  "handler_unique": 3326,
+  "null_handler": 15,
+  "total": 3863
+ },
+ "event_ctor": "0x00509f90",
+ "locality": {
+  "definition_stub_gap_median": 48,
+  "definition_stub_gaps_over_0x100": 48,
+  "definition_stub_range": [
+   "0x00b687b0",
+   "0x00b9c0a0"
+  ],
+  "entry_defstub_distances_total": 3863,
+  "entry_defstub_to_classreg_distance_median": 2736,
+  "entry_defstub_to_classreg_distance_p90": 20592,
+  "entry_defstub_within_0x10000_of_classreg": 3700,
+  "stub_0x4000_blocks": 14,
+  "stub_block_dominant_class_purity_mean": 0.556
+ },
+ "source_validation": {
+  "names_in_both": 1312,
+  "pa_pairs_class_and_event_in_source": 1652,
+  "pa_pairs_present_in_source_declaration": 1594,
+  "source_classes_with_declaration": 295,
+  "source_event_symbols": 2320,
+  "source_pairs_excluded_pa_stub": 62,
+  "source_pairs_unresolved_symbol": 27,
+  "src_pairs_class_and_event_in_pa": 1630,
+  "src_pairs_present_in_pa_table": 1594,
+  "type_flags_set_exact": 1260,
+  "type_flags_source_subset_of_pa": 1279
+ },
+ "table_xrefs": {
+  "tables_with_other_xref_count": [
+   [
+    "ConsoleHider",
+    2
+   ]
+  ],
+  "tables_with_single_text_xref": 266
+ }
+}

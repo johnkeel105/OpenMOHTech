@@ -1,0 +1,5340 @@
+{
+ "candidates": 75208,
+ "class_name_getters": 811,
+ "event_handler_functions_total": 3139,
+ "event_handler_records_total": 3602,
+ "event_handler_unknown_functions_total": 2666,
+ "event_objects": 3444,
+ "event_topic_agreement": {
+  "agree": 54,
+  "disagree": 14
+ },
+ "ff25_import_thunks_resolved": 46,
+ "iat_slots": 437,
+ "real_functions": 62149,
+ "segments": {
+  "0x490000": {
+   "bins_8k": [
+    {
+     "bin": "0x490000",
+     "direct_areas": [],
+     "unknown": 104,
+     "unknown_bytes": 7425,
+     "unknown_in_server_bytes": 6612,
+     "unknown_with_strings": 9
+    },
+    {
+     "bin": "0x492000",
+     "direct_areas": [],
+     "unknown": 125,
+     "unknown_bytes": 6998,
+     "unknown_in_server_bytes": 5358,
+     "unknown_with_strings": 8
+    },
+    {
+     "bin": "0x494000",
+     "direct_areas": [],
+     "unknown": 62,
+     "unknown_bytes": 7988,
+     "unknown_in_server_bytes": 4747,
+     "unknown_with_strings": 13
+    },
+    {
+     "bin": "0x496000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       1
+      ]
+     ],
+     "unknown": 17,
+     "unknown_bytes": 7018,
+     "unknown_in_server_bytes": 2095,
+     "unknown_with_strings": 7
+    },
+    {
+     "bin": "0x498000",
+     "direct_areas": [
+      [
+       "audio",
+       1
+      ],
+      [
+       "game_server",
+       1
+      ]
+     ],
+     "unknown": 17,
+     "unknown_bytes": 5175,
+     "unknown_in_server_bytes": 3116,
+     "unknown_with_strings": 9
+    },
+    {
+     "bin": "0x49a000",
+     "direct_areas": [
+      [
+       "player_movement",
+       1
+      ]
+     ],
+     "unknown": 23,
+     "unknown_bytes": 7191,
+     "unknown_in_server_bytes": 4527,
+     "unknown_with_strings": 6
+    },
+    {
+     "bin": "0x49c000",
+     "direct_areas": [
+      [
+       "client_game",
+       2
+      ]
+     ],
+     "unknown": 25,
+     "unknown_bytes": 7377,
+     "unknown_in_server_bytes": 7085,
+     "unknown_with_strings": 4
+    },
+    {
+     "bin": "0x49e000",
+     "direct_areas": [
+      [
+       "net_online",
+       3
+      ],
+      [
+       "ui_menu",
+       3
+      ],
+      [
+       "client_game",
+       2
+      ],
+      [
+       "weapons_combat",
+       1
+      ]
+     ],
+     "unknown": 27,
+     "unknown_bytes": 4663,
+     "unknown_in_server_bytes": 666,
+     "unknown_with_strings": 10
+    }
+   ],
+   "callees": {
+    "direct_areas": [
+     [
+      "audio",
+      4
+     ],
+     [
+      "client_game",
+      3
+     ],
+     [
+      "renderer",
+      2
+     ],
+     [
+      "granny_animation",
+      1
+     ]
+    ],
+    "direct_tier_edges": 10,
+    "ext_edges": 653,
+    "ext_segments": [
+     [
+      "0x500000",
+      182
+     ],
+     [
+      "0x8a0000",
+      68
+     ],
+     [
+      "0xaf0000",
+      66
+     ],
+     [
+      "0x8b0000",
+      54
+     ],
+     [
+      "0x400000",
+      51
+     ],
+     [
+      "0x4d0000",
+      44
+     ],
+     [
+      "0x770000",
+      34
+     ],
+     [
+      "0x4b0000",
+      28
+     ]
+    ],
+    "hub_edges": 360,
+    "top_functions": [
+     [
+      "0x50a1b0",
+      68,
+      "unknown",
+      "unknown",
+      73
+     ],
+     [
+      "0x8a5f30",
+      43,
+      "crt_stl",
+      "propagated",
+      33
+     ],
+     [
+      "0x50a0c0",
+      41,
+      "granny_animation",
+      "propagated",
+      73
+     ],
+     [
+      "0x402a20",
+      24,
+      "ui_menu",
+      "propagated",
+      227
+     ],
+     [
+      "0xafbb5e",
+      22,
+      "net_online",
+      "propagated",
+      14
+     ],
+     [
+      "0x8a5ef0",
+      19,
+      "ui_menu",
+      "propagated",
+      51
+     ],
+     [
+      "0x8b5a70",
+      16,
+      "unknown",
+      "unknown",
+      97
+     ],
+     [
+      "0x8b57d0",
+      14,
+      "granny_animation",
+      "propagated",
+      611
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "ui_menu",
+      8
+     ],
+     [
+      "client_game",
+      6
+     ],
+     [
+      "profile_medals",
+      2
+     ],
+     [
+      "renderer",
+      2
+     ],
+     [
+      "granny_animation",
+      1
+     ],
+     [
+      "player_movement",
+      1
+     ],
+     [
+      "script",
+      1
+     ]
+    ],
+    "direct_tier_edges": 21,
+    "ext_edges": 133,
+    "ext_segments": [
+     [
+      "0x4a0000",
+      32
+     ],
+     [
+      "0x4b0000",
+      26
+     ],
+     [
+      "0xb20000",
+      19
+     ],
+     [
+      "0x4c0000",
+      14
+     ],
+     [
+      "0xb60000",
+      6
+     ],
+     [
+      "0xba0000",
+      6
+     ],
+     [
+      "0x820000",
+      5
+     ],
+     [
+      "0x480000",
+      4
+     ]
+    ],
+    "hub_edges": 0,
+    "top_functions": [
+     [
+      "0x4a0440",
+      7,
+      "ui_menu",
+      "direct",
+      2818
+     ],
+     [
+      "0x4b7800",
+      6,
+      "unknown",
+      "unknown",
+      1597
+     ],
+     [
+      "0x4a0f70",
+      4,
+      "unknown",
+      "unknown",
+      475
+     ],
+     [
+      "0x4a1150",
+      4,
+      "unknown",
+      "unknown",
+      432
+     ],
+     [
+      "0x4ace40",
+      4,
+      "granny_animation",
+      "propagated",
+      1508
+     ],
+     [
+      "0x4ba200",
+      4,
+      "unknown",
+      "unknown",
+      6886
+     ],
+     [
+      "0xb2f230",
+      4,
+      "unknown",
+      "unknown",
+      115
+     ],
+     [
+      "0x4b2b30",
+      3,
+      "unknown",
+      "unknown",
+      224
+     ]
+    ]
+   },
+   "classified_functions": 38,
+   "client_only_ge200_bytes": 16402,
+   "client_only_ge200_functions": 30,
+   "direct_anchors": [
+    [
+     "client_game",
+     4
+    ],
+    [
+     "net_online",
+     3
+    ],
+    [
+     "ui_menu",
+     3
+    ],
+    [
+     "audio",
+     1
+    ],
+    [
+     "crt_stl",
+     1
+    ],
+    [
+     "game_server",
+     1
+    ],
+    [
+     "player_movement",
+     1
+    ],
+    [
+     "weapons_combat",
+     1
+    ]
+   ],
+   "distinct_strings": 83,
+   "event_handler_functions": 146,
+   "event_handler_records": 148,
+   "event_handler_unknown_functions": 144,
+   "event_topics": [
+    [
+     "audio",
+     8
+    ],
+    [
+     "renderer",
+     3
+    ],
+    [
+     "granny_animation",
+     2
+    ],
+    [
+     "player_movement",
+     1
+    ]
+   ],
+   "getters_in_segment": [
+    [
+     "ClientGameCommandManager",
+     1
+    ],
+    [
+     "Listener",
+     1
+    ]
+   ],
+   "hash_duplicate_pct": 50.0,
+   "identifier_strings": [
+    [
+     "none",
+     3
+    ],
+    [
+     "ClientGameCommandManager",
+     2
+    ],
+    [
+     "always",
+     2
+    ],
+    [
+     "maps",
+     2
+    ],
+    [
+     "override",
+     2
+    ],
+    [
+     "viewsize",
+     2
+    ],
+    [
+     "ClientSpecialEffectsManager",
+     1
+    ],
+    [
+     "anim",
+     1
+    ],
+    [
+     "callvote",
+     1
+    ],
+    [
+     "crandom",
+     1
+    ],
+    [
+     "every",
+     1
+    ],
+    [
+     "idle",
+     1
+    ],
+    [
+     "ladder",
+     1
+    ],
+    [
+     "model",
+     1
+    ],
+    [
+     "player_",
+     1
+    ],
+    [
+     "random",
+     1
+    ],
+    [
+     "range",
+     1
+    ],
+    [
+     "score",
+     1
+    ],
+    [
+     "subtitle",
+     1
+    ],
+    [
+     "tag_barrel",
+     1
+    ]
+   ],
+   "imports": [],
+   "indirect_calls_per_unknown": 0.065,
+   "internal_call_edges": 163,
+   "max_unknown_bytes": 2087,
+   "mean_unknown_bytes": 134.6,
+   "median_unknown_bytes": 49.5,
+   "p90_unknown_bytes": 396,
+   "priority": true,
+   "real_functions": 438,
+   "ret_imm_top": [
+    [
+     24,
+     3
+    ],
+    [
+     12,
+     2
+    ],
+    [
+     16,
+     2
+    ],
+    [
+     20,
+     2
+    ],
+    [
+     28,
+     1
+    ]
+   ],
+   "sample_event_names": [
+    "_aliasmult",
+    "accel",
+    "alias",
+    "aliascache",
+    "align",
+    "alignonce",
+    "alpha",
+    "alwaysdraw",
+    "angles",
+    "anim",
+    "animateonce",
+    "avelocity",
+    "blockdlight",
+    "bodyfall",
+    "bouncefactor",
+    "bouncesound",
+    "bouncesoundonce",
+    "cache",
+    "cacheanimation",
+    "cachefont"
+   ],
+   "segment": "0x490000",
+   "sse_pct_insns": 0.0,
+   "tiny_le16": 73,
+   "unknown_client_only_bytes": 19629,
+   "unknown_core_bytes": 53835,
+   "unknown_functions": 400,
+   "unknown_in_server_bytes": 34206,
+   "unknown_in_server_functions": 333,
+   "unknown_no_callers": 287,
+   "unknown_pct_real": 91.32,
+   "unknown_with_data_ptr": 162,
+   "unknown_with_data_ptr_bytes": 20088,
+   "unknown_with_imports": 0,
+   "unknown_with_strings": 66,
+   "vtable_distinct_functions": 9,
+   "vtable_named_classes": [
+    [
+     "ClientGameCommandManager",
+     4
+    ],
+    [
+     "Listener",
+     4
+    ]
+   ],
+   "vtable_named_slots": 4,
+   "vtable_slots": 9,
+   "x87_pct_insns": 6.56
+  },
+  "0x6a0000": {
+   "bins_8k": [
+    {
+     "bin": "0x6a0000",
+     "direct_areas": [
+      [
+       "game_server",
+       1
+      ]
+     ],
+     "unknown": 41,
+     "unknown_bytes": 6657,
+     "unknown_in_server_bytes": 5024,
+     "unknown_with_strings": 17
+    },
+    {
+     "bin": "0x6a2000",
+     "direct_areas": [
+      [
+       "weapons_combat",
+       1
+      ]
+     ],
+     "unknown": 49,
+     "unknown_bytes": 7403,
+     "unknown_in_server_bytes": 7119,
+     "unknown_with_strings": 47
+    },
+    {
+     "bin": "0x6a4000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       1
+      ]
+     ],
+     "unknown": 116,
+     "unknown_bytes": 6998,
+     "unknown_in_server_bytes": 4860,
+     "unknown_with_strings": 23
+    },
+    {
+     "bin": "0x6a6000",
+     "direct_areas": [],
+     "unknown": 91,
+     "unknown_bytes": 7521,
+     "unknown_in_server_bytes": 6672,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x6a8000",
+     "direct_areas": [],
+     "unknown": 22,
+     "unknown_bytes": 7905,
+     "unknown_in_server_bytes": 2034,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x6aa000",
+     "direct_areas": [],
+     "unknown": 35,
+     "unknown_bytes": 5076,
+     "unknown_in_server_bytes": 4435,
+     "unknown_with_strings": 5
+    },
+    {
+     "bin": "0x6ac000",
+     "direct_areas": [
+      [
+       "game_server",
+       1
+      ],
+      [
+       "npc_ai",
+       1
+      ]
+     ],
+     "unknown": 77,
+     "unknown_bytes": 5841,
+     "unknown_in_server_bytes": 4693,
+     "unknown_with_strings": 3
+    },
+    {
+     "bin": "0x6ae000",
+     "direct_areas": [
+      [
+       "npc_ai",
+       1
+      ]
+     ],
+     "unknown": 48,
+     "unknown_bytes": 5921,
+     "unknown_in_server_bytes": 2959,
+     "unknown_with_strings": 1
+    }
+   ],
+   "callees": {
+    "direct_areas": [
+     [
+      "npc_ai",
+      3
+     ],
+     [
+      "game_server",
+      2
+     ],
+     [
+      "player_movement",
+      1
+     ]
+    ],
+    "direct_tier_edges": 6,
+    "ext_edges": 646,
+    "ext_segments": [
+     [
+      "0x400000",
+      98
+     ],
+     [
+      "0x510000",
+      97
+     ],
+     [
+      "0x500000",
+      91
+     ],
+     [
+      "0x8a0000",
+      69
+     ],
+     [
+      "0xaf0000",
+      46
+     ],
+     [
+      "0x770000",
+      43
+     ],
+     [
+      "0x8b0000",
+      40
+     ],
+     [
+      "0x570000",
+      34
+     ]
+    ],
+    "hub_edges": 415,
+    "top_functions": [
+     [
+      "0x402b10",
+      69,
+      "crt_stl",
+      "propagated",
+      234
+     ],
+     [
+      "0x8a5f30",
+      47,
+      "crt_stl",
+      "propagated",
+      33
+     ],
+     [
+      "0x5132e0",
+      32,
+      "ui_menu",
+      "propagated",
+      28
+     ],
+     [
+      "0x513c90",
+      32,
+      "ui_menu",
+      "propagated",
+      121
+     ],
+     [
+      "0x513d50",
+      32,
+      "ui_menu",
+      "propagated",
+      197
+     ],
+     [
+      "0xafbb5e",
+      23,
+      "net_online",
+      "propagated",
+      14
+     ],
+     [
+      "0x8a5ef0",
+      22,
+      "ui_menu",
+      "propagated",
+      51
+     ],
+     [
+      "0x50cc40",
+      21,
+      "game_server",
+      "propagated",
+      119
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "npc_ai",
+      5
+     ],
+     [
+      "game_server",
+      2
+     ],
+     [
+      "client_game",
+      1
+     ],
+     [
+      "sp_campaign",
+      1
+     ],
+     [
+      "world_bsp_terrain",
+      1
+     ]
+    ],
+    "direct_tier_edges": 10,
+    "ext_edges": 141,
+    "ext_segments": [
+     [
+      "0x6b0000",
+      44
+     ],
+     [
+      "0x690000",
+      14
+     ],
+     [
+      "0x6e0000",
+      11
+     ],
+     [
+      "0x660000",
+      9
+     ],
+     [
+      "0x5a0000",
+      8
+     ],
+     [
+      "0x670000",
+      7
+     ],
+     [
+      "0x6d0000",
+      7
+     ],
+     [
+      "0x590000",
+      5
+     ]
+    ],
+    "hub_edges": 0,
+    "top_functions": [
+     [
+      "0x6b10b0",
+      6,
+      "unknown",
+      "unknown",
+      1228
+     ],
+     [
+      "0x6b6250",
+      4,
+      "npc_ai",
+      "direct",
+      798
+     ],
+     [
+      "0x69b7a0",
+      3,
+      "unknown",
+      "unknown",
+      1309
+     ],
+     [
+      "0x69bcc0",
+      3,
+      "unknown",
+      "unknown",
+      734
+     ],
+     [
+      "0x69bfa0",
+      3,
+      "unknown",
+      "unknown",
+      926
+     ],
+     [
+      "0x6b1d10",
+      3,
+      "unknown",
+      "unknown",
+      1018
+     ],
+     [
+      "0x6b42f0",
+      3,
+      "unknown",
+      "unknown",
+      1246
+     ],
+     [
+      "0x595c60",
+      2,
+      "unknown",
+      "unknown",
+      35
+     ]
+    ]
+   },
+   "classified_functions": 38,
+   "client_only_ge200_bytes": 13228,
+   "client_only_ge200_functions": 25,
+   "direct_anchors": [
+    [
+     "game_server",
+     2
+    ],
+    [
+     "npc_ai",
+     2
+    ],
+    [
+     "crt_stl",
+     1
+    ],
+    [
+     "weapons_combat",
+     1
+    ]
+   ],
+   "distinct_strings": 108,
+   "event_handler_functions": 106,
+   "event_handler_records": 111,
+   "event_handler_unknown_functions": 104,
+   "event_topics": [
+    [
+     "audio",
+     1
+    ]
+   ],
+   "getters_in_segment": [],
+   "hash_duplicate_pct": 45.9,
+   "identifier_strings": [
+    [
+     "JAMES",
+     11
+    ],
+    [
+     "FRANK",
+     9
+    ],
+    [
+     "WILLY",
+     6
+    ],
+    [
+     "TOMMY",
+     4
+    ],
+    [
+     "EXPLSET",
+     3
+    ],
+    [
+     "EMYADVANCE",
+     2
+    ],
+    [
+     "EMYRETREAT",
+     2
+    ],
+    [
+     "GRNNCM",
+     2
+    ],
+    [
+     "GRNREQ",
+     2
+    ],
+    [
+     "SIGHT",
+     2
+    ],
+    [
+     "SQCOVERFIRE",
+     2
+    ],
+    [
+     "SQMEMBERADVANCE",
+     2
+    ],
+    [
+     "SQMEMBERFALLBACK",
+     2
+    ],
+    [
+     "SQMEMBERGIVEGROUND",
+     2
+    ],
+    [
+     "SQTHREATELIM",
+     2
+    ],
+    [
+     "gaines",
+     2
+    ],
+    [
+     "minoso",
+     2
+    ],
+    [
+     "sullivan",
+     2
+    ],
+    [
+     "BANZAI",
+     1
+    ],
+    [
+     "COMBAT",
+     1
+    ]
+   ],
+   "imports": [],
+   "indirect_calls_per_unknown": 0.38,
+   "internal_call_edges": 291,
+   "max_unknown_bytes": 1947,
+   "mean_unknown_bytes": 111.3,
+   "median_unknown_bytes": 50,
+   "p90_unknown_bytes": 293,
+   "priority": true,
+   "real_functions": 517,
+   "ret_imm_top": [
+    [
+     12,
+     7
+    ],
+    [
+     16,
+     5
+    ],
+    [
+     32,
+     5
+    ],
+    [
+     20,
+     1
+    ],
+    [
+     28,
+     1
+    ]
+   ],
+   "sample_event_names": [
+    "_aid_whensounddone",
+    "aggressive",
+    "aid_banzai",
+    "aid_combat",
+    "aid_death",
+    "aid_enadvance",
+    "aid_enadvance_response",
+    "aid_enemyencroaching",
+    "aid_enemygethelp",
+    "aid_enemyheardnoise",
+    "aid_enfallback_response",
+    "aid_enflback",
+    "aid_enholdsteady",
+    "aid_enholdsteady_response",
+    "aid_enreinforcements",
+    "aid_ensighted_response",
+    "aid_explosiveset",
+    "aid_explosiveset_response",
+    "aid_ff",
+    "aid_generic"
+   ],
+   "segment": "0x6a0000",
+   "sse_pct_insns": 0.0,
+   "tiny_le16": 100,
+   "unknown_client_only_bytes": 15526,
+   "unknown_core_bytes": 53322,
+   "unknown_functions": 479,
+   "unknown_in_server_bytes": 37796,
+   "unknown_in_server_functions": 428,
+   "unknown_no_callers": 329,
+   "unknown_pct_real": 92.65,
+   "unknown_with_data_ptr": 140,
+   "unknown_with_data_ptr_bytes": 13537,
+   "unknown_with_imports": 0,
+   "unknown_with_strings": 96,
+   "vtable_distinct_functions": 55,
+   "vtable_named_classes": [
+    [
+     "PathNode",
+     30
+    ],
+    [
+     "PathNodeNavHint",
+     28
+    ],
+    [
+     "Fauna",
+     15
+    ],
+    [
+     "Bird",
+     10
+    ],
+    [
+     "Animate",
+     5
+    ],
+    [
+     "Listener",
+     3
+    ],
+    [
+     "CoverNodeCrate",
+     2
+    ],
+    [
+     "CoverNodeCrouch",
+     2
+    ],
+    [
+     "CoverNodeGrass",
+     2
+    ],
+    [
+     "CoverNodeLeft",
+     2
+    ],
+    [
+     "CoverNodeLeftLow",
+     2
+    ],
+    [
+     "CoverNodeLeftRight",
+     2
+    ]
+   ],
+   "vtable_named_slots": 74,
+   "vtable_slots": 86,
+   "x87_pct_insns": 11.82
+  },
+  "0x710000": {
+   "bins_8k": [
+    {
+     "bin": "0x710000",
+     "direct_areas": [
+      [
+       "audio",
+       2
+      ],
+      [
+       "npc_ai",
+       1
+      ],
+      [
+       "physics_havok",
+       1
+      ]
+     ],
+     "unknown": 15,
+     "unknown_bytes": 3746,
+     "unknown_in_server_bytes": 1565,
+     "unknown_with_strings": 2
+    },
+    {
+     "bin": "0x712000",
+     "direct_areas": [],
+     "unknown": 92,
+     "unknown_bytes": 7115,
+     "unknown_in_server_bytes": 6040,
+     "unknown_with_strings": 10
+    },
+    {
+     "bin": "0x714000",
+     "direct_areas": [
+      [
+       "ui_menu",
+       2
+      ],
+      [
+       "physics_havok",
+       1
+      ],
+      [
+       "renderer",
+       1
+      ]
+     ],
+     "unknown": 22,
+     "unknown_bytes": 5490,
+     "unknown_in_server_bytes": 3436,
+     "unknown_with_strings": 3
+    },
+    {
+     "bin": "0x716000",
+     "direct_areas": [
+      [
+       "audio",
+       1
+      ],
+      [
+       "world_bsp_terrain",
+       1
+      ]
+     ],
+     "unknown": 67,
+     "unknown_bytes": 5687,
+     "unknown_in_server_bytes": 4826,
+     "unknown_with_strings": 2
+    },
+    {
+     "bin": "0x718000",
+     "direct_areas": [
+      [
+       "ui_menu",
+       2
+      ]
+     ],
+     "unknown": 155,
+     "unknown_bytes": 6061,
+     "unknown_in_server_bytes": 5863,
+     "unknown_with_strings": 4
+    },
+    {
+     "bin": "0x71a000",
+     "direct_areas": [
+      [
+       "ui_menu",
+       2
+      ]
+     ],
+     "unknown": 52,
+     "unknown_bytes": 6815,
+     "unknown_in_server_bytes": 6120,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x71c000",
+     "direct_areas": [
+      [
+       "audio",
+       3
+      ],
+      [
+       "game_server",
+       1
+      ],
+      [
+       "player_movement",
+       1
+      ],
+      [
+       "world_bsp_terrain",
+       1
+      ]
+     ],
+     "unknown": 12,
+     "unknown_bytes": 3222,
+     "unknown_in_server_bytes": 1786,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x71e000",
+     "direct_areas": [
+      [
+       "granny_animation",
+       1
+      ],
+      [
+       "physics_havok",
+       1
+      ]
+     ],
+     "unknown": 28,
+     "unknown_bytes": 6708,
+     "unknown_in_server_bytes": 4448,
+     "unknown_with_strings": 3
+    }
+   ],
+   "callees": {
+    "direct_areas": [
+     [
+      "game_server",
+      5
+     ],
+     [
+      "config_console",
+      4
+     ],
+     [
+      "script",
+      2
+     ],
+     [
+      "world_bsp_terrain",
+      2
+     ],
+     [
+      "granny_animation",
+      1
+     ],
+     [
+      "mp_game",
+      1
+     ],
+     [
+      "physics_havok",
+      1
+     ],
+     [
+      "weapons_combat",
+      1
+     ]
+    ],
+    "direct_tier_edges": 17,
+    "ext_edges": 608,
+    "ext_segments": [
+     [
+      "0x500000",
+      251
+     ],
+     [
+      "0x770000",
+      40
+     ],
+     [
+      "0x8a0000",
+      34
+     ],
+     [
+      "0x8b0000",
+      30
+     ],
+     [
+      "0x510000",
+      28
+     ],
+     [
+      "0x720000",
+      28
+     ],
+     [
+      "0x400000",
+      27
+     ],
+     [
+      "0x570000",
+      27
+     ]
+    ],
+    "hub_edges": 286,
+    "top_functions": [
+     [
+      "0x50a1b0",
+      40,
+      "unknown",
+      "unknown",
+      73
+     ],
+     [
+      "0x50d2b0",
+      33,
+      "ui_menu",
+      "propagated",
+      20
+     ],
+     [
+      "0x50d290",
+      27,
+      "ui_menu",
+      "propagated",
+      20
+     ],
+     [
+      "0x8a5ef0",
+      25,
+      "ui_menu",
+      "propagated",
+      51
+     ],
+     [
+      "0x77f370",
+      19,
+      "ui_menu",
+      "propagated",
+      63
+     ],
+     [
+      "0x50a160",
+      18,
+      "weapons_combat",
+      "propagated",
+      73
+     ],
+     [
+      "0x4049f0",
+      14,
+      "ui_menu",
+      "locality",
+      111
+     ],
+     [
+      "0x50cf30",
+      13,
+      "world_bsp_terrain",
+      "propagated",
+      25
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "physics_havok",
+      6
+     ],
+     [
+      "npc_ai",
+      2
+     ],
+     [
+      "game_server",
+      1
+     ],
+     [
+      "renderer",
+      1
+     ]
+    ],
+    "direct_tier_edges": 10,
+    "ext_edges": 165,
+    "ext_segments": [
+     [
+      "0x720000",
+      116
+     ],
+     [
+      "0x6e0000",
+      19
+     ],
+     [
+      "0x700000",
+      10
+     ],
+     [
+      "0x5b0000",
+      7
+     ],
+     [
+      "0x5c0000",
+      4
+     ],
+     [
+      "0x6f0000",
+      2
+     ],
+     [
+      "0x5d0000",
+      1
+     ],
+     [
+      "0x5f0000",
+      1
+     ]
+    ],
+    "hub_edges": 0,
+    "top_functions": [
+     [
+      "0x726240",
+      5,
+      "unknown",
+      "unknown",
+      417
+     ],
+     [
+      "0x72ced0",
+      4,
+      "unknown",
+      "unknown",
+      628
+     ],
+     [
+      "0x72d2f0",
+      4,
+      "unknown",
+      "unknown",
+      185
+     ],
+     [
+      "0x72d650",
+      4,
+      "game_server",
+      "propagated",
+      868
+     ],
+     [
+      "0x7267c0",
+      3,
+      "unknown",
+      "unknown",
+      425
+     ],
+     [
+      "0x7270b0",
+      3,
+      "unknown",
+      "unknown",
+      239
+     ],
+     [
+      "0x727310",
+      3,
+      "unknown",
+      "unknown",
+      251
+     ],
+     [
+      "0x729960",
+      3,
+      "unknown",
+      "unknown",
+      664
+     ]
+    ]
+   },
+   "classified_functions": 50,
+   "client_only_ge200_bytes": 9309,
+   "client_only_ge200_functions": 12,
+   "direct_anchors": [
+    [
+     "audio",
+     6
+    ],
+    [
+     "ui_menu",
+     6
+    ],
+    [
+     "physics_havok",
+     3
+    ],
+    [
+     "world_bsp_terrain",
+     2
+    ],
+    [
+     "game_server",
+     1
+    ],
+    [
+     "granny_animation",
+     1
+    ],
+    [
+     "npc_ai",
+     1
+    ],
+    [
+     "player_movement",
+     1
+    ]
+   ],
+   "distinct_strings": 58,
+   "event_handler_functions": 158,
+   "event_handler_records": 212,
+   "event_handler_unknown_functions": 146,
+   "event_topics": [
+    [
+     "audio",
+     5
+    ],
+    [
+     "player_movement",
+     3
+    ],
+    [
+     "input_platform",
+     1
+    ],
+    [
+     "npc_ai",
+     1
+    ],
+    [
+     "renderer",
+     1
+    ],
+    [
+     "weapons_combat",
+     1
+    ]
+   ],
+   "getters_in_segment": [],
+   "hash_duplicate_pct": 19.4,
+   "identifier_strings": [
+    [
+     "fire",
+     2
+    ],
+    [
+     "idle",
+     2
+    ],
+    [
+     "tag_barrel",
+     2
+    ],
+    [
+     "tag_barrel1",
+     2
+    ],
+    [
+     "ATTACK_OBJECT",
+     1
+    ],
+    [
+     "ATTACK_PLANE",
+     1
+    ],
+    [
+     "ATTACK_PLAYER_PLANE",
+     1
+    ],
+    [
+     "AVOID",
+     1
+    ],
+    [
+     "BOMB_TARGET",
+     1
+    ],
+    [
+     "EMERGENCY_CLIMB",
+     1
+    ],
+    [
+     "EVADE",
+     1
+    ],
+    [
+     "FLYTO",
+     1
+    ],
+    [
+     "FOLLOW_PATH",
+     1
+    ],
+    [
+     "FOLLOW_PLANE",
+     1
+    ],
+    [
+     "FOLLOW_SPLINE",
+     1
+    ],
+    [
+     "NONE",
+     1
+    ],
+    [
+     "THINK_ATTACK_OBJECT",
+     1
+    ],
+    [
+     "THINK_DECIDE",
+     1
+    ],
+    [
+     "THINK_PATROL",
+     1
+    ],
+    [
+     "TRICK_CLIMBROLL",
+     1
+    ]
+   ],
+   "imports": [],
+   "indirect_calls_per_unknown": 0.562,
+   "internal_call_edges": 67,
+   "max_unknown_bytes": 2096,
+   "mean_unknown_bytes": 101.2,
+   "median_unknown_bytes": 31,
+   "p90_unknown_bytes": 241,
+   "priority": false,
+   "real_functions": 493,
+   "ret_imm_top": [
+    [
+     12,
+     8
+    ],
+    [
+     16,
+     7
+    ]
+   ],
+   "sample_event_names": [
+    "EnableFiringPostFX",
+    "StopFiringPostFX",
+    "acceleration",
+    "acceleration",
+    "acceleration",
+    "acceleration",
+    "actor_targetable",
+    "actor_targetable",
+    "actor_targetable",
+    "aggressive_dogfighter",
+    "aggressive_dogfighter",
+    "aggressive_dogfighter",
+    "allow_damage_to_self",
+    "allow_friendly_fire",
+    "allow_shooting",
+    "allow_shooting",
+    "allow_shooting",
+    "altleash",
+    "altleash",
+    "altleash"
+   ],
+   "segment": "0x710000",
+   "sse_pct_insns": 0.0,
+   "tiny_le16": 132,
+   "unknown_client_only_bytes": 10760,
+   "unknown_core_bytes": 44844,
+   "unknown_functions": 443,
+   "unknown_in_server_bytes": 34084,
+   "unknown_in_server_functions": 417,
+   "unknown_no_callers": 357,
+   "unknown_pct_real": 89.86,
+   "unknown_with_data_ptr": 317,
+   "unknown_with_data_ptr_bytes": 24598,
+   "unknown_with_imports": 0,
+   "unknown_with_strings": 26,
+   "vtable_distinct_functions": 191,
+   "vtable_named_classes": [
+    [
+     "DrivableVehicle",
+     152
+    ],
+    [
+     "VehicleRidablePlane",
+     119
+    ],
+    [
+     "VehicleTank",
+     46
+    ],
+    [
+     "PhysicsVehicle",
+     42
+    ],
+    [
+     "VehicleFlyablePlane",
+     27
+    ],
+    [
+     "Vehicle",
+     15
+    ],
+    [
+     "VehicleTankTandem",
+     15
+    ],
+    [
+     "FixedTurret",
+     14
+    ],
+    [
+     "VehicleBase",
+     8
+    ],
+    [
+     "PhysicsVehicleTank",
+     7
+    ],
+    [
+     "Entity",
+     3
+    ],
+    [
+     "VehicleSoundEntity",
+     2
+    ]
+   ],
+   "vtable_named_slots": 229,
+   "vtable_slots": 274,
+   "x87_pct_insns": 12.99
+  },
+  "0x760000": {
+   "bins_8k": [
+    {
+     "bin": "0x760000",
+     "direct_areas": [
+      [
+       "net_online",
+       3
+      ],
+      [
+       "filesystem",
+       2
+      ],
+      [
+       "client_game",
+       1
+      ],
+      [
+       "config_console",
+       1
+      ]
+     ],
+     "unknown": 51,
+     "unknown_bytes": 4763,
+     "unknown_in_server_bytes": 3117,
+     "unknown_with_strings": 8
+    },
+    {
+     "bin": "0x762000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       3
+      ]
+     ],
+     "unknown": 135,
+     "unknown_bytes": 5370,
+     "unknown_in_server_bytes": 5370,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x764000",
+     "direct_areas": [],
+     "unknown": 116,
+     "unknown_bytes": 6566,
+     "unknown_in_server_bytes": 3339,
+     "unknown_with_strings": 25
+    },
+    {
+     "bin": "0x766000",
+     "direct_areas": [],
+     "unknown": 256,
+     "unknown_bytes": 5447,
+     "unknown_in_server_bytes": 5447,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x768000",
+     "direct_areas": [],
+     "unknown": 168,
+     "unknown_bytes": 6421,
+     "unknown_in_server_bytes": 6286,
+     "unknown_with_strings": 7
+    },
+    {
+     "bin": "0x76a000",
+     "direct_areas": [],
+     "unknown": 163,
+     "unknown_bytes": 5883,
+     "unknown_in_server_bytes": 5180,
+     "unknown_with_strings": 20
+    },
+    {
+     "bin": "0x76c000",
+     "direct_areas": [],
+     "unknown": 76,
+     "unknown_bytes": 7714,
+     "unknown_in_server_bytes": 6868,
+     "unknown_with_strings": 33
+    },
+    {
+     "bin": "0x76e000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       7
+      ]
+     ],
+     "unknown": 39,
+     "unknown_bytes": 3049,
+     "unknown_in_server_bytes": 2406,
+     "unknown_with_strings": 10
+    }
+   ],
+   "callees": {
+    "direct_areas": [
+     [
+      "net_online",
+      3
+     ],
+     [
+      "config_console",
+      1
+     ]
+    ],
+    "direct_tier_edges": 4,
+    "ext_edges": 542,
+    "ext_segments": [
+     [
+      "0x770000",
+      237
+     ],
+     [
+      "0x8a0000",
+      201
+     ],
+     [
+      "0xaf0000",
+      60
+     ],
+     [
+      "0x8b0000",
+      11
+     ],
+     [
+      "0x400000",
+      9
+     ],
+     [
+      "0x750000",
+      6
+     ],
+     [
+      "0x500000",
+      5
+     ],
+     [
+      "0x550000",
+      3
+     ]
+    ],
+    "hub_edges": 477,
+    "top_functions": [
+     [
+      "0x8a5ef0",
+      135,
+      "ui_menu",
+      "propagated",
+      51
+     ],
+     [
+      "0x77f0f0",
+      81,
+      "ui_menu",
+      "propagated",
+      22
+     ],
+     [
+      "0x77f370",
+      73,
+      "ui_menu",
+      "propagated",
+      63
+     ],
+     [
+      "0x8a5f30",
+      65,
+      "crt_stl",
+      "propagated",
+      33
+     ],
+     [
+      "0x77f1d0",
+      25,
+      "renderer",
+      "propagated",
+      106
+     ],
+     [
+      "0x77e000",
+      20,
+      "ui_menu",
+      "propagated",
+      17
+     ],
+     [
+      "0x77f320",
+      18,
+      "unknown",
+      "unknown",
+      5
+     ],
+     [
+      "0xafaf80",
+      14,
+      "unknown",
+      "unknown",
+      143
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "game_server",
+      5
+     ],
+     [
+      "ui_menu",
+      2
+     ],
+     [
+      "config_console",
+      1
+     ],
+     [
+      "granny_animation",
+      1
+     ]
+    ],
+    "direct_tier_edges": 9,
+    "ext_edges": 401,
+    "ext_segments": [
+     [
+      "0x770000",
+      314
+     ],
+     [
+      "0xb40000",
+      57
+     ],
+     [
+      "0x750000",
+      6
+     ],
+     [
+      "0x540000",
+      4
+     ],
+     [
+      "0x500000",
+      3
+     ],
+     [
+      "0x4e0000",
+      2
+     ],
+     [
+      "0x530000",
+      2
+     ],
+     [
+      "0x550000",
+      2
+     ]
+    ],
+    "hub_edges": 0,
+    "top_functions": [
+     [
+      "0x77d4f0",
+      21,
+      "unknown",
+      "unknown",
+      367
+     ],
+     [
+      "0x771d50",
+      11,
+      "unknown",
+      "unknown",
+      740
+     ],
+     [
+      "0x773a40",
+      6,
+      "unknown",
+      "unknown",
+      730
+     ],
+     [
+      "0x779700",
+      5,
+      "unknown",
+      "unknown",
+      623
+     ],
+     [
+      "0x779970",
+      5,
+      "granny_animation",
+      "propagated",
+      623
+     ],
+     [
+      "0x7731b0",
+      4,
+      "unknown",
+      "unknown",
+      203
+     ],
+     [
+      "0x542d70",
+      3,
+      "game_server",
+      "direct",
+      3398
+     ],
+     [
+      "0x75f300",
+      3,
+      "unknown",
+      "unknown",
+      111
+     ]
+    ]
+   },
+   "classified_functions": 72,
+   "client_only_ge200_bytes": 4639,
+   "client_only_ge200_functions": 10,
+   "direct_anchors": [
+    [
+     "crt_stl",
+     10
+    ],
+    [
+     "net_online",
+     3
+    ],
+    [
+     "filesystem",
+     2
+    ],
+    [
+     "client_game",
+     1
+    ],
+    [
+     "config_console",
+     1
+    ]
+   ],
+   "distinct_strings": 42,
+   "event_handler_functions": 0,
+   "event_handler_records": 0,
+   "event_handler_unknown_functions": 0,
+   "event_topics": [],
+   "getters_in_segment": [
+    [
+     "Property",
+     20
+    ],
+    [
+     "Persistent",
+     2
+    ],
+    [
+     "MATRIX3",
+     1
+    ],
+    [
+     "MATRIX34",
+     1
+    ],
+    [
+     "MATRIX4",
+     1
+    ],
+    [
+     "PersistentArray",
+     1
+    ],
+    [
+     "PersistentList",
+     1
+    ],
+    [
+     "PropertyBool",
+     1
+    ],
+    [
+     "PropertyByte",
+     1
+    ],
+    [
+     "PropertyEmbString",
+     1
+    ],
+    [
+     "PropertyFloat",
+     1
+    ],
+    [
+     "PropertyInt",
+     1
+    ]
+   ],
+   "hash_duplicate_pct": 84.5,
+   "identifier_strings": [
+    [
+     "PropertyOptions",
+     6
+    ],
+    [
+     "PropertyBool",
+     4
+    ],
+    [
+     "PropertyByte",
+     4
+    ],
+    [
+     "PropertyEmbString",
+     4
+    ],
+    [
+     "PropertyFloat",
+     4
+    ],
+    [
+     "PropertyInt",
+     4
+    ],
+    [
+     "PropertyMatrix3",
+     4
+    ],
+    [
+     "PropertyMatrix4",
+     4
+    ],
+    [
+     "PropertyNoRefPtr",
+     4
+    ],
+    [
+     "PropertyQuat",
+     4
+    ],
+    [
+     "PropertyRefArray",
+     4
+    ],
+    [
+     "PropertyRefList",
+     4
+    ],
+    [
+     "PropertyRefPtr",
+     4
+    ],
+    [
+     "PropertyShort",
+     4
+    ],
+    [
+     "PropertyUInt",
+     4
+    ],
+    [
+     "PropertyUShort",
+     4
+    ],
+    [
+     "PropertyVector",
+     4
+    ],
+    [
+     "PropertyVector2",
+     4
+    ],
+    [
+     "PropertyVector4",
+     4
+    ],
+    [
+     "Property",
+     3
+    ]
+   ],
+   "imports": [
+    [
+     "kernel32.dll!FreeLibrary",
+     1
+    ]
+   ],
+   "indirect_calls_per_unknown": 0.06,
+   "internal_call_edges": 303,
+   "max_unknown_bytes": 1426,
+   "mean_unknown_bytes": 45.0,
+   "median_unknown_bytes": 17.0,
+   "p90_unknown_bytes": 140,
+   "priority": false,
+   "real_functions": 1076,
+   "ret_imm_top": [
+    [
+     12,
+     23
+    ],
+    [
+     20,
+     9
+    ],
+    [
+     16,
+     3
+    ],
+    [
+     24,
+     1
+    ],
+    [
+     28,
+     1
+    ]
+   ],
+   "sample_event_names": [],
+   "segment": "0x760000",
+   "sse_pct_insns": 0.0,
+   "tiny_le16": 496,
+   "unknown_client_only_bytes": 7200,
+   "unknown_core_bytes": 45213,
+   "unknown_functions": 1004,
+   "unknown_in_server_bytes": 38013,
+   "unknown_in_server_functions": 973,
+   "unknown_no_callers": 808,
+   "unknown_pct_real": 93.31,
+   "unknown_with_data_ptr": 200,
+   "unknown_with_data_ptr_bytes": 9733,
+   "unknown_with_imports": 1,
+   "unknown_with_strings": 104,
+   "vtable_distinct_functions": 200,
+   "vtable_named_classes": [
+    [
+     "Property",
+     254
+    ],
+    [
+     "Persistent",
+     17
+    ],
+    [
+     "PropertyInt",
+     14
+    ],
+    [
+     "MATRIX3",
+     13
+    ],
+    [
+     "MATRIX34",
+     13
+    ],
+    [
+     "MATRIX4",
+     13
+    ],
+    [
+     "PropertyBool",
+     13
+    ],
+    [
+     "PropertyByte",
+     13
+    ],
+    [
+     "PropertyFloat",
+     13
+    ],
+    [
+     "PropertyMatrix3",
+     13
+    ],
+    [
+     "PropertyMatrix34",
+     13
+    ],
+    [
+     "PropertyMatrix4",
+     13
+    ]
+   ],
+   "vtable_named_slots": 258,
+   "vtable_slots": 274,
+   "x87_pct_insns": 3.21
+  },
+  "0x770000": {
+   "bins_8k": [
+    {
+     "bin": "0x770000",
+     "direct_areas": [],
+     "unknown": 51,
+     "unknown_bytes": 7364,
+     "unknown_in_server_bytes": 3490,
+     "unknown_with_strings": 5
+    },
+    {
+     "bin": "0x772000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       1
+      ]
+     ],
+     "unknown": 48,
+     "unknown_bytes": 6879,
+     "unknown_in_server_bytes": 5291,
+     "unknown_with_strings": 5
+    },
+    {
+     "bin": "0x774000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       2
+      ]
+     ],
+     "unknown": 46,
+     "unknown_bytes": 5804,
+     "unknown_in_server_bytes": 4899,
+     "unknown_with_strings": 8
+    },
+    {
+     "bin": "0x776000",
+     "direct_areas": [],
+     "unknown": 31,
+     "unknown_bytes": 7832,
+     "unknown_in_server_bytes": 6679,
+     "unknown_with_strings": 16
+    },
+    {
+     "bin": "0x778000",
+     "direct_areas": [],
+     "unknown": 31,
+     "unknown_bytes": 6036,
+     "unknown_in_server_bytes": 3200,
+     "unknown_with_strings": 4
+    },
+    {
+     "bin": "0x77a000",
+     "direct_areas": [],
+     "unknown": 28,
+     "unknown_bytes": 8065,
+     "unknown_in_server_bytes": 2983,
+     "unknown_with_strings": 25
+    },
+    {
+     "bin": "0x77c000",
+     "direct_areas": [],
+     "unknown": 61,
+     "unknown_bytes": 7406,
+     "unknown_in_server_bytes": 1654,
+     "unknown_with_strings": 25
+    },
+    {
+     "bin": "0x77e000",
+     "direct_areas": [],
+     "unknown": 65,
+     "unknown_bytes": 6029,
+     "unknown_in_server_bytes": 3912,
+     "unknown_with_strings": 5
+    }
+   ],
+   "callees": {
+    "direct_areas": [
+     [
+      "crt_stl",
+      14
+     ],
+     [
+      "filesystem",
+      2
+     ]
+    ],
+    "direct_tier_edges": 16,
+    "ext_edges": 643,
+    "ext_segments": [
+     [
+      "0x760000",
+      321
+     ],
+     [
+      "0x8a0000",
+      136
+     ],
+     [
+      "0x8b0000",
+      83
+     ],
+     [
+      "0xaf0000",
+      57
+     ],
+     [
+      "0x400000",
+      15
+     ],
+     [
+      "0x4c0000",
+      13
+     ],
+     [
+      "0x500000",
+      6
+     ],
+     [
+      "0x5b0000",
+      5
+     ]
+    ],
+    "hub_edges": 187,
+    "top_functions": [
+     [
+      "0x8a5ef0",
+      91,
+      "ui_menu",
+      "propagated",
+      51
+     ],
+     [
+      "0x769a60",
+      63,
+      "unknown",
+      "unknown",
+      127
+     ],
+     [
+      "0x769ae0",
+      43,
+      "unknown",
+      "unknown",
+      133
+     ],
+     [
+      "0x8a5f30",
+      37,
+      "crt_stl",
+      "propagated",
+      33
+     ],
+     [
+      "0x8b5490",
+      29,
+      "unknown",
+      "unknown",
+      54
+     ],
+     [
+      "0x8b54d0",
+      29,
+      "unknown",
+      "unknown",
+      22
+     ],
+     [
+      "0xafc723",
+      16,
+      "net_online",
+      "propagated",
+      137
+     ],
+     [
+      "0x768b70",
+      14,
+      "unknown",
+      "unknown",
+      84
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "renderer",
+      13
+     ],
+     [
+      "physics_havok",
+      12
+     ],
+     [
+      "granny_animation",
+      6
+     ],
+     [
+      "world_bsp_terrain",
+      3
+     ],
+     [
+      "config_console",
+      2
+     ],
+     [
+      "weapons_combat",
+      1
+     ]
+    ],
+    "direct_tier_edges": 37,
+    "ext_edges": 181,
+    "ext_segments": [
+     [
+      "0xb40000",
+      24
+     ],
+     [
+      "0x920000",
+      22
+     ],
+     [
+      "0x910000",
+      19
+     ],
+     [
+      "0x860000",
+      16
+     ],
+     [
+      "0x7f0000",
+      15
+     ],
+     [
+      "0x510000",
+      13
+     ],
+     [
+      "0x760000",
+      9
+     ],
+     [
+      "0x7c0000",
+      9
+     ]
+    ],
+    "hub_edges": 0,
+    "top_functions": [
+     [
+      "0x923f30",
+      4,
+      "renderer",
+      "vtable",
+      908
+     ],
+     [
+      "0x598e50",
+      3,
+      "unknown",
+      "unknown",
+      1207
+     ],
+     [
+      "0x7f0740",
+      3,
+      "physics_havok",
+      "direct",
+      2015
+     ],
+     [
+      "0x86b780",
+      3,
+      "granny_animation",
+      "vtable",
+      754
+     ],
+     [
+      "0x86c2c0",
+      3,
+      "granny_animation",
+      "vtable",
+      508
+     ],
+     [
+      "0x916e20",
+      3,
+      "unknown",
+      "unknown",
+      1281
+     ],
+     [
+      "0x919450",
+      3,
+      "unknown",
+      "unknown",
+      570
+     ],
+     [
+      "0x923340",
+      3,
+      "physics_havok",
+      "direct",
+      730
+     ]
+    ]
+   },
+   "classified_functions": 50,
+   "client_only_ge200_bytes": 18933,
+   "client_only_ge200_functions": 45,
+   "direct_anchors": [
+    [
+     "crt_stl",
+     3
+    ]
+   ],
+   "distinct_strings": 55,
+   "event_handler_functions": 0,
+   "event_handler_records": 0,
+   "event_handler_unknown_functions": 0,
+   "event_topics": [],
+   "getters_in_segment": [
+    [
+     "Persistent",
+     5
+    ],
+    [
+     "Property",
+     2
+    ],
+    [
+     "ConstantRegisterVariable",
+     1
+    ],
+    [
+     "MetaClass",
+     1
+    ],
+    [
+     "MetaClassSerialize",
+     1
+    ],
+    [
+     "PropertyArray",
+     1
+    ],
+    [
+     "PropertyDynamicArray",
+     1
+    ],
+    [
+     "VirtualPersistent",
+     1
+    ],
+    [
+     "array",
+     1
+    ],
+    [
+     "dynarray",
+     1
+    ]
+   ],
+   "hash_duplicate_pct": 55.4,
+   "identifier_strings": [
+    [
+     "PropertyDynamicArray",
+     19
+    ],
+    [
+     "PropertyArray",
+     8
+    ],
+    [
+     "PropertyInt",
+     5
+    ],
+    [
+     "PropertyMatrix3",
+     5
+    ],
+    [
+     "PropertyMatrix34",
+     5
+    ],
+    [
+     "PropertyMatrix4",
+     5
+    ],
+    [
+     "PropertyQuat",
+     5
+    ],
+    [
+     "PropertyVector",
+     5
+    ],
+    [
+     "PropertyVector2",
+     5
+    ],
+    [
+     "PropertyVector4",
+     5
+    ],
+    [
+     "PropertyByte",
+     4
+    ],
+    [
+     "PropertyFloat",
+     4
+    ],
+    [
+     "PropertyShort",
+     4
+    ],
+    [
+     "PropertyUInt",
+     4
+    ],
+    [
+     "PropertyUShort",
+     4
+    ],
+    [
+     "MetaClass",
+     3
+    ],
+    [
+     "MetaClassSerialize",
+     3
+    ],
+    [
+     "PropertyBool",
+     3
+    ],
+    [
+     "PropertyRefPtr",
+     3
+    ],
+    [
+     "Persistent",
+     2
+    ]
+   ],
+   "imports": [],
+   "indirect_calls_per_unknown": 0.186,
+   "internal_call_edges": 693,
+   "max_unknown_bytes": 770,
+   "mean_unknown_bytes": 153.5,
+   "median_unknown_bytes": 98,
+   "p90_unknown_bytes": 388,
+   "priority": true,
+   "real_functions": 411,
+   "ret_imm_top": [
+    [
+     12,
+     49
+    ],
+    [
+     20,
+     34
+    ],
+    [
+     16,
+     18
+    ]
+   ],
+   "sample_event_names": [],
+   "segment": "0x770000",
+   "sse_pct_insns": 0.0,
+   "tiny_le16": 57,
+   "unknown_client_only_bytes": 23307,
+   "unknown_core_bytes": 55415,
+   "unknown_functions": 361,
+   "unknown_in_server_bytes": 32108,
+   "unknown_in_server_functions": 278,
+   "unknown_no_callers": 184,
+   "unknown_pct_real": 87.83,
+   "unknown_with_data_ptr": 86,
+   "unknown_with_data_ptr_bytes": 15943,
+   "unknown_with_imports": 0,
+   "unknown_with_strings": 93,
+   "vtable_distinct_functions": 96,
+   "vtable_named_classes": [
+    [
+     "Persistent",
+     501
+    ],
+    [
+     "UIWidget",
+     272
+    ],
+    [
+     "Listener",
+     247
+    ],
+    [
+     "Property",
+     210
+    ],
+    [
+     "Trigger",
+     119
+    ],
+    [
+     "Entity",
+     118
+    ],
+    [
+     "PathNode",
+     105
+    ],
+    [
+     "Animate",
+     98
+    ],
+    [
+     "PathNodeNavHint",
+     98
+    ],
+    [
+     "GamePhysicsComponentData",
+     96
+    ],
+    [
+     "UIListBox",
+     88
+    ],
+    [
+     "WorldDBClientEntity",
+     84
+    ]
+   ],
+   "vtable_named_slots": 2982,
+   "vtable_slots": 3014,
+   "x87_pct_insns": 0.31
+  },
+  "0x7d0000": {
+   "bins_8k": [
+    {
+     "bin": "0x7d0000",
+     "direct_areas": [],
+     "unknown": 266,
+     "unknown_bytes": 5932,
+     "unknown_in_server_bytes": 5932,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x7d2000",
+     "direct_areas": [
+      [
+       "renderer",
+       1
+      ]
+     ],
+     "unknown": 189,
+     "unknown_bytes": 6473,
+     "unknown_in_server_bytes": 5372,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x7d4000",
+     "direct_areas": [
+      [
+       "game_server",
+       2
+      ]
+     ],
+     "unknown": 59,
+     "unknown_bytes": 5926,
+     "unknown_in_server_bytes": 4168,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x7d6000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       7
+      ]
+     ],
+     "unknown": 37,
+     "unknown_bytes": 3831,
+     "unknown_in_server_bytes": 3633,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x7d8000",
+     "direct_areas": [
+      [
+       "game_server",
+       2
+      ]
+     ],
+     "unknown": 75,
+     "unknown_bytes": 4892,
+     "unknown_in_server_bytes": 3621,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x7da000",
+     "direct_areas": [],
+     "unknown": 178,
+     "unknown_bytes": 5996,
+     "unknown_in_server_bytes": 5508,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x7dc000",
+     "direct_areas": [],
+     "unknown": 215,
+     "unknown_bytes": 5923,
+     "unknown_in_server_bytes": 5718,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x7de000",
+     "direct_areas": [
+      [
+       "physics_havok",
+       2
+      ]
+     ],
+     "unknown": 159,
+     "unknown_bytes": 6073,
+     "unknown_in_server_bytes": 5944,
+     "unknown_with_strings": 0
+    }
+   ],
+   "callees": {
+    "direct_areas": [
+     [
+      "crt_stl",
+      2
+     ],
+     [
+      "game_server",
+      2
+     ],
+     [
+      "config_console",
+      1
+     ],
+     [
+      "granny_animation",
+      1
+     ]
+    ],
+    "direct_tier_edges": 6,
+    "ext_edges": 386,
+    "ext_segments": [
+     [
+      "0x8a0000",
+      129
+     ],
+     [
+      "0xaf0000",
+      45
+     ],
+     [
+      "0x940000",
+      44
+     ],
+     [
+      "0x930000",
+      39
+     ],
+     [
+      "0x770000",
+      34
+     ],
+     [
+      "0x7c0000",
+      25
+     ],
+     [
+      "0x970000",
+      16
+     ],
+     [
+      "0x800000",
+      8
+     ]
+    ],
+    "hub_edges": 210,
+    "top_functions": [
+     [
+      "0x8a5f30",
+      65,
+      "crt_stl",
+      "propagated",
+      33
+     ],
+     [
+      "0x8a5ef0",
+      63,
+      "ui_menu",
+      "propagated",
+      51
+     ],
+     [
+      "0xafaf80",
+      34,
+      "unknown",
+      "unknown",
+      143
+     ],
+     [
+      "0x77f0f0",
+      15,
+      "ui_menu",
+      "propagated",
+      22
+     ],
+     [
+      "0x77f370",
+      8,
+      "ui_menu",
+      "propagated",
+      63
+     ],
+     [
+      "0x77f1d0",
+      7,
+      "renderer",
+      "propagated",
+      106
+     ],
+     [
+      "0x934960",
+      6,
+      "unknown",
+      "unknown",
+      109
+     ],
+     [
+      "0x7c8b40",
+      5,
+      "unknown",
+      "unknown",
+      91
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "game_server",
+      10
+     ],
+     [
+      "physics_havok",
+      8
+     ],
+     [
+      "player_movement",
+      8
+     ],
+     [
+      "crt_stl",
+      3
+     ]
+    ],
+    "direct_tier_edges": 29,
+    "ext_edges": 338,
+    "ext_segments": [
+     [
+      "0x7e0000",
+      133
+     ],
+     [
+      "0xb50000",
+      82
+     ],
+     [
+      "0x800000",
+      34
+     ],
+     [
+      "0x5d0000",
+      20
+     ],
+     [
+      "0x940000",
+      16
+     ],
+     [
+      "0x7f0000",
+      15
+     ],
+     [
+      "0xb90000",
+      9
+     ],
+     [
+      "0x640000",
+      7
+     ]
+    ],
+    "hub_edges": 0,
+    "top_functions": [
+     [
+      "0x7e7790",
+      10,
+      "granny_animation",
+      "propagated",
+      7384
+     ],
+     [
+      "0x7e6b00",
+      8,
+      "player_movement",
+      "direct",
+      2486
+     ],
+     [
+      "0x7e3a40",
+      7,
+      "game_server",
+      "direct",
+      2064
+     ],
+     [
+      "0xb54ca0",
+      7,
+      "unknown",
+      "unknown",
+      250
+     ],
+     [
+      "0x5dcf56",
+      6,
+      "unknown",
+      "unknown",
+      1219
+     ],
+     [
+      "0x5dccfe",
+      4,
+      "crt_stl",
+      "propagated",
+      521
+     ],
+     [
+      "0x7e2ab0",
+      4,
+      "crt_stl",
+      "propagated",
+      616
+     ],
+     [
+      "0x7e4320",
+      4,
+      "unknown",
+      "unknown",
+      191
+     ]
+    ]
+   },
+   "classified_functions": 41,
+   "client_only_ge200_bytes": 4259,
+   "client_only_ge200_functions": 8,
+   "direct_anchors": [
+    [
+     "crt_stl",
+     7
+    ],
+    [
+     "game_server",
+     4
+    ],
+    [
+     "physics_havok",
+     2
+    ],
+    [
+     "renderer",
+     1
+    ]
+   ],
+   "distinct_strings": 1,
+   "event_handler_functions": 0,
+   "event_handler_records": 0,
+   "event_handler_unknown_functions": 0,
+   "event_topics": [],
+   "getters_in_segment": [],
+   "hash_duplicate_pct": 82.2,
+   "identifier_strings": [
+    [
+     "rescue_ragdoll",
+     1
+    ]
+   ],
+   "imports": [],
+   "indirect_calls_per_unknown": 0.168,
+   "internal_call_edges": 175,
+   "max_unknown_bytes": 1231,
+   "mean_unknown_bytes": 38.2,
+   "median_unknown_bytes": 17.0,
+   "p90_unknown_bytes": 76,
+   "priority": false,
+   "real_functions": 1219,
+   "ret_imm_top": [
+    [
+     12,
+     52
+    ],
+    [
+     24,
+     6
+    ],
+    [
+     20,
+     3
+    ],
+    [
+     16,
+     2
+    ]
+   ],
+   "sample_event_names": [],
+   "segment": "0x7d0000",
+   "sse_pct_insns": 0.0,
+   "tiny_le16": 578,
+   "unknown_client_only_bytes": 5150,
+   "unknown_core_bytes": 45046,
+   "unknown_functions": 1178,
+   "unknown_in_server_bytes": 39896,
+   "unknown_in_server_functions": 1161,
+   "unknown_no_callers": 956,
+   "unknown_pct_real": 96.64,
+   "unknown_with_data_ptr": 141,
+   "unknown_with_data_ptr_bytes": 10094,
+   "unknown_with_imports": 0,
+   "unknown_with_strings": 1,
+   "vtable_distinct_functions": 148,
+   "vtable_named_classes": [],
+   "vtable_named_slots": 0,
+   "vtable_slots": 261,
+   "x87_pct_insns": 6.5
+  },
+  "0x800000": {
+   "bins_8k": [
+    {
+     "bin": "0x800000",
+     "direct_areas": [
+      [
+       "physics_havok",
+       1
+      ]
+     ],
+     "unknown": 70,
+     "unknown_bytes": 6176,
+     "unknown_in_server_bytes": 4884,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x802000",
+     "direct_areas": [],
+     "unknown": 42,
+     "unknown_bytes": 8255,
+     "unknown_in_server_bytes": 1491,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x804000",
+     "direct_areas": [],
+     "unknown": 80,
+     "unknown_bytes": 7022,
+     "unknown_in_server_bytes": 4686,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x806000",
+     "direct_areas": [],
+     "unknown": 116,
+     "unknown_bytes": 6933,
+     "unknown_in_server_bytes": 6571,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x808000",
+     "direct_areas": [
+      [
+       "physics_havok",
+       1
+      ]
+     ],
+     "unknown": 36,
+     "unknown_bytes": 7421,
+     "unknown_in_server_bytes": 6394,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x80a000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       1
+      ],
+      [
+       "physics_havok",
+       1
+      ],
+      [
+       "renderer",
+       1
+      ]
+     ],
+     "unknown": 64,
+     "unknown_bytes": 4269,
+     "unknown_in_server_bytes": 2694,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x80c000",
+     "direct_areas": [
+      [
+       "renderer",
+       2
+      ]
+     ],
+     "unknown": 74,
+     "unknown_bytes": 6799,
+     "unknown_in_server_bytes": 3514,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x80e000",
+     "direct_areas": [
+      [
+       "renderer",
+       4
+      ]
+     ],
+     "unknown": 58,
+     "unknown_bytes": 3550,
+     "unknown_in_server_bytes": 3155,
+     "unknown_with_strings": 0
+    }
+   ],
+   "callees": {
+    "direct_areas": [
+     [
+      "crt_stl",
+      7
+     ],
+     [
+      "config_console",
+      4
+     ],
+     [
+      "game_server",
+      2
+     ],
+     [
+      "physics_havok",
+      1
+     ]
+    ],
+    "direct_tier_edges": 14,
+    "ext_edges": 459,
+    "ext_segments": [
+     [
+      "0x770000",
+      198
+     ],
+     [
+      "0x8a0000",
+      51
+     ],
+     [
+      "0x7f0000",
+      40
+     ],
+     [
+      "0x7d0000",
+      36
+     ],
+     [
+      "0x930000",
+      23
+     ],
+     [
+      "0x940000",
+      13
+     ],
+     [
+      "0xaf0000",
+      12
+     ],
+     [
+      "0x790000",
+      11
+     ]
+    ],
+    "hub_edges": 263,
+    "top_functions": [
+     [
+      "0x77f0f0",
+      52,
+      "ui_menu",
+      "propagated",
+      22
+     ],
+     [
+      "0x77f370",
+      50,
+      "ui_menu",
+      "propagated",
+      63
+     ],
+     [
+      "0x77f1d0",
+      43,
+      "renderer",
+      "propagated",
+      106
+     ],
+     [
+      "0x77f320",
+      40,
+      "unknown",
+      "unknown",
+      5
+     ],
+     [
+      "0x8a5f30",
+      30,
+      "crt_stl",
+      "propagated",
+      33
+     ],
+     [
+      "0x8a5ef0",
+      13,
+      "ui_menu",
+      "propagated",
+      51
+     ],
+     [
+      "0x7db0b0",
+      11,
+      "unknown",
+      "unknown",
+      17
+     ],
+     [
+      "0x9348f0",
+      9,
+      "physics_havok",
+      "propagated",
+      98
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "game_server",
+      18
+     ],
+     [
+      "weapons_combat",
+      5
+     ],
+     [
+      "physics_havok",
+      2
+     ],
+     [
+      "world_bsp_terrain",
+      2
+     ],
+     [
+      "player_movement",
+      1
+     ]
+    ],
+    "direct_tier_edges": 28,
+    "ext_edges": 161,
+    "ext_segments": [
+     [
+      "0xb50000",
+      41
+     ],
+     [
+      "0x500000",
+      26
+     ],
+     [
+      "0x810000",
+      19
+     ],
+     [
+      "0x7e0000",
+      15
+     ],
+     [
+      "0x7d0000",
+      12
+     ],
+     [
+      "0x650000",
+      10
+     ],
+     [
+      "0x9f0000",
+      10
+     ],
+     [
+      "0x610000",
+      5
+     ]
+    ],
+    "hub_edges": 0,
+    "top_functions": [
+     [
+      "0xb587c0",
+      16,
+      "unknown",
+      "unknown",
+      315
+     ],
+     [
+      "0x502c00",
+      14,
+      "unknown",
+      "unknown",
+      2679
+     ],
+     [
+      "0x501ec0",
+      12,
+      "unknown",
+      "unknown",
+      2647
+     ],
+     [
+      "0x7e4680",
+      9,
+      "game_server",
+      "direct",
+      1169
+     ],
+     [
+      "0x7dd3c0",
+      8,
+      "unknown",
+      "unknown",
+      522
+     ],
+     [
+      "0x6146a0",
+      5,
+      "unknown",
+      "unknown",
+      500
+     ],
+     [
+      "0x655bd0",
+      5,
+      "game_server",
+      "direct",
+      1132
+     ],
+     [
+      "0x657770",
+      5,
+      "weapons_combat",
+      "direct",
+      5406
+     ]
+    ]
+   },
+   "classified_functions": 61,
+   "client_only_ge200_bytes": 14840,
+   "client_only_ge200_functions": 15,
+   "direct_anchors": [
+    [
+     "renderer",
+     7
+    ],
+    [
+     "physics_havok",
+     3
+    ],
+    [
+     "crt_stl",
+     1
+    ]
+   ],
+   "distinct_strings": 6,
+   "event_handler_functions": 2,
+   "event_handler_records": 2,
+   "event_handler_unknown_functions": 2,
+   "event_topics": [],
+   "getters_in_segment": [
+    [
+     "HorizonRenderPlane",
+     1
+    ],
+    [
+     "WorldDBClientEntity",
+     1
+    ]
+   ],
+   "hash_duplicate_pct": 65.9,
+   "identifier_strings": [
+    [
+     "default_lit",
+     1
+    ],
+    [
+     "draw_physics_vehicle_info",
+     1
+    ],
+    [
+     "draw_physics_vehicle_wheels",
+     1
+    ],
+    [
+     "getsurfacetype",
+     1
+    ],
+    [
+     "shore",
+     1
+    ]
+   ],
+   "imports": [],
+   "indirect_calls_per_unknown": 0.276,
+   "internal_call_edges": 106,
+   "max_unknown_bytes": 3285,
+   "mean_unknown_bytes": 93.4,
+   "median_unknown_bytes": 30.0,
+   "p90_unknown_bytes": 160,
+   "priority": false,
+   "real_functions": 601,
+   "ret_imm_top": [
+    [
+     12,
+     23
+    ],
+    [
+     16,
+     12
+    ],
+    [
+     20,
+     4
+    ],
+    [
+     24,
+     3
+    ]
+   ],
+   "sample_event_names": [
+    "hide_water",
+    "show_water"
+   ],
+   "segment": "0x800000",
+   "sse_pct_insns": 0.0,
+   "tiny_le16": 193,
+   "unknown_client_only_bytes": 17036,
+   "unknown_core_bytes": 50425,
+   "unknown_functions": 540,
+   "unknown_in_server_bytes": 33389,
+   "unknown_in_server_functions": 502,
+   "unknown_no_callers": 384,
+   "unknown_pct_real": 89.85,
+   "unknown_with_data_ptr": 71,
+   "unknown_with_data_ptr_bytes": 7033,
+   "unknown_with_imports": 0,
+   "unknown_with_strings": 4,
+   "vtable_distinct_functions": 90,
+   "vtable_named_classes": [
+    [
+     "WorldDBClientEntity",
+     27
+    ],
+    [
+     "HorizonRenderPlane",
+     10
+    ],
+    [
+     "WaterObjectDesc",
+     8
+    ],
+    [
+     "ClientEntityGroup",
+     3
+    ],
+    [
+     "ConvexBrushList",
+     1
+    ],
+    [
+     "GrannyPrefab",
+     1
+    ],
+    [
+     "Listener",
+     1
+    ],
+    [
+     "NonOrientedClientEntityGroup",
+     1
+    ],
+    [
+     "OrientedClientEntityGroup",
+     1
+    ],
+    [
+     "PWater",
+     1
+    ],
+    [
+     "PWaterDisturbanceGenerator",
+     1
+    ],
+    [
+     "WaterDisturbanceGenerator",
+     1
+    ]
+   ],
+   "vtable_named_slots": 30,
+   "vtable_slots": 140,
+   "x87_pct_insns": 16.51
+  },
+  "0x870000": {
+   "bins_8k": [
+    {
+     "bin": "0x870000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       1
+      ]
+     ],
+     "unknown": 107,
+     "unknown_bytes": 5970,
+     "unknown_in_server_bytes": 5130,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x872000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       1
+      ],
+      [
+       "renderer",
+       1
+      ]
+     ],
+     "unknown": 82,
+     "unknown_bytes": 6761,
+     "unknown_in_server_bytes": 3931,
+     "unknown_with_strings": 3
+    },
+    {
+     "bin": "0x874000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       1
+      ]
+     ],
+     "unknown": 92,
+     "unknown_bytes": 6482,
+     "unknown_in_server_bytes": 2933,
+     "unknown_with_strings": 5
+    },
+    {
+     "bin": "0x876000",
+     "direct_areas": [],
+     "unknown": 132,
+     "unknown_bytes": 7335,
+     "unknown_in_server_bytes": 5125,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x878000",
+     "direct_areas": [],
+     "unknown": 114,
+     "unknown_bytes": 6262,
+     "unknown_in_server_bytes": 5381,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x87a000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       4
+      ]
+     ],
+     "unknown": 39,
+     "unknown_bytes": 5643,
+     "unknown_in_server_bytes": 3706,
+     "unknown_with_strings": 2
+    },
+    {
+     "bin": "0x87c000",
+     "direct_areas": [
+      [
+       "world_bsp_terrain",
+       3
+      ]
+     ],
+     "unknown": 73,
+     "unknown_bytes": 5674,
+     "unknown_in_server_bytes": 3444,
+     "unknown_with_strings": 3
+    },
+    {
+     "bin": "0x87e000",
+     "direct_areas": [
+      [
+       "world_bsp_terrain",
+       5
+      ],
+      [
+       "renderer",
+       1
+      ]
+     ],
+     "unknown": 32,
+     "unknown_bytes": 5492,
+     "unknown_in_server_bytes": 2987,
+     "unknown_with_strings": 1
+    }
+   ],
+   "callees": {
+    "direct_areas": [
+     [
+      "filesystem",
+      9
+     ],
+     [
+      "renderer",
+      2
+     ],
+     [
+      "config_console",
+      1
+     ],
+     [
+      "granny_animation",
+      1
+     ]
+    ],
+    "direct_tier_edges": 13,
+    "ext_edges": 384,
+    "ext_segments": [
+     [
+      "0x8a0000",
+      136
+     ],
+     [
+      "0xaf0000",
+      49
+     ],
+     [
+      "0x770000",
+      40
+     ],
+     [
+      "0x8b0000",
+      40
+     ],
+     [
+      "0x400000",
+      34
+     ],
+     [
+      "0x790000",
+      25
+     ],
+     [
+      "0x7a0000",
+      17
+     ],
+     [
+      "0x910000",
+      8
+     ]
+    ],
+    "hub_edges": 235,
+    "top_functions": [
+     [
+      "0x8a5f30",
+      71,
+      "crt_stl",
+      "propagated",
+      33
+     ],
+     [
+      "0x8a5ef0",
+      46,
+      "ui_menu",
+      "propagated",
+      51
+     ],
+     [
+      "0x77f0f0",
+      13,
+      "ui_menu",
+      "propagated",
+      22
+     ],
+     [
+      "0xafaf80",
+      12,
+      "unknown",
+      "unknown",
+      143
+     ],
+     [
+      "0x77f370",
+      11,
+      "ui_menu",
+      "propagated",
+      63
+     ],
+     [
+      "0x402a20",
+      8,
+      "ui_menu",
+      "propagated",
+      227
+     ],
+     [
+      "0x402b10",
+      8,
+      "crt_stl",
+      "propagated",
+      234
+     ],
+     [
+      "0xafb8f6",
+      8,
+      "crt_stl",
+      "propagated",
+      58
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "renderer",
+      12
+     ],
+     [
+      "player_movement",
+      6
+     ],
+     [
+      "ui_menu",
+      3
+     ],
+     [
+      "world_bsp_terrain",
+      2
+     ],
+     [
+      "granny_animation",
+      1
+     ]
+    ],
+    "direct_tier_edges": 24,
+    "ext_edges": 126,
+    "ext_segments": [
+     [
+      "0x890000",
+      26
+     ],
+     [
+      "0x4a0000",
+      24
+     ],
+     [
+      "0x880000",
+      16
+     ],
+     [
+      "0x8e0000",
+      13
+     ],
+     [
+      "0xb50000",
+      10
+     ],
+     [
+      "0x7c0000",
+      9
+     ],
+     [
+      "0x490000",
+      5
+     ],
+     [
+      "0x4f0000",
+      5
+     ]
+    ],
+    "hub_edges": 0,
+    "top_functions": [
+     [
+      "0x4a40b0",
+      6,
+      "player_movement",
+      "direct",
+      1270
+     ],
+     [
+      "0x4a31a0",
+      4,
+      "unknown",
+      "unknown",
+      2380
+     ],
+     [
+      "0x4f55f0",
+      4,
+      "renderer",
+      "direct",
+      381
+     ],
+     [
+      "0x49f3e0",
+      3,
+      "ui_menu",
+      "direct",
+      290
+     ],
+     [
+      "0x4a17d0",
+      3,
+      "ui_menu",
+      "locality",
+      481
+     ],
+     [
+      "0x4a19c0",
+      3,
+      "ui_menu",
+      "locality",
+      718
+     ],
+     [
+      "0x75c160",
+      3,
+      "unknown",
+      "unknown",
+      366
+     ],
+     [
+      "0x7cf590",
+      3,
+      "unknown",
+      "unknown",
+      454
+     ]
+    ]
+   },
+   "classified_functions": 71,
+   "client_only_ge200_bytes": 14434,
+   "client_only_ge200_functions": 27,
+   "direct_anchors": [
+    [
+     "world_bsp_terrain",
+     8
+    ],
+    [
+     "crt_stl",
+     7
+    ],
+    [
+     "renderer",
+     2
+    ]
+   ],
+   "distinct_strings": 40,
+   "event_handler_functions": 0,
+   "event_handler_records": 0,
+   "event_handler_unknown_functions": 0,
+   "event_topics": [],
+   "getters_in_segment": [
+    [
+     "WorldDBClientEntity",
+     3
+    ],
+    [
+     "WorldDBObject",
+     1
+    ],
+    [
+     "WorldDBTerrainProxy",
+     1
+    ]
+   ],
+   "hash_duplicate_pct": 79.3,
+   "identifier_strings": [
+    [
+     "RitFont",
+     2
+    ],
+    [
+     "default_prelit",
+     2
+    ],
+    [
+     "CharTable",
+     1
+    ],
+    [
+     "Chars",
+     1
+    ],
+    [
+     "CodePage",
+     1
+    ],
+    [
+     "ConstantRegisterVariable",
+     1
+    ],
+    [
+     "DynamicMeshVerts",
+     1
+    ],
+    [
+     "DynamicMeshes",
+     1
+    ],
+    [
+     "Pages",
+     1
+    ],
+    [
+     "ParticleMeshes",
+     1
+    ],
+    [
+     "RitFontList",
+     1
+    ],
+    [
+     "RitFontName",
+     1
+    ],
+    [
+     "aspect",
+     1
+    ],
+    [
+     "drawoffsets",
+     1
+    ],
+    [
+     "height",
+     1
+    ],
+    [
+     "indirections",
+     1
+    ],
+    [
+     "locations",
+     1
+    ],
+    [
+     "prelit",
+     1
+    ],
+    [
+     "xspacing",
+     1
+    ],
+    [
+     "yspacing",
+     1
+    ]
+   ],
+   "imports": [],
+   "indirect_calls_per_unknown": 0.061,
+   "internal_call_edges": 292,
+   "max_unknown_bytes": 1665,
+   "mean_unknown_bytes": 73.9,
+   "median_unknown_bytes": 22,
+   "p90_unknown_bytes": 180,
+   "priority": false,
+   "real_functions": 742,
+   "ret_imm_top": [
+    [
+     12,
+     62
+    ],
+    [
+     20,
+     18
+    ],
+    [
+     24,
+     6
+    ],
+    [
+     16,
+     5
+    ],
+    [
+     32,
+     2
+    ]
+   ],
+   "sample_event_names": [],
+   "segment": "0x870000",
+   "sse_pct_insns": 0.0,
+   "tiny_le16": 280,
+   "unknown_client_only_bytes": 16982,
+   "unknown_core_bytes": 49619,
+   "unknown_functions": 671,
+   "unknown_in_server_bytes": 32637,
+   "unknown_in_server_functions": 619,
+   "unknown_no_callers": 478,
+   "unknown_pct_real": 90.43,
+   "unknown_with_data_ptr": 31,
+   "unknown_with_data_ptr_bytes": 2927,
+   "unknown_with_imports": 0,
+   "unknown_with_strings": 16,
+   "vtable_distinct_functions": 43,
+   "vtable_named_classes": [
+    [
+     "WorldDBClientEntity",
+     22
+    ],
+    [
+     "WorldDBTerrainProxy",
+     6
+    ],
+    [
+     "WorldDBObject",
+     5
+    ],
+    [
+     "ClientEntityGroup",
+     3
+    ],
+    [
+     "ConvexBrushList",
+     1
+    ],
+    [
+     "GrannyPrefab",
+     1
+    ],
+    [
+     "NonOrientedClientEntityGroup",
+     1
+    ],
+    [
+     "OrientedClientEntityGroup",
+     1
+    ],
+    [
+     "PWater",
+     1
+    ],
+    [
+     "PWaterDisturbanceGenerator",
+     1
+    ]
+   ],
+   "vtable_named_slots": 24,
+   "vtable_slots": 52,
+   "x87_pct_insns": 9.52
+  },
+  "0x8b0000": {
+   "bins_8k": [
+    {
+     "bin": "0x8b0000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       2
+      ],
+      [
+       "filesystem",
+       2
+      ]
+     ],
+     "unknown": 114,
+     "unknown_bytes": 3039,
+     "unknown_in_server_bytes": 2387,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x8b2000",
+     "direct_areas": [],
+     "unknown": 54,
+     "unknown_bytes": 5229,
+     "unknown_in_server_bytes": 3332,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x8b4000",
+     "direct_areas": [
+      [
+       "audio",
+       1
+      ],
+      [
+       "config_console",
+       1
+      ]
+     ],
+     "unknown": 68,
+     "unknown_bytes": 5091,
+     "unknown_in_server_bytes": 3478,
+     "unknown_with_strings": 5
+    },
+    {
+     "bin": "0x8b6000",
+     "direct_areas": [],
+     "unknown": 30,
+     "unknown_bytes": 7246,
+     "unknown_in_server_bytes": 6506,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x8b8000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       1
+      ],
+      [
+       "memory_system",
+       1
+      ]
+     ],
+     "unknown": 111,
+     "unknown_bytes": 5914,
+     "unknown_in_server_bytes": 4584,
+     "unknown_with_strings": 3
+    },
+    {
+     "bin": "0x8ba000",
+     "direct_areas": [
+      [
+       "crt_stl",
+       2
+      ]
+     ],
+     "unknown": 138,
+     "unknown_bytes": 5340,
+     "unknown_in_server_bytes": 3946,
+     "unknown_with_strings": 3
+    },
+    {
+     "bin": "0x8bc000",
+     "direct_areas": [],
+     "unknown": 90,
+     "unknown_bytes": 7231,
+     "unknown_in_server_bytes": 5749,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x8be000",
+     "direct_areas": [
+      [
+       "config_console",
+       2
+      ],
+      [
+       "filesystem",
+       2
+      ]
+     ],
+     "unknown": 83,
+     "unknown_bytes": 4757,
+     "unknown_in_server_bytes": 2853,
+     "unknown_with_strings": 1
+    }
+   ],
+   "callees": {
+    "direct_areas": [
+     [
+      "config_console",
+      1
+     ]
+    ],
+    "direct_tier_edges": 1,
+    "ext_edges": 239,
+    "ext_segments": [
+     [
+      "0x400000",
+      69
+     ],
+     [
+      "0x8a0000",
+      68
+     ],
+     [
+      "0xaf0000",
+      58
+     ],
+     [
+      "0x4b0000",
+      15
+     ],
+     [
+      "0xb00000",
+      13
+     ],
+     [
+      "0x930000",
+      5
+     ],
+     [
+      "0x410000",
+      3
+     ],
+     [
+      "0x430000",
+      2
+     ]
+    ],
+    "hub_edges": 164,
+    "top_functions": [
+     [
+      "0x8a5f30",
+      47,
+      "crt_stl",
+      "propagated",
+      33
+     ],
+     [
+      "0x4010b0",
+      22,
+      "unknown",
+      "unknown",
+      5
+     ],
+     [
+      "0x8a5ef0",
+      16,
+      "ui_menu",
+      "propagated",
+      51
+     ],
+     [
+      "0x402a20",
+      15,
+      "ui_menu",
+      "propagated",
+      227
+     ],
+     [
+      "0xafbb5e",
+      13,
+      "net_online",
+      "propagated",
+      14
+     ],
+     [
+      "0x402b10",
+      12,
+      "crt_stl",
+      "propagated",
+      234
+     ],
+     [
+      "0x4010a0",
+      10,
+      "unknown",
+      "unknown",
+      5
+     ],
+     [
+      "0xafb8f6",
+      8,
+      "crt_stl",
+      "propagated",
+      58
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "audio",
+      30
+     ],
+     [
+      "game_server",
+      30
+     ],
+     [
+      "client_game",
+      25
+     ],
+     [
+      "weapons_combat",
+      21
+     ],
+     [
+      "ui_menu",
+      17
+     ],
+     [
+      "granny_animation",
+      13
+     ],
+     [
+      "filesystem",
+      12
+     ],
+     [
+      "net_online",
+      11
+     ]
+    ],
+    "direct_tier_edges": 218,
+    "ext_edges": 846,
+    "ext_segments": [
+     [
+      "0x770000",
+      78
+     ],
+     [
+      "0x530000",
+      58
+     ],
+     [
+      "0x8a0000",
+      43
+     ],
+     [
+      "0x400000",
+      33
+     ],
+     [
+      "0x540000",
+      33
+     ],
+     [
+      "0x4e0000",
+      30
+     ],
+     [
+      "0x870000",
+      24
+     ],
+     [
+      "0x560000",
+      23
+     ]
+    ],
+    "hub_edges": 2,
+    "top_functions": [
+     [
+      "0x5648d0",
+      6,
+      "unknown",
+      "unknown",
+      394
+     ],
+     [
+      "0x542d70",
+      4,
+      "game_server",
+      "direct",
+      3398
+     ],
+     [
+      "0x8a9d90",
+      4,
+      "unknown",
+      "unknown",
+      114
+     ],
+     [
+      "0x409d90",
+      3,
+      "unknown",
+      "unknown",
+      556
+     ],
+     [
+      "0x4ea9f0",
+      3,
+      "unknown",
+      "unknown",
+      316
+     ],
+     [
+      "0x563ce0",
+      3,
+      "ui_menu",
+      "direct",
+      1407
+     ],
+     [
+      "0x567cc0",
+      3,
+      "unknown",
+      "unknown",
+      555
+     ],
+     [
+      "0x775cd0",
+      3,
+      "unknown",
+      "unknown",
+      287
+     ]
+    ]
+   },
+   "classified_functions": 73,
+   "client_only_ge200_bytes": 6574,
+   "client_only_ge200_functions": 16,
+   "direct_anchors": [
+    [
+     "crt_stl",
+     5
+    ],
+    [
+     "filesystem",
+     4
+    ],
+    [
+     "config_console",
+     3
+    ],
+    [
+     "audio",
+     1
+    ],
+    [
+     "memory_system",
+     1
+    ]
+   ],
+   "distinct_strings": 16,
+   "event_handler_functions": 0,
+   "event_handler_records": 0,
+   "event_handler_unknown_functions": 0,
+   "event_topics": [],
+   "getters_in_segment": [],
+   "hash_duplicate_pct": 61.9,
+   "identifier_strings": [
+    [
+     "Munkee",
+     1
+    ],
+    [
+     "unfound",
+     1
+    ]
+   ],
+   "imports": [
+    [
+     "kernel32.dll!OutputDebugStringA",
+     3
+    ],
+    [
+     "kernel32.dll!VirtualAlloc",
+     3
+    ],
+    [
+     "kernel32.dll!VirtualFree",
+     3
+    ],
+    [
+     "kernel32.dll!GetCurrentThreadId",
+     2
+    ],
+    [
+     "kernel32.dll!Sleep",
+     2
+    ],
+    [
+     "kernel32.dll!WideCharToMultiByte",
+     2
+    ]
+   ],
+   "indirect_calls_per_unknown": 0.07,
+   "internal_call_edges": 229,
+   "max_unknown_bytes": 2593,
+   "mean_unknown_bytes": 63.7,
+   "median_unknown_bytes": 30.0,
+   "p90_unknown_bytes": 132,
+   "priority": false,
+   "real_functions": 761,
+   "ret_imm_top": [
+    [
+     12,
+     33
+    ],
+    [
+     16,
+     12
+    ],
+    [
+     20,
+     7
+    ],
+    [
+     28,
+     4
+    ],
+    [
+     24,
+     1
+    ]
+   ],
+   "sample_event_names": [],
+   "segment": "0x8b0000",
+   "sse_pct_insns": 0.0,
+   "tiny_le16": 240,
+   "unknown_client_only_bytes": 11012,
+   "unknown_core_bytes": 43847,
+   "unknown_functions": 688,
+   "unknown_in_server_bytes": 32835,
+   "unknown_in_server_functions": 611,
+   "unknown_no_callers": 454,
+   "unknown_pct_real": 90.41,
+   "unknown_with_data_ptr": 34,
+   "unknown_with_data_ptr_bytes": 2009,
+   "unknown_with_imports": 13,
+   "unknown_with_strings": 14,
+   "vtable_distinct_functions": 36,
+   "vtable_named_classes": [],
+   "vtable_named_slots": 0,
+   "vtable_slots": 43,
+   "x87_pct_insns": 14.29
+  },
+  "0x930000": {
+   "bins_8k": [
+    {
+     "bin": "0x930000",
+     "direct_areas": [
+      [
+       "config_console",
+       3
+      ],
+      [
+       "memory_system",
+       3
+      ]
+     ],
+     "unknown": 1,
+     "unknown_bytes": 2128,
+     "unknown_in_server_bytes": 0,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x932000",
+     "direct_areas": [
+      [
+       "filesystem",
+       1
+      ]
+     ],
+     "unknown": 48,
+     "unknown_bytes": 6410,
+     "unknown_in_server_bytes": 1500,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x934000",
+     "direct_areas": [],
+     "unknown": 128,
+     "unknown_bytes": 5879,
+     "unknown_in_server_bytes": 5419,
+     "unknown_with_strings": 2
+    },
+    {
+     "bin": "0x936000",
+     "direct_areas": [],
+     "unknown": 85,
+     "unknown_bytes": 7194,
+     "unknown_in_server_bytes": 6650,
+     "unknown_with_strings": 4
+    },
+    {
+     "bin": "0x938000",
+     "direct_areas": [
+      [
+       "config_console",
+       1
+      ],
+      [
+       "memory_system",
+       1
+      ],
+      [
+       "physics_havok",
+       1
+      ]
+     ],
+     "unknown": 147,
+     "unknown_bytes": 6283,
+     "unknown_in_server_bytes": 5942,
+     "unknown_with_strings": 1
+    },
+    {
+     "bin": "0x93a000",
+     "direct_areas": [],
+     "unknown": 119,
+     "unknown_bytes": 7105,
+     "unknown_in_server_bytes": 5195,
+     "unknown_with_strings": 7
+    },
+    {
+     "bin": "0x93c000",
+     "direct_areas": [
+      [
+       "physics_havok",
+       3
+      ]
+     ],
+     "unknown": 53,
+     "unknown_bytes": 6031,
+     "unknown_in_server_bytes": 4694,
+     "unknown_with_strings": 0
+    },
+    {
+     "bin": "0x93e000",
+     "direct_areas": [],
+     "unknown": 143,
+     "unknown_bytes": 6903,
+     "unknown_in_server_bytes": 6903,
+     "unknown_with_strings": 0
+    }
+   ],
+   "callees": {
+    "direct_areas": [],
+    "direct_tier_edges": 0,
+    "ext_edges": 37,
+    "ext_segments": [
+     [
+      "0xaf0000",
+      22
+     ],
+     [
+      "0x940000",
+      9
+     ],
+     [
+      "0x400000",
+      5
+     ],
+     [
+      "0x950000",
+      1
+     ]
+    ],
+    "hub_edges": 9,
+    "top_functions": [
+     [
+      "0x4010b0",
+      4,
+      "unknown",
+      "unknown",
+      5
+     ],
+     [
+      "0x943510",
+      3,
+      "unknown",
+      "unknown",
+      65
+     ],
+     [
+      "0xafd05a",
+      3,
+      "unknown",
+      "unknown",
+      135
+     ],
+     [
+      "0xafb2c0",
+      2,
+      "ui_menu",
+      "propagated",
+      117
+     ],
+     [
+      "0xafc110",
+      2,
+      "granny_animation",
+      "propagated",
+      292
+     ],
+     [
+      "0xafd60f",
+      2,
+      "filesystem",
+      "locality",
+      19
+     ],
+     [
+      "0xaff1b0",
+      2,
+      "crt_stl",
+      "propagated",
+      61
+     ],
+     [
+      "0x4010a0",
+      1,
+      "unknown",
+      "unknown",
+      5
+     ]
+    ]
+   },
+   "callers": {
+    "direct_areas": [
+     [
+      "physics_havok",
+      15
+     ],
+     [
+      "game_server",
+      9
+     ],
+     [
+      "player_movement",
+      6
+     ],
+     [
+      "net_online",
+      3
+     ],
+     [
+      "filesystem",
+      1
+     ],
+     [
+      "granny_animation",
+      1
+     ]
+    ],
+    "direct_tier_edges": 35,
+    "ext_edges": 869,
+    "ext_segments": [
+     [
+      "0x9d0000",
+      169
+     ],
+     [
+      "0x940000",
+      84
+     ],
+     [
+      "0x9e0000",
+      82
+     ],
+     [
+      "0x9f0000",
+      62
+     ],
+     [
+      "0x950000",
+      61
+     ],
+     [
+      "0x9c0000",
+      58
+     ],
+     [
+      "0x7e0000",
+      50
+     ],
+     [
+      "0x7c0000",
+      48
+     ]
+    ],
+    "hub_edges": 0,
+    "top_functions": [
+     [
+      "0x9cda60",
+      8,
+      "unknown",
+      "unknown",
+      1042
+     ],
+     [
+      "0x9d8960",
+      7,
+      "unknown",
+      "unknown",
+      263
+     ],
+     [
+      "0x7e08b0",
+      6,
+      "unknown",
+      "unknown",
+      418
+     ],
+     [
+      "0x7e6b00",
+      6,
+      "player_movement",
+      "direct",
+      2486
+     ],
+     [
+      "0x9d6c70",
+      6,
+      "unknown",
+      "unknown",
+      218
+     ],
+     [
+      "0x9d8a70",
+      6,
+      "unknown",
+      "unknown",
+      236
+     ],
+     [
+      "0x9d8ca0",
+      6,
+      "unknown",
+      "unknown",
+      138
+     ],
+     [
+      "0x7cba30",
+      5,
+      "unknown",
+      "unknown",
+      2583
+     ]
+    ]
+   },
+   "classified_functions": 66,
+   "client_only_ge200_bytes": 9865,
+   "client_only_ge200_functions": 16,
+   "direct_anchors": [
+    [
+     "config_console",
+     4
+    ],
+    [
+     "memory_system",
+     4
+    ],
+    [
+     "physics_havok",
+     4
+    ],
+    [
+     "filesystem",
+     1
+    ]
+   ],
+   "distinct_strings": 47,
+   "event_handler_functions": 0,
+   "event_handler_records": 0,
+   "event_handler_unknown_functions": 0,
+   "event_topics": [],
+   "getters_in_segment": [],
+   "hash_duplicate_pct": 55.2,
+   "identifier_strings": [
+    [
+     "Error",
+     3
+    ],
+    [
+     "Z:\\MOHPA\\Havok\\sdk\\include\\hkbase\\error\\hkError.cpp",
+     2
+    ],
+    [
+     "Athlon",
+     1
+    ],
+    [
+     "AthlonMP",
+     1
+    ],
+    [
+     "AthlonXP",
+     1
+    ],
+    [
+     "Cyrix",
+     1
+    ],
+    [
+     "K6-2",
+     1
+    ],
+    [
+     "PRINT_CHANNEL",
+     1
+    ],
+    [
+     "PRINT_DEVICE",
+     1
+    ],
+    [
+     "Pentium",
+     1
+    ],
+    [
+     "Pentium2",
+     1
+    ],
+    [
+     "Pentium3",
+     1
+    ],
+    [
+     "Pentium4",
+     1
+    ],
+    [
+     "PentiumPro",
+     1
+    ],
+    [
+     "WinChip",
+     1
+    ],
+    [
+     "WinMain",
+     1
+    ],
+    [
+     "false",
+     1
+    ],
+    [
+     "true",
+     1
+    ]
+   ],
+   "imports": [
+    [
+     "kernel32.dll!FreeLibrary",
+     1
+    ],
+    [
+     "kernel32.dll!GetCurrentProcess",
+     1
+    ],
+    [
+     "kernel32.dll!InitializeCriticalSection",
+     1
+    ],
+    [
+     "kernel32.dll!OutputDebugStringA",
+     1
+    ],
+    [
+     "kernel32.dll!QueryPerformanceCounter",
+     1
+    ],
+    [
+     "kernel32.dll!QueryPerformanceFrequency",
+     1
+    ]
+   ],
+   "indirect_calls_per_unknown": 0.561,
+   "internal_call_edges": 255,
+   "max_unknown_bytes": 2843,
+   "mean_unknown_bytes": 66.2,
+   "median_unknown_bytes": 34.0,
+   "p90_unknown_bytes": 134,
+   "priority": true,
+   "real_functions": 790,
+   "ret_imm_top": [
+    [
+     12,
+     30
+    ],
+    [
+     16,
+     7
+    ],
+    [
+     24,
+     1
+    ]
+   ],
+   "sample_event_names": [],
+   "segment": "0x930000",
+   "sse_pct_insns": 0.096,
+   "tiny_le16": 200,
+   "unknown_client_only_bytes": 11630,
+   "unknown_core_bytes": 47933,
+   "unknown_functions": 724,
+   "unknown_in_server_bytes": 36303,
+   "unknown_in_server_functions": 691,
+   "unknown_no_callers": 542,
+   "unknown_pct_real": 91.65,
+   "unknown_with_data_ptr": 164,
+   "unknown_with_data_ptr_bytes": 8569,
+   "unknown_with_imports": 5,
+   "unknown_with_strings": 16,
+   "vtable_distinct_functions": 162,
+   "vtable_named_classes": [],
+   "vtable_named_slots": 0,
+   "vtable_slots": 584,
+   "x87_pct_insns": 10.57
+  }
+ },
+ "selection": {
+  "extra_min_unknown_bytes": 43000,
+  "extra_min_unknown_pct": 89.5,
+  "priority": [
+   "0x770000",
+   "0x490000",
+   "0x6a0000",
+   "0x930000"
+  ],
+  "selected": [
+   "0x490000",
+   "0x6a0000",
+   "0x710000",
+   "0x760000",
+   "0x770000",
+   "0x7d0000",
+   "0x800000",
+   "0x870000",
+   "0x8b0000",
+   "0x930000"
+  ]
+ },
+ "tool": "pa_stringless_segments.py",
+ "unknown_real_functions": 48164,
+ "vtable_chunks": 2262,
+ "vtable_chunks_multi_name": 375,
+ "vtable_chunks_named": 417
+}
