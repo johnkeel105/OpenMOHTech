@@ -405,6 +405,9 @@ static image_t *PA_FindTexClamp( const char *ref ) {
    PA_BakeMeshGroups per group; PA_MeshShader consumes it. */
 static const char *pa_lmOverrideTex;
 static int pa_lmOverrideHits;
+/* Effective blend/atest for the material being created in
+   PA_MeshShader (blend+lm cutout conversion, see there). */
+static int pa_effBlend, pa_effAtest;
 static const char *PA_LmOverrideFor( const paWldInstance_t *inst,
 		const char *matName ) {
 	const paWldLightOverride_t *ov = PA_Wld_GetLightOverrides();
@@ -534,14 +537,16 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 	   and palm tops bake as opaque boxes (v.09).  Composite
 	   diffuse RGB + normal alpha when diffuse has no cutout
 	   of its own. */
-	if ( diffuse && mesh->alphaTest && mesh->normalTex[0] &&
+	/* No name whitelist: the alpha statistics below are the
+	   gate (diffuse has no cutout, normal alpha is a real
+	   cutout).  The old billboard/card/leaf/palm/tree/filler
+	   name list missed weeds/frond/vine/rope/overhang cards,
+	   which kept all-255 diffuse alpha and drew as boxes.
+	   Blend cards included: composited alpha blends the
+	   silhouette instead of a translucent square. */
+	if ( diffuse && ( mesh->alphaTest || mesh->alphaBlend ) &&
+	     mesh->normalTex[0] &&
 	     Q_stricmp( mesh->normalTex, mesh->diffuseTex ) &&
-	     ( strstr( mesh->metamaterial, "billboard" ) ||
-	       strstr( mesh->diffuseTex, "card" ) ||
-	       strstr( mesh->diffuseTex, "leaf" ) ||
-	       strstr( mesh->diffuseTex, "palm" ) ||
-	       strstr( mesh->diffuseTex, "tree" ) ||
-	       strstr( mesh->diffuseTex, "filler" ) ) &&
 	     !pa_fullbright ) {
 		byte *dpic = NULL, *npic = NULL;
 		int dw = 0, dh = 0, nw = 0, nh = 0;
@@ -549,15 +554,26 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 		     dpic && dw > 0 && dh > 0 &&
 		     R_LoadRawImage( mesh->normalTex, &npic, &nw, &nh ) &&
 		     npic && nw > 0 && nh > 0 ) {
-			int px, dCut = 0, nCut = 0, nKeep = 0;
+			int px, dCut = 0;
+			int nClear = 0, nOpaque = 0, nMid = 0;
 			for ( px = 0; px < dw * dh; px++ ) {
 				if ( dpic[px*4+3] < 128 ) dCut++;
 			}
 			for ( px = 0; px < nw * nh; px++ ) {
-				if ( npic[px*4+3] < 128 ) nCut++;
-				else nKeep++;
+				if ( npic[px*4+3] < 32 ) nClear++;
+				else if ( npic[px*4+3] > 200 ) nOpaque++;
+				else nMid++;
 			}
-			if ( dCut * 20 < dw * dh && nCut > 0 && nKeep > 0 ) {
+			/* Bimodal cutout only: normal alpha on
+			   characters/vehicles is a specular mask
+			   (mid values), compositing it punched
+			   holes (us_johnson, model_94 in the
+			   Bougainville run).  Card silhouettes are
+			   clear/opaque with few mid pixels. */
+			if ( dCut * 20 < dw * dh &&
+			     nClear * 10 > nw * nh &&
+			     nOpaque * 4 > nw * nh &&
+			     nMid * 5 < nw * nh ) {
 				char iname[MAX_QPATH];
 				int x, y;
 				for ( y = 0; y < dh; y++ ) {
@@ -588,6 +604,45 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 	if ( lmTex[0] ) {
 		lightmap = PA_FindLightmap( lmTex );
 		if ( lightmap ) pa_texLightmapOk++; else pa_texLightmapMiss++;
+	}
+	/* Blend+lightmap cutout cards (weeds, fronds: blend=1,
+	   atest=0, lightmapped) cannot collapse diffuse+lightmap
+	   in GL1, so the lightmap stage tinted the whole quad
+	   square.  When diffuse alpha is a true cutout (near-
+	   transparent background + opaque silhouette, not glass
+	   mid-alpha), render as alpha-test instead: collapsed
+	   single stage, retail silhouette.  Cached under the
+	   authored blend+lm key, so this runs once per material. */
+	{
+		int effBlend = mesh->alphaBlend;
+		int effAtest = mesh->alphaTest;
+		if ( diffuse && lightmap && effBlend && !effAtest &&
+		     !pa_fullbright ) {
+			byte *pic = NULL;
+			int w = 0, h = 0, px, clear = 0, opaque = 0;
+			if ( R_LoadRawImage( mesh->diffuseTex, &pic,
+					&w, &h ) && pic && w > 0 && h > 0 ) {
+				for ( px = 0; px < w * h; px++ ) {
+					if ( pic[px*4+3] < 32 ) clear++;
+					else if ( pic[px*4+3] > 200 ) opaque++;
+				}
+				if ( clear * 20 > w * h &&
+				     opaque * 5 > w * h ) {
+					effBlend = 0;
+					effAtest = 1;
+					ri.Printf( PRINT_ALL,
+						"PA_World: blend+lm cutout "
+						"-> atest %s clear=%i%% "
+						"opaque=%i%%\n",
+						mesh->diffuseTex,
+						clear * 100 / ( w * h ),
+						opaque * 100 / ( w * h ) );
+				}
+			}
+			if ( pic ) ri.Free( pic );
+		}
+		pa_effBlend = effBlend;
+		pa_effAtest = effAtest;
 	}
 	if ( mesh->envTex[0] ) {
 		env = PA_FindTex( mesh->envTex );
@@ -664,7 +719,7 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 		   Materials with no env stage and specular 0 get
 		   no sheen at all. */
 		shader = R_PA_CreateMaterialShader( name, diffuse, lightmap, env,
-			mesh->alphaBlend, mesh->alphaTest != 0,
+			pa_effBlend, pa_effAtest != 0,
 			/* authored fog_enable=0 (external .xmat) is
 			   nofog, same as skybox; -1 unknown = fogged */
 			pa_fullbright || mesh->fogEnable == 0,
@@ -680,11 +735,14 @@ static shader_t *PA_MeshShader( const paGr2Mesh_t *mesh ) {
 		pa_matAssigned++;
 	}
 	ri.Printf( PRINT_ALL, "PA_Mat: %s matname=%s meta=%s diffuse=%s "
-		"lightmap=%s env=%s specular=%g blend=%i atest=%i cull=%i\n",
+		"lightmap=%s env=%s specular=%g blend=%i atest=%i cull=%i "
+		"aref=%i effblend=%i effatest=%i normal=%s\n",
 		mesh->name, mesh->materialName, mesh->metamaterial,
 		mesh->diffuseTex,
 		lmTex, mesh->envTex, mesh->specular,
-		mesh->alphaBlend, mesh->alphaTest, mesh->cullMode );
+		mesh->alphaBlend, mesh->alphaTest, mesh->cullMode,
+		mesh->alphaRef, pa_effBlend, pa_effAtest,
+		mesh->normalTex );
 	if ( pa_numMatShaders < PA_MAX_MAT_SHADERS ) {
 		Q_strncpyz( pa_matShaders[pa_numMatShaders].key, key,
 			sizeof( pa_matShaders[0].key ) );
@@ -8599,8 +8657,7 @@ static qboolean PA_VmModelPathFile( const char *hagPath, char *dir,
 }
 static qboolean PA_VmModelPath( int idx, char *out, int outSize ) {
 	char hagPath[MAX_QPATH], dir[MAX_QPATH] = "", skel[MAX_QPATH] = "";
-	Com_sprintf( hagPath, sizeof( hagPath ), "models/weapons/%s",
-		pa_weapons[idx].hag );
+	PA_WeaponHagPath( idx, hagPath, sizeof( hagPath ) );
 	if ( !PA_VmModelPathFile( hagPath, dir, skel, 0 ) ) {
 		return qfalse;
 	}
@@ -8968,8 +9025,7 @@ static void PA_ParseFireFx( int idx, paVmCache_t *vm ) {
 	vm->smokeLife = 0.3f;
 	vm->smokeAlpha = 0.2f;
 	VectorSet( vm->smokeColor, 0.5f, 0.5f, 0.5f );
-	Com_sprintf( hagPath, sizeof( hagPath ),
-		"models/weapons/%s", pa_weapons[idx].hag );
+	PA_WeaponHagPath( idx, hagPath, sizeof( hagPath ) );
 	PA_ParseFireFxFile( hagPath, 0, vm, &seen );
 	ri.Printf( PRINT_ALL,
 		"PA_FireFx[%i] %s dlight %.2f %.2f %.2f r%.0f life%.2f "

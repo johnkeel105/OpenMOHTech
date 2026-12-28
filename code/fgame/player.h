@@ -314,6 +314,7 @@ private:
 #endif
 
 public:
+    int GetButtons(void) const { return buttons; }
     MulticastDelegate<void(const str& text)> delegate_stufftext;
     MulticastDelegate<void()>                delegate_spawned;
 

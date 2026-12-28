@@ -237,7 +237,11 @@ public:
     void        ClearObjectives();
     void        EventAddObjective(Event *ev);
     void        EventSetObjectiveStatus(Event *ev); // PA retail
+    void        EventClearObjectiveStatus(Event *ev); // PA retail
+    void        EventSetRadarIcon(Event *ev);         // PA retail
+    void        EventClearRadarIcons(Event *ev);      // PA retail
     void        EventHavokStub(Event *ev);          // PA Morpheus/Havok stub
+    void        EventPADialect(Event *ev);          // PA Morpheus dialect
     void        EventSetScoreboardToggle(Event *ev); // Added in 2.30
     void        EventSetCurrentObjective(Event *ev);
     void        EventClearObjectives(Event *ev);

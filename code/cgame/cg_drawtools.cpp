@@ -517,7 +517,13 @@ void CG_DrawZoomOverlay()
         weaponstring = CG_ConfigString(CS_WEAPONS + cg.snap->ps.activeItems[1]);
     }
 
-    if (!Q_stricmp(weaponstring, "Spy Camera")) {
+    /* PA binoculars (pa_weapons index 29, carried in
+       STAT_EQUIPPED_WEAPON as index+1): raised view is
+       STAT_INZOOM=aimedfov 30 from the server ADS path. */
+    if (cg.snap->ps.stats[STAT_EQUIPPED_WEAPON] == 30
+        && cg.snap->ps.stats[STAT_INZOOM]) {
+        zoomType = 3;
+    } else if (!Q_stricmp(weaponstring, "Spy Camera")) {
         zoomType = 2;
     } else if (!Q_stricmp(weaponstring, "Binoculars")) {
         zoomType = 3;

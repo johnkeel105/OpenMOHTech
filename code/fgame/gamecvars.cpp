@@ -502,6 +502,21 @@ void CVAR_Init(void)
         g_healrate = gi.Cvar_Get("g_healrate", "0", 0);
     }
     g_allowvote          = gi.Cvar_Get("g_allowvote", "1", CVAR_SERVERINFO);
+    if (G_PADataMounted()) {
+        /* Retail PA server cvars (configs/*Server.cfg in
+           pak10): vote majority %, attacker advance delay,
+           and the retail spellings the vote tree / cfg use.
+           CallVote sets retail+engine spellings together;
+           dm_teamdamage from a cfg is folded into
+           g_teamdamage here at init. */
+        gi.Cvar_Get("dm_votemajority", "50", 0);
+        gi.Cvar_Get("dm_attackeradvancedelay", "10", 0);
+        gi.Cvar_Get("g_teamautobalance", "0", 0);
+        cvar_t *dmTeamDamage = gi.Cvar_Get("dm_teamdamage", "0", 0);
+        if (dmTeamDamage->integer && !g_teamdamage->integer) {
+            gi.cvar_set("g_teamdamage", dmTeamDamage->string);
+        }
+    }
     g_maprotation_filter = gi.Cvar_Get("g_maprotation_filter", "ffa", 0);
     g_warmup             = gi.Cvar_Get("g_warmup", "20", CVAR_ARCHIVE);
     g_doWarmup           = gi.Cvar_Get("g_doWarmup", "1", 0);

@@ -33,6 +33,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "weaputils.h"
 #include "windows.h"
 #include "g_bot.h"
+#include "pa_invasion.h"
 
 // We assume that we have limited access to the server-side
 // and that most logic come from the playerstate_s structure
@@ -244,11 +245,18 @@ void BotController::PA_RollLoadout(bool force)
         }
         roll -= pool[i].weight;
     }
-    // Class is recorded/logged only (backpacks unmodelled), but
-    // keep the roster mixed like a real server: mostly infantry.
+    // Class drives the backpack kit + PA_BotClassUse
+    // (player.cpp); keep the roster mixed: mostly infantry.
     static const char *classes[] = {"infantry", "infantry", "infantry",
                                     "corpsman", "engineer", "ammotech"};
-    const char *cls = classes[rand() % 6];
+    // Invasion: only engineers plant (classes on) and they defuse
+    // fastest, so bias bot classes engineer-heavy or objectives
+    // stall with no planter on the attacking team.
+    static const char *invClasses[] = {"engineer", "engineer", "engineer",
+                                       "infantry", "infantry", "corpsman",
+                                       "ammotech"};
+    const char *cls = PA_Invasion_Active() ? invClasses[rand() % 7]
+                                           : classes[rand() % 6];
     m_iPAWeaponIdx  = pick->idx;
     m_iPATeam       = team;
     SendCommand(va("combatclassselect %s", cls));
@@ -890,6 +898,37 @@ void BotController::State_Idle(void)
     }
 
     AimAtAimNode();
+
+    // Invasion objective goal (pa_invasion): work/defend the
+    // first incomplete sub-objective; hold use in its zone when
+    // the mechanic needs it (plant/defuse/retrieve/flip).
+    {
+        float gx, gy, gz;
+        int   useMode = 0;
+        if (PA_Invasion_BotGoal((int)controlledEnt->GetTeam(), &gx, &gy, &gz, &useMode)) {
+            // Deterministic per-bot jitter so the team does not
+            // stack on one point; stable across thinks.
+            const int entnum = controlledEnt->entnum;
+            Vector    goal(gx + ((entnum * 37) % 161) - 80,
+                           gy + ((entnum * 53) % 161) - 80,
+                           gz);
+            const float distSq = (goal - controlledEnt->origin).lengthXYSquared();
+            if (distSq > Square(96)) {
+                m_botCmd.buttons &= ~BUTTON_USE;
+                if (!movement.IsMoving()
+                    || (movement.GetCurrentGoal() - goal).lengthXYSquared() > Square(256)) {
+                    movement.MoveTo(goal);
+                }
+            } else if (useMode == 1) {
+                m_botCmd.buttons |= BUTTON_USE;
+            } else if (useMode == 2) {
+                m_botCmd.buttons ^= BUTTON_USE; // press edges
+            } else {
+                m_botCmd.buttons &= ~BUTTON_USE;
+            }
+            return;
+        }
+    }
 
     if (!movement.MoveToBestAttractivePoint() && !movement.IsMoving()) {
         if (m_vLastDeathPos != vec_zero) {

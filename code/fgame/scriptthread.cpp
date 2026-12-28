@@ -1229,6 +1229,70 @@ Event EV_ScriptThread_SetObjectiveStatus
     "index showHealth health showText text showTimer updateTimer timer blinking",
     "PA: set one invasion objective status line"
 );
+Event EV_ScriptThread_ClearObjectiveStatus
+(
+    "clear_objective_status",
+    EV_DEFAULT,
+    NULL,
+    NULL,
+    "PA: clear all invasion objective status lines"
+);
+Event EV_ScriptThread_SetRadarIcon
+(
+    "set_radar_icon",
+    EV_DEFAULT,
+    "iiiffs",
+    "index inUse pulsing x y texture",
+    "PA: set one invasion radar sub-objective icon"
+);
+Event EV_ScriptThread_ClearRadarIcons
+(
+    "clear_radar_icons",
+    EV_DEFAULT,
+    NULL,
+    NULL,
+    "PA: clear all invasion radar sub-objective icons"
+);
+// Pacific Assault Morpheus dialect (census 2026-12-28, shell + 9 MP
+// Invasion maps + global/anim compiled on every load): a script file
+// with one unknown command fails to compile whole, so these names
+// gate entire retail scripts.  Semantics from retail script usage;
+// state lands in the cvars/profile vars the menus and HUD bind.
+// PA-only names: AA/SH/BT scripts never call them.
+Event EV_PA_CacheAnimation("cacheanimation", EV_DEFAULT, "s", "animation", "PA: precache a .gr2 animation", EV_NORMAL);
+Event EV_PA_PostfxMode("postfx_mode", EV_DEFAULT, "i", "mode", "PA: postfx mode (7 = colour grade)", EV_NORMAL);
+Event EV_PA_PostfxCcAdd("postfx_cc_add", EV_DEFAULT, "s", "rgb", "PA: postfx colour-grade add", EV_NORMAL);
+Event EV_PA_PostfxCcMul("postfx_cc_mul", EV_DEFAULT, "s", "rgb", "PA: postfx colour-grade multiply", EV_NORMAL);
+Event EV_PA_PostfxCcSat("postfx_cc_sat", EV_DEFAULT, "s", "saturation", "PA: postfx colour-grade saturation", EV_NORMAL);
+Event EV_PA_PostfxCommit("postfx_commit", EV_DEFAULT, NULL, NULL, "PA: apply postfx grade", EV_NORMAL);
+Event EV_PA_DmPostfxCommit("dm_postfx_commit", EV_DEFAULT, NULL, NULL, "PA: apply DM postfx grade", EV_NORMAL);
+Event EV_PA_GiveMedalNumber("givemedalnumber", EV_DEFAULT, "sII", "mission medal value", "PA: award a shell medal", EV_NORMAL);
+Event EV_PA_SetInvDefObjText("setinvdefobjtext", EV_DEFAULT, "s", "text", "PA: invasion defender objective text", EV_NORMAL);
+Event EV_PA_ShowMouse("showmouse", EV_DEFAULT, NULL, NULL, "PA: show the mouse cursor", EV_NORMAL);
+Event EV_PA_ResetCvar("resetcvar", EV_DEFAULT, "s", "cvar", "PA: reset a cvar to its default", EV_NORMAL);
+Event EV_PA_SetObjectiveCount("setobjectivecount", EV_DEFAULT, "iii", "mission objectives hero", "PA: objective counts for a mission", EV_NORMAL);
+// clear_objective_status / set_radar_icon / clear_radar_icons /
+// landminedamage: single definitions above (EV_ScriptThread_*,
+// Invasion handlers); dialect duplicates folded in (integration).
+Event EV_PA_Msg("msg", EV_DEFAULT, "sSSSSSSSSSS", "scope token args", "PA: localized MP message (all/team/user)", EV_NORMAL);
+Event EV_PA_Alert("alert", EV_DEFAULT, "sSSSSSSSSSS", "scope token args", "PA: localized player prompt", EV_NORMAL);
+Event EV_PA_KillRadius("killradius", EV_DEFAULT, "vf", "origin radius", "PA: kill everything inside a radius", EV_NORMAL);
+Event EV_PA_KillAxis("kill_axis", EV_DEFAULT, "vfI", "origin radius flag", "PA: kill axis sentients inside a radius", EV_NORMAL);
+Event EV_PA_EnableVrpTraces("enablevrptraces", EV_DEFAULT, "i", "enable", "PA: VRP trace toggle", EV_NORMAL);
+Event EV_PA_CmCommand("cm_command", EV_DEFAULT, "sivv", "type index position normal", "PA: cm command", EV_NORMAL);
+Event EV_PA_UseWeaponSlot("useweaponslot", EV_DEFAULT, "i", "slot", "PA: select inventory weapon slot", EV_NORMAL);
+Event EV_PA_IsUndead("isundead", EV_DEFAULT, "e", "ent", "PA: entity down but not dead (verge-of-death)", EV_RETURN);
+Event EV_PA_IsVector("isvector", EV_DEFAULT, "s", "value", "PA: value is a vector", EV_RETURN);
+Event EV_PA_TerrainHeight("terrain_height", EV_DEFAULT, "iff", "type x y", "PA: terrain height at x/y", EV_RETURN);
+Event EV_PA_MakeLocText("make_loc_text", EV_DEFAULT, "s", "token", "PA: localized text for a token", EV_RETURN);
+Event EV_PA_GetObjectiveCount("getobjectivecount", EV_DEFAULT, "ii", "mission type", "PA: objective count", EV_RETURN);
+Event EV_PA_GetObjectiveCountCompleted("getobjectivecountcompleted", EV_DEFAULT, "ii", "mission type", "PA: completed objective count", EV_RETURN);
+
+Event EV_PA_HasDiedInMission("hasdiedinmission", EV_DEFAULT, "i", "mission", "PA: deaths in a mission", EV_RETURN);
+Event EV_PA_CmGetMaterialIndex("cm_getmaterialindex", EV_DEFAULT, "s", "name", "PA: material index by name", EV_RETURN);
+Event EV_PA_ContainsString("contains_string", EV_DEFAULT, "ss", "haystack needle", "PA: string contains substring", EV_RETURN);
+Event EV_PA_GetNumAxisAlive("getnumaxisalive", EV_DEFAULT, "i", "flag", "PA: number of axis alive", EV_RETURN);
+Event EV_PA_GetMenuName("getmenuname", EV_DEFAULT, "i", "index", "PA: shell hover menu name by index", EV_RETURN);
 // PA Morpheus/Havok stubs also answer at level/thread scope
 // (events defined in entity.cpp, handler logs a no-op).
 extern Event EV_PA_HavokGameDriven;
@@ -2356,6 +2420,39 @@ CLASS_DECLARATION(Listener, ScriptThread, NULL) {
     {&EV_ScriptThread_AddObjective,            &ScriptThread::EventAddObjective       },
     {&EV_ScriptThread_SetCurrentObjective,     &ScriptThread::EventSetCurrentObjective},
     {&EV_ScriptThread_SetObjectiveStatus,      &ScriptThread::EventSetObjectiveStatus },
+    {&EV_ScriptThread_ClearObjectiveStatus,    &ScriptThread::EventClearObjectiveStatus},
+    {&EV_ScriptThread_SetRadarIcon,            &ScriptThread::EventSetRadarIcon       },
+    {&EV_ScriptThread_ClearRadarIcons,         &ScriptThread::EventClearRadarIcons    },
+    {&EV_PA_CacheAnimation, &ScriptThread::EventPADialect},
+    {&EV_PA_PostfxMode, &ScriptThread::EventPADialect},
+    {&EV_PA_PostfxCcAdd, &ScriptThread::EventPADialect},
+    {&EV_PA_PostfxCcMul, &ScriptThread::EventPADialect},
+    {&EV_PA_PostfxCcSat, &ScriptThread::EventPADialect},
+    {&EV_PA_PostfxCommit, &ScriptThread::EventPADialect},
+    {&EV_PA_DmPostfxCommit, &ScriptThread::EventPADialect},
+    {&EV_PA_GiveMedalNumber, &ScriptThread::EventPADialect},
+    {&EV_PA_SetInvDefObjText, &ScriptThread::EventPADialect},
+    {&EV_PA_ShowMouse, &ScriptThread::EventPADialect},
+    {&EV_PA_ResetCvar, &ScriptThread::EventPADialect},
+    {&EV_PA_SetObjectiveCount, &ScriptThread::EventPADialect},
+    {&EV_PA_Msg, &ScriptThread::EventPADialect},
+    {&EV_PA_Alert, &ScriptThread::EventPADialect},
+    {&EV_PA_KillRadius, &ScriptThread::EventPADialect},
+    {&EV_PA_KillAxis, &ScriptThread::EventPADialect},
+    {&EV_PA_EnableVrpTraces, &ScriptThread::EventPADialect},
+    {&EV_PA_CmCommand, &ScriptThread::EventPADialect},
+    {&EV_PA_UseWeaponSlot, &ScriptThread::EventPADialect},
+    {&EV_PA_IsUndead, &ScriptThread::EventPADialect},
+    {&EV_PA_IsVector, &ScriptThread::EventPADialect},
+    {&EV_PA_TerrainHeight, &ScriptThread::EventPADialect},
+    {&EV_PA_MakeLocText, &ScriptThread::EventPADialect},
+    {&EV_PA_GetObjectiveCount, &ScriptThread::EventPADialect},
+    {&EV_PA_GetObjectiveCountCompleted, &ScriptThread::EventPADialect},
+    {&EV_PA_HasDiedInMission, &ScriptThread::EventPADialect},
+    {&EV_PA_CmGetMaterialIndex, &ScriptThread::EventPADialect},
+    {&EV_PA_ContainsString, &ScriptThread::EventPADialect},
+    {&EV_PA_GetNumAxisAlive, &ScriptThread::EventPADialect},
+    {&EV_PA_GetMenuName, &ScriptThread::EventPADialect},
     {&EV_PA_HavokGameDriven,                   &ScriptThread::EventHavokStub          },
     {&EV_PA_HavokPhysicsDriven,                &ScriptThread::EventHavokStub          },
     {&EV_PA_HavokForceAwake,                   &ScriptThread::EventHavokStub          },
@@ -2784,7 +2881,11 @@ void ScriptThread::LoadStatsFromFile(Event *ev)
 void ScriptThread::GetMedalNumber(Event *ev)
 {
     char cvar[128];
-    Com_sprintf(cvar, sizeof(cvar), "pa_medal_%s", ev->GetString(1).c_str());
+    if (ev->NumArgs() > 1) {
+        Com_sprintf(cvar, sizeof(cvar), "pa_medal_%s_%d", ev->GetString(1).c_str(), ev->GetInteger(2));
+    } else {
+        Com_sprintf(cvar, sizeof(cvar), "pa_medal_%s", ev->GetString(1).c_str());
+    }
     ev->AddInteger(gi.Cvar_Get(cvar, "0", 0)->integer);
 }
 
@@ -3218,6 +3319,274 @@ void ScriptThread::RegisterAliasAndCache(Event *ev)
     //assert(!"ScriptThread::RegisterAliasAndCache needs to be implemented like ClientGameCommandManager::AliasCache");
     gi.DPrintf("ScriptThread::RegisterAliasAndCache needs to be implemented like ClientGameCommandManager::AliasCache\n"
     );
+}
+
+/*
+====================
+ScriptThread::EventPADialect
+
+Pacific Assault Morpheus commands at thread scope.  One unknown
+command kills a whole retail script at compile time; these are the
+top census blockers for shell + MP + global/anim (2026-12-28).
+State is published to cvars so HUD/menus/renderer bridges see it;
+where retail had a client-side effect we do not have yet (timed
+postfx blends, radar icons, FOV ramps) the value is recorded and
+logged under developer, never silently dropped.
+====================
+*/
+void ScriptThread::EventPADialect(Event *ev)
+{
+    const char *name = ev->getName();
+    char        buf[256];
+
+    if (!Q_stricmp(name, "cacheanimation")) {
+        // Autocache/precache scripts list thousands of .gr2 anims.
+        // Validate against the paks (miss = log); the .gr2 cache
+        // itself is client/renderer side, so no server preload.
+        if (precache->integer && gi.FS_ReadFile(ev->GetString(1), NULL, qtrue) < 0) {
+            gi.DPrintf("PA cacheanimation: missing '%s'\n", ev->GetString(1).c_str());
+        }
+        return;
+    }
+    if (!Q_stricmp(name, "postfx_mode")) {
+        gi.Cvar_Get("r_postfx_mode", "0", 0);
+        Com_sprintf(buf, sizeof(buf), "%d", ev->GetInteger(1));
+        gi.cvar_set("r_postfx_mode", buf);
+        return;
+    }
+    if (!Q_stricmp(name, "postfx_cc_add") || !Q_stricmp(name, "postfx_cc_mul")
+        || !Q_stricmp(name, "postfx_cc_sat")) {
+        // Retail keeps the grade in r_cc_* cvars (global/auto.scr
+        // resetcvar's them); the renderer still parses the map's
+        // postfx script directly, so storing here cannot double-apply.
+        const char *cvar = !Q_stricmp(name, "postfx_cc_add") ? "r_cc_add"
+                           : !Q_stricmp(name, "postfx_cc_mul") ? "r_cc_mul"
+                                                                : "r_cc_sat";
+        gi.Cvar_Get(cvar, "", 0);
+        gi.cvar_set(cvar, ev->GetString(1));
+        return;
+    }
+    if (!Q_stricmp(name, "postfx_commit") || !Q_stricmp(name, "dm_postfx_commit")) {
+        gi.DPrintf(
+            "PA %s: mode=%s mul='%s' add='%s' sat='%s'\n",
+            name,
+            gi.Cvar_Get("r_postfx_mode", "0", 0)->string,
+            gi.Cvar_Get("r_cc_mul", "", 0)->string,
+            gi.Cvar_Get("r_cc_add", "", 0)->string,
+            gi.Cvar_Get("r_cc_sat", "", 0)->string
+        );
+        return;
+    }
+    if (!Q_stricmp(name, "givemedalnumber")) {
+        // givemedalnumber mission medal [value]; getmedalnumber reads
+        // the same profile cvars back for the shell medal menu.
+        int value = ev->NumArgs() > 2 ? ev->GetInteger(3) : 1;
+        Com_sprintf(buf, sizeof(buf), "pa_medal_%s_%d", ev->GetString(1).c_str(), ev->GetInteger(2));
+        gi.Cvar_Get(buf, "0", 0);
+        Com_sprintf(buf + 128, 128, "%d", value);
+        gi.cvar_set(buf, buf + 128);
+        gi.DPrintf("PA givemedalnumber %s %d = %d\n", ev->GetString(1).c_str(), ev->GetInteger(2), value);
+        return;
+    }
+    if (!Q_stricmp(name, "setinvdefobjtext")) {
+        gi.Cvar_Get("g_obj_defendertext", "", 0);
+        gi.cvar_set("g_obj_defendertext", ev->GetString(1));
+        gi.DPrintf("PA setInvDefObjText '%s'\n", ev->GetString(1).c_str());
+        return;
+    }
+    if (!Q_stricmp(name, "showmouse")) {
+        for (int i = 0; i < game.maxclients; i++) {
+            if (g_entities[i].inuse && g_entities[i].client) {
+                gi.ShowMouseCursor(i);
+            }
+        }
+        return;
+    }
+    if (!Q_stricmp(name, "resetcvar")) {
+        cvar_t *var = gi.Cvar_Get(ev->GetString(1), "", 0);
+        gi.cvar_set(ev->GetString(1), var->resetString ? var->resetString : "");
+        return;
+    }
+    if (!Q_stricmp(name, "setobjectivecount")) {
+        Com_sprintf(buf, sizeof(buf), "pa_objectivecount_%d", ev->GetInteger(1));
+        gi.Cvar_Get(buf, "0", 0);
+        Com_sprintf(buf + 128, 128, "%d %d", ev->GetInteger(2), ev->GetInteger(3));
+        gi.cvar_set(buf, buf + 128);
+        return;
+    }
+    if (!Q_stricmp(name, "msg") || !Q_stricmp(name, "alert")) {
+        // msg all|team <side>|user <ent> token args...
+        // alert user <ent> token args...
+        str scope = ev->GetString(1);
+        int arg   = 2;
+        int onlyClient = -1;
+        int onlyTeam   = -1;
+        if (!Q_stricmp(scope.c_str(), "team") && ev->NumArgs() > 2) {
+            onlyTeam = !Q_stricmp(ev->GetString(2), "axis") ? TEAM_AXIS : TEAM_ALLIES;
+            arg      = 3;
+        } else if (!Q_stricmp(scope.c_str(), "user") && ev->NumArgs() > 2) {
+            Listener *who = ev->GetValue(2).listenerValue();
+            if (who && who->isSubclassOf(Entity)) {
+                onlyClient = ((Entity *)who)->entnum;
+            }
+            arg = 3;
+        }
+        if (arg > ev->NumArgs()) {
+            return;
+        }
+        str text = gi.LV_ConvertString(ev->GetString(arg));
+        for (int i = arg + 1; i <= ev->NumArgs(); i++) {
+            // Substitute successive %s/%d/%f placeholders, else append.
+            const char *pct = strstr(text.c_str(), "%s");
+            if (!pct) {
+                pct = strstr(text.c_str(), "%d");
+            }
+            if (!pct) {
+                pct = strstr(text.c_str(), "%f");
+            }
+            if (pct) {
+                str out;
+                for (const char *p = text.c_str(); p < pct; p++) {
+                    out += *p;
+                }
+                out += ev->GetString(i);
+                out += pct + 2;
+                text = out;
+            } else {
+                text += " ";
+                text += ev->GetString(i);
+            }
+        }
+        for (int i = 0; i < game.maxclients; i++) {
+            gentity_t *ent = &g_entities[i];
+            if (!ent->inuse || !ent->client) {
+                continue;
+            }
+            if (onlyClient >= 0 && i != onlyClient) {
+                continue;
+            }
+            if (onlyTeam >= 0 && ent->entity && ent->entity->isSubclassOf(Player)
+                && (int)((Player *)ent->entity)->GetTeam() != onlyTeam) {
+                continue;
+            }
+            if (!Q_stricmp(name, "alert")) {
+                gi.centerprintf(ent, text.c_str());
+            } else {
+                gi.SendServerCommand(i, "print \"%s\n\"", text.c_str());
+            }
+        }
+        gi.DPrintf("PA %s %s: %s\n", name, scope.c_str(), text.c_str());
+        return;
+    }
+    if (!Q_stricmp(name, "killradius")) {
+        RadiusDamage(ev->GetVector(1), world, world, 100000.0f, NULL, MOD_EXPLOSION, ev->GetFloat(2), 0, qtrue);
+        return;
+    }
+    if (!Q_stricmp(name, "kill_axis")) {
+        Vector origin = ev->GetVector(1);
+        float  radius = ev->GetFloat(2);
+        int    killed = 0;
+        for (int i = 1; i <= SentientList.NumObjects(); i++) {
+            Sentient *sent = SentientList.ObjectAt(i);
+            if (!sent || sent->deadflag || sent->m_Team != TEAM_GERMAN) {
+                continue;
+            }
+            if ((sent->origin - origin).length() <= radius) {
+                Event *kill = new Event("kill");
+                sent->ProcessEvent(kill);
+                killed++;
+            }
+        }
+        gi.DPrintf("PA kill_axis: %d axis sentients in %.0f\n", killed, radius);
+        return;
+    }
+    if (!Q_stricmp(name, "enablevrptraces")) {
+        gi.Cvar_Get("pa_vrptraces", "0", 0);
+        Com_sprintf(buf, sizeof(buf), "%d", ev->GetInteger(1));
+        gi.cvar_set("pa_vrptraces", buf);
+        return;
+    }
+    if (!Q_stricmp(name, "cm_command")) {
+        gi.DPrintf(
+            "PA cm_command %s %d (%.0f %.0f %.0f) -- recorded only\n",
+            ev->GetString(1).c_str(),
+            ev->GetInteger(2),
+            ev->GetVector(3).x,
+            ev->GetVector(3).y,
+            ev->GetVector(3).z
+        );
+        return;
+    }
+    if (!Q_stricmp(name, "useweaponslot")) {
+        // Inventory slot index (global/giveall.scr weapon lines);
+        // PA kit select is by weapon, slot mapping not retail-proven.
+        gi.Cvar_Get("pa_useweaponslot", "-1", 0);
+        Com_sprintf(buf, sizeof(buf), "%d", ev->GetInteger(1));
+        gi.cvar_set("pa_useweaponslot", buf);
+        gi.DPrintf("PA useweaponslot %d (recorded)\n", ev->GetInteger(1));
+        return;
+    }
+    if (!Q_stricmp(name, "isundead")) {
+        Entity *ent = ev->GetEntity(1);
+        ev->AddInteger(ent && ent->health <= 0 && ent->deadflag == DEAD_NO ? 1 : 0);
+        return;
+    }
+    if (!Q_stricmp(name, "isvector")) {
+        ev->AddInteger(ev->GetValue(1).GetType() == VARIABLE_VECTOR ? 1 : 0);
+        return;
+    }
+    if (!Q_stricmp(name, "terrain_height")) {
+        Vector start(ev->GetFloat(2), ev->GetFloat(3), 10000.0f);
+        Vector end(ev->GetFloat(2), ev->GetFloat(3), -10000.0f);
+        trace_t trace = G_Trace(start, vec_zero, vec_zero, end, NULL, MASK_SOLID, false, "PA terrain_height");
+        ev->AddFloat(trace.endpos[2]);
+        return;
+    }
+    if (!Q_stricmp(name, "make_loc_text")) {
+        ev->AddString(gi.LV_ConvertString(ev->GetString(1)));
+        return;
+    }
+    if (!Q_stricmp(name, "getobjectivecount") || !Q_stricmp(name, "getobjectivecountcompleted")) {
+        Com_sprintf(buf, sizeof(buf), "pa_objectivecount_%d", ev->GetInteger(1));
+        // setobjectivecount stored "total hero"; type 2 = hero count
+        const char *stored = gi.Cvar_Get(buf, "0 0", 0)->string;
+        int total = 0, hero = 0;
+        sscanf(stored, "%d %d", &total, &hero);
+        ev->AddInteger(ev->GetInteger(2) == 2 ? hero : total);
+        return;
+    }
+    if (!Q_stricmp(name, "hasdiedinmission")) {
+        Com_sprintf(buf, sizeof(buf), "pa_deaths_%d", ev->GetInteger(1));
+        ev->AddInteger(gi.Cvar_Get(buf, "0", 0)->integer);
+        return;
+    }
+    if (!Q_stricmp(name, "cm_getmaterialindex")) {
+        ev->AddInteger(0);
+        return;
+    }
+    if (!Q_stricmp(name, "contains_string")) {
+        ev->AddInteger(strstr(ev->GetString(1).c_str(), ev->GetString(2).c_str()) != NULL ? 1 : 0);
+        return;
+    }
+    if (!Q_stricmp(name, "getnumaxisalive")) {
+        int count = 0;
+        for (int i = 1; i <= SentientList.NumObjects(); i++) {
+            Sentient *sent = SentientList.ObjectAt(i);
+            if (sent && !sent->deadflag && sent->m_Team == TEAM_GERMAN) {
+                count++;
+            }
+        }
+        ev->AddInteger(count);
+        return;
+    }
+    if (!Q_stricmp(name, "getmenuname")) {
+        // Shell hover menu name by index; the hover system
+        // itself is not modelled, empty name keeps the
+        // script compiling and its comparisons inert.
+        ev->AddString("");
+        return;
+    }
+    gi.DPrintf("PA dialect: unhandled thread command %s\n", name);
 }
 
 void ScriptThread::CacheResourceEvent(Event *ev)
@@ -3660,8 +4029,12 @@ void ScriptThread::GetEntByEntnum(Event *ev)
 
     entnum = ev->GetInteger(1);
 
-    if (entnum < 0 || entnum > globals.max_entities) {
-        throw ScriptException("Entity number %d out of scope!\n", entnum);
+    if (entnum < 0 || entnum >= globals.max_entities) {
+        // PA scripts sweep 0..getmaxentnum; an out-of-range
+        // index is NIL, not a server drop (G_GetEntity
+        // ERR_DROPs at entnum == max_entities).
+        ev->AddEntity(NULL);
+        return;
     }
 
     ent = G_GetEntity(entnum);
@@ -4885,6 +5258,48 @@ void ScriptThread::EventSetObjectiveStatus(Event *ev)
         ev->GetFloat(8),
         ev->GetInteger(9)
     );
+}
+
+void ScriptThread::EventClearObjectiveStatus(Event *ev)
+{
+    (void)ev;
+    PA_Invasion_ClearObjectiveStatus();
+}
+
+void ScriptThread::EventSetRadarIcon(Event *ev)
+{
+    PA_Invasion_SetRadarIcon(
+        ev->GetInteger(1),
+        ev->GetInteger(2),
+        ev->GetInteger(3),
+        ev->GetFloat(4),
+        ev->GetFloat(5),
+        ev->GetString(6).c_str()
+    );
+    // Morpheus dialect recording, kept: per-icon cvars for the
+    // cgame radar (pa_radar combined cvar is the Invasion path).
+    {
+        char buf[256];
+        Com_sprintf(buf, sizeof(buf), "pa_radar_icon_%d", ev->GetInteger(1));
+        gi.Cvar_Get(buf, "", 0);
+        gi.cvar_set(
+            buf,
+            va("%d %d %.1f %.1f %s",
+               ev->GetInteger(2), ev->GetInteger(3),
+               ev->GetFloat(4), ev->GetFloat(5),
+               ev->GetString(6).c_str())
+        );
+        gi.Cvar_Get("pa_radar_icons", "0", 0);
+        gi.cvar_set("pa_radar_icons", va("%d", ev->GetInteger(1) + 1));
+    }
+}
+
+void ScriptThread::EventClearRadarIcons(Event *ev)
+{
+    (void)ev;
+    PA_Invasion_ClearRadarIcons();
+    gi.Cvar_Get("pa_radar_icons", "0", 0);
+    gi.cvar_set("pa_radar_icons", "0");
 }
 
 void ScriptThread::EventHavokStub(Event *ev)

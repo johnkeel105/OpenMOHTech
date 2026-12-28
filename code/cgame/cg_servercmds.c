@@ -458,8 +458,10 @@ static void CG_ServerCommand(qboolean modelOnly)
         if (!CG_IsStatementAllowed(cmd)) {
             // Added in OPM
             //  Don't execute filtered commands
+            cgi.Printf("CG: filtered stufftext '%s'\n", cmd);
             return;
         }
+        cgi.Printf("CG: stufftext '%s'\n", cmd);
 
         cgi.Cmd_Stuff(cmd);
         cgi.Cmd_Stuff("\n");

@@ -81,6 +81,12 @@ static Menu                *ui_pConnectingMenu;
    player spectated with no team menu and only Auto Select (via
    Esc) worked. */
 static char ui_pendingSelectMenu[64];
+/* Earliest cls.realtime to push it: load-finish cleanup
+   (ForceMenuOff in cgame/client init) cleared a menu pushed
+   the first active frame, so hold ~2s past queueing. */
+static int ui_pendingSelectAt;
+static void UI_PushMenuTeamSelect_f(void);
+static void UI_PushMenuWeaponSelect_f(void);
 
 static_media_t ui_static_materials;
 cvar_t        *cl_greenfps;
@@ -1766,7 +1772,11 @@ void UI_ClearBackground(void)
     // black-screen logo (John, 2026-12-20). AA data keeps the
     // splash below.
     bool paSplash = false;
-    if (Com_PADataMounted()) {
+    // While a loading menu is up it draws its own backdrop
+    // (loading_default's is this same logo image, scaled to
+    // the menu panel); drawing ours underneath too put a
+    // second, offset logo behind it at widescreen.
+    if (Com_PADataMounted() && !(server_loading && ui_pLoadingMenu)) {
         static UIReggedMaterial *paBg = NULL;
         float                    vs   = uid.vidWidth / 640.0f < uid.vidHeight / 480.0f
                                             ? uid.vidWidth / 640.0f
@@ -2072,18 +2082,24 @@ void UI_Update(void)
 {
     Menu    *currentMenu;
 
-    if (ui_pendingSelectMenu[0] && clc.state == CA_ACTIVE && !server_loading) {
+    if (ui_pendingSelectMenu[0] && clc.state == CA_ACTIVE && !server_loading
+        && cls.realtime >= ui_pendingSelectAt) {
         char pending[64];
         Q_strncpyz(pending, ui_pendingSelectMenu, sizeof(pending));
         ui_pendingSelectMenu[0] = 0;
         if (!UI_PA_IsShellMap()) {
             Com_Printf("UI: pushing pending select menu %s\n", pending);
-            if (!Q_stricmp(pending, "teamselect")
-                || !Q_stricmp(pending, "weaponselect")) {
-                Cbuf_AddText(va("pushmenu_%s\n", pending));
+            if (!Q_stricmp(pending, "teamselect")) {
+                /* Direct call, not Cbuf: a queued wait in the
+                   command buffer would stall the menu. */
+                UI_PushMenuTeamSelect_f();
+            } else if (!Q_stricmp(pending, "weaponselect")) {
+                UI_PushMenuWeaponSelect_f();
             } else {
                 UI_PushMenu(pending);
             }
+        } else {
+            Com_Printf("UI: dropping pending select menu %s on shell map\n", pending);
         }
     }
 
@@ -2229,6 +2245,28 @@ void UI_Update(void)
                     UI_DeactiveFloatingWindows();
                     UI_ForceMenu(ui_sCurrentLoadingMenu);
                     uWinMan.showCursor(false);
+                }
+                if (Com_PADataMounted()) {
+                    // ForceMenu/ShowMenu re-enables every widget,
+                    // resurrecting the START GAME button disabled
+                    // in UI_BeginLoad; retail PA never shows it.
+                    // Re-disable per frame (no-op once hidden).
+                    static int paLoadDbg;
+                    int dc = menuManager.DisableNamedWidgetsAllMenus("continuebutton");
+                    menuManager.DisableNamedWidgetsAllMenus("loadingbar");
+                    menuManager.DisableNamedWidgetsAllMenus("loadingbar_border");
+                    /* loadingflasher is the START GAME sign
+                       (multi_sign_startgame), commented out in
+                       retail loadingbar.txt but our parser
+                       loads it -- that was the drawn button. */
+                    menuManager.DisableNamedWidgetsAllMenus("loadingflasher");
+                    if (paLoadDbg < 5) {
+                        paLoadDbg++;
+                        Com_Printf("UI: PA loading frame disable continue=%d current=%s loadingmenu=%s\n",
+                                   dc,
+                                   currentMenu ? currentMenu->m_name.c_str() : "(none)",
+                                   ui_pLoadingMenu->m_name.c_str());
+                    }
                 }
 
                 if (!developer->integer && UI_ConsoleIsVisible()) {
@@ -2638,6 +2676,10 @@ void UI_Update(void)
             "Satchel Charge",            // 23 dm_satchel_charge_base
             "landmine Allied",           // 24 landmine_allied
             "landmine Axis",             // 25 landmine_axis
+            "corpsman bag",              // 26 corpsman_bag
+            "ammo satchel",              // 27 ammo_satchel
+            "ammo satchel",              // 28 ammo_satchel_axis
+            "binoculars",                // 29 binoculars (hud_ammo_binoculars)
         };
         int paWeapon = cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] - 1;
 
@@ -3080,6 +3122,7 @@ void UI_PushMenu(const char *name)
             if (server_loading || clc.state < CA_ACTIVE) {
                 Q_strncpyz(ui_pendingSelectMenu, name,
                            sizeof(ui_pendingSelectMenu));
+                ui_pendingSelectAt = cls.realtime + 2000;
                 Com_Printf("UI: deferring select menu %s until active\n", name);
                 return;
             }
@@ -3109,8 +3152,19 @@ void UI_PushMenu(const char *name)
         bDiff = strcmp(menu->m_name, name) != 0;
     }
 
+    {
+        // Seed PA select-menu cvars BEFORE PushMenu: ShowMenu
+        // only shows widgets whose enabledcvar already passes
+        // (cg_teamautobalance etc.), so seeding afterwards
+        // left the team/class panel invisible.
+        extern void CL_PA_MP_ApplySelectMenu(const char *name);
+        CL_PA_MP_ApplySelectMenu(name);
+    }
     if (!bDiff || !ui_pLoadingMenu || menu != ui_pLoadingMenu) {
-        menuManager.PushMenu(name);
+        bool pushed = menuManager.PushMenu(name);
+        Menu *cur = menuManager.CurrentMenu();
+        Com_Printf("UI: PushMenu %s pushed=%d current=%s\n", name,
+                   pushed ? 1 : 0, cur ? cur->m_name.c_str() : "(none)");
     }
 
     UI_FocusMenuIfExists();
@@ -3308,6 +3362,11 @@ and defer via ui_pendingSelectMenu until the client is active
 */
 static void UI_PushMenuTeamSelect_f(void)
 {
+    Com_Printf("UI: pushmenu_teamselect cg_gametype=%d g_gametype=%d state=%d loading=%d shellmenu=%d\n",
+               cg_gametype ? cg_gametype->integer : -1,
+               Cvar_VariableIntegerValue("g_gametype"),
+               (int)clc.state, server_loading ? 1 : 0,
+               menuManager.FindMenu("shell_mainmenu") ? 1 : 0);
     Cbuf_AddText("ui_getplayermodel\n");
     if (menuManager.FindMenu("shell_mainmenu")) {
         int gametype = cg_gametype ? cg_gametype->integer : 0;
@@ -3318,6 +3377,7 @@ static void UI_PushMenuTeamSelect_f(void)
             /* Gametype not known yet: resolve when active. */
             Q_strncpyz(ui_pendingSelectMenu, "teamselect",
                        sizeof(ui_pendingSelectMenu));
+            ui_pendingSelectAt = cls.realtime + 2000;
             Com_Printf("UI: deferring teamselect until active\n");
             return;
         }
@@ -5578,6 +5638,31 @@ void UI_ServerLoaded(void)
         return;
     }
 
+    /* PA MP: the server stuffs pushmenu_teamselect at
+       ClientBegin, but that arrives before cgame/client are
+       ready and is dropped (verified: handler never runs,
+       player spectates with no team menu; only Esc/Auto
+       Select worked -- John, 2026-12-20). Queue the select
+       menu client-side at load finish instead; UI_Update
+       pushes it once active. Shell/SP loads skip. */
+    if (Com_PADataMounted() && !ui_pendingSelectMenu[0]
+        && menuManager.FindMenu("shell_mainmenu")) {
+        int gametype = cg_gametype ? cg_gametype->integer : 0;
+        const char *base = COM_SkipPath(server_mapname);
+
+        if (!gametype) {
+            gametype = Cvar_VariableIntegerValue("g_gametype");
+        }
+        if (gametype != GT_SINGLE_PLAYER
+            && Q_stricmpn(base, "shell_", 6) != 0) {
+            Q_strncpyz(ui_pendingSelectMenu, "teamselect",
+                       sizeof(ui_pendingSelectMenu));
+            ui_pendingSelectAt = cls.realtime + 2000;
+            Com_Printf("UI: PA MP load finished, team select queued (gametype %d map %s)\n",
+                       gametype, server_mapname);
+        }
+    }
+
     UI_EndLoad();
     pMaxClients = Cvar_Get("sv_maxclients", "1", 0);
 
@@ -7704,40 +7789,25 @@ void UI_BeginLoad(const char *pszMapName)
 
         ui_pLoadingMenu->PassEventToWidget("continuebutton", new Event(EV_Widget_Disable));
 
-        if (Com_PADataMounted() && ui_pLoadingMenu->GetContainerWidget()) {
-            // Menu::PassEventToWidget only searches the menu's
-            // top-level item list (the container), so the
-            // loadingbar.txt widgets -- children of that
-            // container -- never received the disable above and
+        if (Com_PADataMounted()) {
             // START GAME sat on every PA MP load screen for the
-            // whole load (John, 2026-12-20). Retail PA never
-            // enables continuebutton; disable it (and the load
-            // bar, off in code since v.12) through the recursive
-            // widget pass. AA/SH/BT paths are untouched.
-            UIWidget *container = ui_pLoadingMenu->GetContainerWidget();
-            int       i;
+            // whole load (John, 2026-12-20): retail PA never
+            // enables continuebutton. Neither pass could hide
+            // it -- Menu::PassEventToWidget only reaches
+            // top-level items, and the container recursion
+            // (GetContainerWidget = itemlist[1] only, and
+            // UIWidget::PassEventToWidget stops at disabled
+            // ancestors) missed the postinclude loadingbar.txt
+            // widgets entirely (verified hit=0, button drawn).
+            // Disable by name over the whole menu tree instead.
+            // AA/SH/BT paths are untouched.
+            int cont = ui_pLoadingMenu->DisableNamedWidgets("continuebutton");
+            int bar  = ui_pLoadingMenu->DisableNamedWidgets("loadingbar");
+            int bord = ui_pLoadingMenu->DisableNamedWidgets("loadingbar_border");
+            ui_pLoadingMenu->DisableNamedWidgets("loadingflasher");
 
-            // PassEventToWidget stops at the first match and a
-            // disabled widget no longer matches, so repeat to
-            // catch duplicate-named widgets from postincludes.
-            for (i = 0; i < 8; i++) {
-                bool hit = container->PassEventToWidget("continuebutton", new Event(EV_Widget_Disable));
-
-                Com_Printf("UI: PA loading continuebutton disable pass %d hit=%d\n", i, hit ? 1 : 0);
-                if (!hit) {
-                    break;
-                }
-            }
-            for (i = 0; i < 8; i++) {
-                if (!container->PassEventToWidget("loadingbar", new Event(EV_Widget_Disable))) {
-                    break;
-                }
-            }
-            for (i = 0; i < 8; i++) {
-                if (!container->PassEventToWidget("loadingbar_border", new Event(EV_Widget_Disable))) {
-                    break;
-                }
-            }
+            Com_Printf("UI: PA loading menu %s disabled continuebutton=%d loadingbar=%d border=%d\n",
+                       ui_sCurrentLoadingMenu.c_str(), cont, bar, bord);
         }
 
         loadName = "maps/";

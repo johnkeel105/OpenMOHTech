@@ -1575,7 +1575,385 @@ Event EV_PA_DisconnectPathsHavok("disconnect_paths_havok", EV_DEFAULT, NULL, NUL
 Event EV_PA_GoRagdoll("goragdoll", EV_DEFAULT, NULL, NULL, "PA: ragdoll death falls back to death animation", EV_NORMAL);
 Event EV_PA_ForceRagdollDeath("forceragdolldeath", EV_DEFAULT, NULL, NULL, "PA: ragdoll death falls back to death animation", EV_NORMAL);
 
+/* Pacific Assault Morpheus dialect, entity scope (census
+   2026-12-28): retail shell/MP/global scripts call these on
+   $player/$world/props; one unknown command fails the whole
+   script's compile.  Semantics from script usage; effects we
+   cannot reproduce yet (timed postfx/FOV blends, vehicle/turret
+   internals, aid dialog) are recorded on the entity + logged
+   under developer.  PA-only names, AA/SH/BT never call them. */
+Event EV_PA_GlobalPosteffect("global_posteffect", EV_DEFAULT, "i", "mode", "PA: global postfx mode", EV_NORMAL);
+Event EV_PA_PostfxBlend("postfx_blend", EV_DEFAULT, "ifffI", "mode from to time param", "PA: blend a postfx parameter", EV_NORMAL);
+Event EV_PA_PostfxBlendToDefault("postfx_blend_to_default", EV_DEFAULT, "if", "mode time", "PA: blend postfx back to default", EV_NORMAL);
+Event EV_PA_SetViewConstraint("setviewconstraint", EV_DEFAULT, "sf", "constraint value", "PA: view pitch/yaw constraint", EV_NORMAL);
+Event EV_PA_SmoothFlyToPosition("smoothflytoposition", EV_DEFAULT, "vS", "origin angles", "PA: smooth camera fly to a position", EV_NORMAL);
+Event EV_PA_SmoothFlyToEntity("smoothflytoentity", EV_DEFAULT, "eE", "ent lookat", "PA: smooth camera fly to an entity", EV_NORMAL);
+Event EV_PA_PlayTrack("playtrack", EV_DEFAULT, "s", "track", "PA: play an animation track", EV_NORMAL);
+Event EV_PA_PauseDrive("pausedrive", EV_DEFAULT, "i", "pause", "PA: pause vehicle driving", EV_NORMAL);
+Event EV_PA_SetTutorial("settutorial", EV_DEFAULT, "sI", "tutorial duration", "PA: tutorial prompt for this entity", EV_NORMAL);
+Event EV_PA_AltModel("altmodel", EV_DEFAULT, "s", "variant", "PA: switch to alternate model variant", EV_NORMAL);
+Event EV_PA_AltModelId("altmodel_id", EV_DEFAULT, "i", "id", "PA: alternate model by id", EV_NORMAL);
+Event EV_PA_InternalAmmo("internalammo", EV_DEFAULT, "iiII", "ammo clips max count", "PA: turret internal ammunition", EV_NORMAL);
+Event EV_PA_PlayClientSound("playclientsound", EV_DEFAULT, "s", "sound", "PA: play a sound on the client", EV_NORMAL);
+Event EV_PA_AddWaitTill("addwaittill", EV_DEFAULT, "s", "name", "PA: register a custom waittill", EV_NORMAL);
+Event EV_PA_InvokeWaitTill("invokewaittill", EV_DEFAULT, "s", "name", "PA: fire a custom waittill", EV_NORMAL);
+Event EV_PA_SetMedicCallBool("set_medic_call_bool", EV_DEFAULT, "i", "value", "PA: medic-call state", EV_NORMAL);
+Event EV_PA_VergeOfDeath("vergeofdeath", EV_DEFAULT, "s", "state", "PA: verge-of-death state (kill_heartbeat/die)", EV_NORMAL);
+Event EV_PA_LerpAdjustFov("lerpadjustfov", EV_DEFAULT, "ff", "fov time", "PA: lerp FOV (shellshock)", EV_NORMAL);
+Event EV_PA_AimSmoothAdjustFov("aimsmoothadjustfov", EV_DEFAULT, "ff", "fov time", "PA: smooth FOV adjust", EV_NORMAL);
+Event EV_PA_BeginShellshock("begin_shellshock", EV_DEFAULT, NULL, NULL, "PA: begin shellshock", EV_NORMAL);
+Event EV_PA_EndShellshock("end_shellshock", EV_DEFAULT, NULL, NULL, "PA: end shellshock", EV_NORMAL);
+Event EV_PA_LowpassFrequencyTarget("lowpass_frequency_target", EV_DEFAULT, "ff", "target time", "PA: audio lowpass target", EV_NORMAL);
+Event EV_PA_AmbientVolumeTarget("ambient_volume_target", EV_DEFAULT, "ff", "target time", "PA: ambient volume target", EV_NORMAL);
+Event EV_PA_TurnAttenuation("turn_attenuation", EV_DEFAULT, "f", "value", "PA: turn attenuation (shellshock)", EV_NORMAL);
+Event EV_PA_GroupSpeed("group_speed", EV_DEFAULT, "f", "speed", "PA: flock group speed", EV_NORMAL);
+Event EV_PA_GroupHeight("group_height", EV_DEFAULT, "f", "height", "PA: flock group height", EV_NORMAL);
+Event EV_PA_TurnInitSpeed("turn_init_speed", EV_DEFAULT, "f", "speed", "PA: flock turn initial speed", EV_NORMAL);
+Event EV_PA_TurnFinalSpeed("turn_final_speed", EV_DEFAULT, "f", "speed", "PA: flock turn final speed", EV_NORMAL);
+Event EV_PA_FollowRatio("follow_ratio", EV_DEFAULT, "f", "ratio", "PA: flock follow ratio", EV_NORMAL);
+Event EV_PA_DetachGunner("detachgunnerfromturretslot", EV_DEFAULT, "iv", "slot origin", "PA: detach gunner from a turret slot", EV_NORMAL);
+Event EV_PA_AidGenericRandom("aid_generic_random", EV_DEFAULT, "is", "priority category", "PA: aid dialog, generic random", EV_NORMAL);
+Event EV_PA_AidVodDone("aid_voddone", EV_DEFAULT, "i", "priority", "PA: aid dialog, verge-of-death done", EV_NORMAL);
+Event EV_PA_KnockbackEffect("knockback_effect", EV_DEFAULT, "s", "effect", "PA: knockback effect", EV_NORMAL);
+Event EV_PA_PlayInEngineMovie("playinenginemovie", EV_DEFAULT, NULL, NULL, "PA: in-engine movie start", EV_NORMAL);
+Event EV_PA_StopInEngineMovie("stopinenginemovie", EV_DEFAULT, NULL, NULL, "PA: in-engine movie stop", EV_NORMAL);
+Event EV_PA_SetCarryoverData("setcarryoverdata", EV_DEFAULT, NULL, NULL, "PA: squad carryover data", EV_NORMAL);
+Event EV_PA_SquadDestination("squad_destination", EV_DEFAULT, "s", "destination", "PA: squad destination", EV_NORMAL);
+Event EV_PA_SquadUseMorale("squad_usemorale", EV_DEFAULT, "i", "use", "PA: squad morale toggle", EV_NORMAL);
+extern Event EV_PA_UseWeaponSlot; // thread scope, scriptthread.cpp
+Event EV_PA_GetAlias("getalias", EV_DEFAULT, "sSSSS", "category args", "PA: model animation alias", EV_RETURN);
+Event EV_PA_MaxGiveableAmmo("maxgiveableammo", EV_DEFAULT, "s", "type", "PA: max giveable ammo of a type", EV_RETURN);
+Event EV_PA_CompareUseSlot("compareuseslot", EV_DEFAULT, "s", "slot", "PA: compare current use slot", EV_RETURN);
+Event EV_PA_CalcSatchelToss("calcsatcheltoss", EV_DEFAULT, "vi", "destination flag", "PA: satchel toss script or empty", EV_RETURN);
+Event EV_PA_QueryTurretSlotGunner("queryturretslotgunner", EV_DEFAULT, "i", "slot", "PA: gunner in a turret slot", EV_RETURN);
+Event EV_PA_FriendlyInLineOfFire("friendlyinlineoffire", EV_DEFAULT, "e", "target", "PA: friendly between self and target", EV_RETURN);
+Event EV_PA_HideJoint("hidejoint", EV_DEFAULT, "s", "joint", "PA: hide a model joint", EV_NORMAL);
+Event EV_PA_CameraIdle("cameraidle", EV_DEFAULT, NULL, NULL, "PA: shell camera idle sway (renderer-side)", EV_NORMAL);
+Event EV_PA_VisibleTeamOnly("visibleteamonly", EV_DEFAULT, "i", "team", "PA: visible to one team only", EV_NORMAL);
+Event EV_PA_SniperWobble("sniperwobble", EV_DEFAULT, "fffff", "params", "PA: sniper scope wobble", EV_NORMAL);
+Event EV_PA_SidearmInternal("sidearm_internal", EV_DEFAULT, "ss", "model name", "PA: internal sidearm", EV_NORMAL);
+Event EV_PA_SetUsableScriptOnly("setusablescriptonly", EV_DEFAULT, "i", "value", "PA: usable only from script", EV_NORMAL);
+Event EV_PA_ScriptFinish("scriptfinish", EV_DEFAULT, "s", "thread", "PA: shutdown thread for this entity", EV_NORMAL);
+Event EV_PA_PostTutorial("posttutorial", EV_DEFAULT, "s", "tutorial", "PA: post a tutorial prompt", EV_NORMAL);
+Event EV_PA_Physics("physics", EV_DEFAULT, "s", "onoff", "PA: physics on/off", EV_NORMAL);
+Event EV_PA_OrderCoverFire("order_coverfire", EV_DEFAULT, "f", "duration", "PA: order cover fire", EV_NORMAL);
+Event EV_PA_OrderCharge("order_charge", EV_DEFAULT, NULL, NULL, "PA: order charge", EV_NORMAL);
+Event EV_PA_MaxYawRate("maxyawrate", EV_DEFAULT, "f", "rate", "PA: max yaw rate", EV_NORMAL);
+Event EV_PA_MaxRollRate("maxrollrate", EV_DEFAULT, "f", "rate", "PA: max roll rate", EV_NORMAL);
+Event EV_PA_MakeGetHelpTrigger("makegethelptrigger", EV_DEFAULT, NULL, NULL, "PA: make a get-help trigger", EV_NORMAL);
+Event EV_PA_LeadTarget("leadtarget", EV_DEFAULT, "i", "value", "PA: lead the target when firing", EV_NORMAL);
+Event EV_PA_Home("home", EV_DEFAULT, "v", "origin", "PA: home position (planes)", EV_NORMAL);
+Event EV_PA_GroupJoin("group_join", EV_DEFAULT, "i", "group", "PA: join a flock group", EV_NORMAL);
+Event EV_PA_GroupDisband("group_disband", EV_DEFAULT, NULL, NULL, "PA: disband flock group", EV_NORMAL);
+Event EV_PA_FollowStop("followstop", EV_DEFAULT, NULL, NULL, "PA: stop following", EV_NORMAL);
+Event EV_PA_AnimStop("animstop", EV_DEFAULT, NULL, NULL, "PA: stop animation", EV_NORMAL);
+Event EV_PA_Ambush("ambush", EV_DEFAULT, NULL, NULL, "PA: ambush behaviour", EV_NORMAL);
+Event EV_PA_AttackChatter("attackchatter", EV_DEFAULT, NULL, NULL, "PA: attack chatter dialog", EV_NORMAL);
+Event EV_PA_AnimEvent("animevent", EV_DEFAULT, NULL, NULL, "PA: fire animevent waittill", EV_NORMAL);
+Event EV_PA_Fragile("fragile", EV_DEFAULT, "f", "value", "PA: fragile state", EV_NORMAL);
+Event EV_PA_CustomHit("customhit", EV_DEFAULT, "s", "anim", "PA: custom hit animation", EV_NORMAL);
+Event EV_PA_UseSlot("useslot", EV_DEFAULT, "s", "slot", "PA: set current use slot", EV_NORMAL);
+Event EV_PA_AidCombat("aid_combat", EV_DEFAULT, "is", "priority team", "PA: aid dialog combat", EV_NORMAL);
+Event EV_PA_AidBanzai("aid_banzai", EV_DEFAULT, "isi", "priority team flag", "PA: aid dialog banzai", EV_NORMAL);
+Event EV_PA_AidSquadmateDown("aid_squadmatedown", EV_DEFAULT, "iS", "priority arg", "PA: aid dialog squadmate down", EV_NORMAL);
+Event EV_PA_AidSight("aid_sight", EV_DEFAULT, "iS", "priority arg", "PA: aid dialog sight", EV_NORMAL);
+Event EV_PA_AidReload("aid_reload", EV_DEFAULT, "iS", "priority arg", "PA: aid dialog reload", EV_NORMAL);
+Event EV_PA_AidGrenRequest("aid_grenrequest", EV_DEFAULT, "iS", "priority arg", "PA: aid dialog grenade request", EV_NORMAL);
+
+Event EV_PA_RemoveUseSlot("removeuseslot", EV_DEFAULT, "s", "slot", "PA: remove use slot", EV_NORMAL);
+Event EV_PA_Overheat("overheat", EV_DEFAULT, "fff", "heat cool jam", "PA: turret overheat rates", EV_NORMAL);
+Event EV_PA_MaxPitchRate("maxpitchrate", EV_DEFAULT, "f", "rate", "PA: max pitch rate", EV_NORMAL);
+Event EV_PA_GroupLead("group_lead", EV_DEFAULT, "i", "group", "PA: flock group leader", EV_NORMAL);
+Event EV_PA_StartSounds("startsounds", EV_DEFAULT, "i", "play", "PA: vehicle start sounds", EV_NORMAL);
+Event EV_PA_SquadName("squad_name", EV_DEFAULT, "s", "name", "PA: squad name", EV_NORMAL);
+Event EV_PA_SetNewTarget("setnewtarget", EV_DEFAULT, "e", "target", "PA: set new target", EV_NORMAL);
+Event EV_PA_RunAndShoot("runandshoot", EV_DEFAULT, "e", "target", "PA: run and shoot", EV_NORMAL);
+Event EV_PA_RemoveTutorial("removetutorial", EV_DEFAULT, NULL, NULL, "PA: remove tutorial prompt", EV_NORMAL);
+Event EV_PA_RemovePeople("removepeople", EV_DEFAULT, NULL, NULL, "PA: remove people from vehicle", EV_NORMAL);
+Event EV_PA_OrderCancel("order_cancel", EV_DEFAULT, NULL, NULL, "PA: cancel order", EV_NORMAL);
+Event EV_PA_OrderAdvance("order_advance", EV_DEFAULT, NULL, NULL, "PA: order advance", EV_NORMAL);
+Event EV_PA_InternalAmmoReplace("internalammoreplace", EV_DEFAULT, "ffff", "ammo size max health", "PA: replace turret internal ammo", EV_NORMAL);
+Event EV_PA_IdleCover("idlecover", EV_DEFAULT, "I", "flag", "PA: idle cover behaviour", EV_NORMAL);
+Event EV_PA_HoverIcon("hovericon", EV_DEFAULT, "s", "icon", "PA: hover icon", EV_NORMAL);
+Event EV_PA_ExitMg("exitmg", EV_DEFAULT, NULL, NULL, "PA: exit mounted machine gun", EV_NORMAL);
+Event EV_PA_DropBackpack("dropbackpack", EV_DEFAULT, NULL, NULL, "PA: drop backpack", EV_NORMAL);
+Event EV_PA_DisableDrawOnRadar("disable_draw_on_radar", EV_DEFAULT, NULL, NULL, "PA: hide from radar", EV_NORMAL);
+Event EV_PA_CombatAdvance("combat_advance", EV_DEFAULT, NULL, NULL, "PA: combat advance", EV_NORMAL);
+Event EV_PA_Attack("attack", EV_DEFAULT, "e", "target", "PA: attack target (planes)", EV_NORMAL);
+Event EV_PA_SetLocomotionBlend("setlocomotionblend", EV_DEFAULT, "ffS", "cos sin mode", "PA: locomotion blend", EV_NORMAL);
+Event EV_PA_SetMaxTurnSpeed("setmaxturnspeed", EV_DEFAULT, "s", "rates", "PA: max turn speeds", EV_NORMAL);
+Event EV_PA_AimAnimationLimits("aimanimationlimits", EV_DEFAULT, "fffFF", "limits", "PA: aim animation limits", EV_NORMAL);
+Event EV_PA_AidTkcvr("aid_tkcvr", EV_DEFAULT, "i", "priority", "PA: aid dialog take cover", EV_NORMAL);
+Event EV_PA_AidHldsprd("aid_hldsprd", EV_DEFAULT, "iS", "priority arg", "PA: aid dialog hold spread", EV_NORMAL);
+Event EV_PA_AidHits("aid_hits", EV_DEFAULT, "iS", "priority arg", "PA: aid dialog hits", EV_NORMAL);
+Event EV_PA_QueryViewConstraint("queryviewconstraint", EV_DEFAULT, "s", "constraint", "PA: query view constraint", EV_RETURN);
+Event EV_PA_CheckLandMines("checklandmines", EV_DEFAULT, "fffff", "params", "PA: spot landmines", EV_RETURN);
+
+Event EV_PA_EnableDrawOnRadar("enable_draw_on_radar", EV_DEFAULT, NULL, NULL, "PA: draw on radar", EV_NORMAL);
+Event EV_PA_TypeSquad("type_squad", EV_DEFAULT, "s", "type", "PA: squad type", EV_NORMAL);
+Event EV_PA_TurnSpeed("turn_speed", EV_DEFAULT, "f", "speed", "PA: turn speed", EV_NORMAL);
+Event EV_PA_StartType("starttype", EV_DEFAULT, "i", "type", "PA: spawn start type", EV_NORMAL);
+Event EV_PA_ShouldHaveReloader("shouldhavereloader", EV_DEFAULT, "I", "flag", "PA: turret reloader", EV_NORMAL);
+Event EV_PA_SetMaxRollAngle("setmaxrollangle", EV_DEFAULT, "f", "angle", "PA: max roll angle", EV_NORMAL);
+Event EV_PA_SetEnemy("setenemy", EV_DEFAULT, "e", "enemy", "PA: set enemy", EV_NORMAL);
+Event EV_PA_Retreat("retreat", EV_DEFAULT, NULL, NULL, "PA: retreat behaviour", EV_NORMAL);
+Event EV_PA_PlayerUse("playeruse", EV_DEFAULT, "e", "player", "PA: player uses vehicle", EV_NORMAL);
+Event EV_PA_Morale("morale", EV_DEFAULT, "f", "value", "PA: morale value", EV_NORMAL);
+Event EV_PA_MaxRollAngle("maxrollangle", EV_DEFAULT, "f", "angle", "PA: max roll angle", EV_NORMAL);
+Event EV_PA_IncrementStat("incrementstat", EV_DEFAULT, "s", "stat", "PA: increment a player stat", EV_NORMAL);
+Event EV_PA_GroupDestination("group_destination", EV_DEFAULT, "iv", "group destination", "PA: flock group destination", EV_NORMAL);
+Event EV_PA_Evade("evade", EV_DEFAULT, "e", "threat", "PA: evade (planes)", EV_NORMAL);
+Event EV_PA_AssistAim("assistaim", EV_DEFAULT, "i", "enable", "PA: aim assist", EV_NORMAL);
+Event EV_PA_Autopilot("autopilot", EV_DEFAULT, "s", "path", "PA: vehicle autopilot", EV_NORMAL);
+Event EV_PA_NodeProximityDist("node_proximity_dist", EV_DEFAULT, "f", "distance", "PA: path node proximity", EV_NORMAL);
+Event EV_PA_AidDeath("aid_death", EV_DEFAULT, "iS", "priority arg", "PA: aid dialog death", EV_NORMAL);
+Event EV_PA_EnemyNearby("enemy_nearby", EV_DEFAULT, "f", "radius", "PA: enemy within radius", EV_RETURN);
+
+Event EV_PA_PlayerZoom("playerzoom", EV_DEFAULT, NULL, NULL, "PA: player zoom", EV_NORMAL);
+Event EV_PA_ArtificialTerrainAltitude("artificial_terrain_altitude", EV_DEFAULT, "f", "altitude", "PA: artificial terrain altitude", EV_NORMAL);
+Event EV_PA_ExpendExplosivePack("expendexplosivepack", EV_DEFAULT, NULL, NULL, "PA: expend explosive pack", EV_NORMAL);
+Event EV_PA_SetParkingBrake("setparkingbrake", EV_DEFAULT, "i", "brake", "PA: vehicle parking brake", EV_NORMAL);
+Event EV_PA_TypeSquadActive("type_squadactive", EV_DEFAULT, "s", "type", "PA: active squad type", EV_NORMAL);
+Event EV_PA_Acceleration("acceleration", EV_DEFAULT, "f", "value", "PA: acceleration", EV_NORMAL);
+Event EV_PA_Personality("personality", EV_DEFAULT, "s", "personality", "PA: AI personality", EV_NORMAL);
+Event EV_PA_GroupLeave("group_leave", EV_DEFAULT, "i", "group", "PA: leave flock group", EV_NORMAL);
+Event EV_PA_Allies("allies", EV_DEFAULT, NULL, NULL, "PA: allies team marker", EV_NORMAL);
+Event EV_PA_SquadLeader("squad_leader", EV_DEFAULT, NULL, NULL, "PA: squad leader marker", EV_NORMAL);
+Event EV_PA_ExitVehicle("exitvehicle", EV_DEFAULT, NULL, NULL, "PA: exit vehicle", EV_NORMAL);
+Event EV_PA_NodeProximityDistInner("node_proximity_dist_inner", EV_DEFAULT, "f", "distance", "PA: inner path node proximity", EV_NORMAL);
+Event EV_PA_FinishHim("finishhim", EV_DEFAULT, "e", "target", "PA: finish-him attack", EV_RETURN);
+
+Event EV_PA_UnlockTurrets("unlockturrets", EV_DEFAULT, NULL, NULL, "PA: unlock turrets", EV_NORMAL);
+Event EV_PA_Taxiing("taxiing", EV_DEFAULT, "i", "value", "PA: plane taxiing", EV_NORMAL);
+Event EV_PA_PathLookahead("pathlookahead", EV_DEFAULT, "f", "distance", "PA: path lookahead", EV_NORMAL);
+Event EV_PA_IdleCoverStop("idlecoverstop", EV_DEFAULT, NULL, NULL, "PA: stop idle cover", EV_NORMAL);
+Event EV_PA_Experience("experience", EV_DEFAULT, "f", "value", "PA: AI experience", EV_NORMAL);
+Event EV_PA_EnterVehicle("entervehicle", EV_DEFAULT, "esi", "vehicle class slot", "PA: enter vehicle", EV_NORMAL);
+Event EV_PA_FlyTo("flyto", EV_DEFAULT, "v", "origin", "PA: fly to a position", EV_NORMAL);
+Event EV_PA_ReloadInternalAmmo("reloadinternalammo", EV_DEFAULT, NULL, NULL, "PA: reload turret internal ammo", EV_RETURN);
+Event EV_PA_HealVod("heal_vod", EV_DEFAULT, NULL, NULL, "PA: heal verge-of-death player", EV_RETURN);
+
+Event EV_PA_AllowShooting("allow_shooting", EV_DEFAULT, NULL, NULL, "PA: allow shooting", EV_NORMAL);
+Event EV_PA_Danger("danger", EV_DEFAULT, "fff", "danger duration minsafedist", "PA: danger sense", EV_NORMAL);
+Event EV_PA_Axis("axis", EV_DEFAULT, NULL, NULL, "PA: axis team marker", EV_NORMAL);
+Event EV_PA_MaxPlayerHeals("max_player_heals", EV_DEFAULT, "i", "value", "PA: medic max player heals", EV_NORMAL);
+
+Event EV_PA_TypeDeath("type_death", EV_DEFAULT, "s", "type", "PA: death type", EV_NORMAL);
+Event EV_PA_PatrolAlt("patrolalt", EV_DEFAULT, "f", "altitude", "PA: patrol altitude", EV_NORMAL);
+Event EV_PA_OrderBanzai("order_banzai", EV_DEFAULT, NULL, NULL, "PA: order banzai", EV_NORMAL);
+Event EV_PA_AltLeash("altleash", EV_DEFAULT, "f", "distance", "PA: altitude leash", EV_NORMAL);
+
+Event EV_PA_AggressiveDogfighter("aggressive_dogfighter", EV_DEFAULT, "i", "value", "PA: aggressive dogfighter", EV_NORMAL);
+Event EV_PA_MinimumAlt("minimumalt", EV_DEFAULT, "f", "altitude", "PA: minimum altitude", EV_NORMAL);
+Event EV_PA_GetPrevLevelLifeStatus("getprevlevellifestatus", EV_DEFAULT, NULL, NULL, "PA: previous level life status", EV_RETURN);
+
+Event EV_PA_SquadSlowAdvance("squad_slowadvance", EV_DEFAULT, "v", "destination", "PA: squad slow advance", EV_NORMAL);
+Event EV_PA_SetPrevLevelLifeStatus("setprevlevellifestatus", EV_DEFAULT, "i", "status", "PA: set previous level life status", EV_NORMAL);
+Event EV_PA_AttackAlt("attackalt", EV_DEFAULT, "f", "altitude", "PA: attack altitude", EV_NORMAL);
+
+Event EV_PA_CannonDist2D("cannon_dist_2d", EV_DEFAULT, NULL, NULL, "PA: 2D cannon distance", EV_NORMAL);
+Event EV_PA_IsIdleCover("isidlecover", EV_DEFAULT, "e", "node", "PA: idle cover at node", EV_RETURN);
+
+Event EV_PA_HoldFire("holdfire", EV_DEFAULT, "i", "value", "PA: hold fire", EV_NORMAL);
+Event EV_PA_MedicDisable("medic_disable", EV_DEFAULT, NULL, NULL, "PA: disable medic", EV_NORMAL);
+Event EV_PA_MedicEnable("medic_enable", EV_DEFAULT, NULL, NULL, "PA: enable medic", EV_NORMAL);
+Event EV_PA_SquadMovetypeRun("squad_movetype_run", EV_DEFAULT, NULL, NULL, "PA: squad move type run", EV_NORMAL);
+Event EV_PA_SquadPlayerAdvance("squad_player_advance", EV_DEFAULT, "i", "value", "PA: squad advance with player", EV_NORMAL);
+Event EV_PA_AttackGroundObject("attack_ground_object", EV_DEFAULT, "e", "target", "PA: attack ground object", EV_NORMAL);
+Event EV_PA_BombTarget("bombtarget", EV_DEFAULT, "effff", "target pitches alt", "PA: bomb target run", EV_NORMAL);
+Event EV_PA_CannonDist("cannon_dist", EV_DEFAULT, "f", "distance", "PA: cannon distance", EV_NORMAL);
+Event EV_PA_DyingRoll("dying_roll", EV_DEFAULT, "sei", "rolltype target explode", "PA: dying roll", EV_NORMAL);
+Event EV_PA_FlySplinePath("flysplinepath", EV_DEFAULT, "vfff", "destination speed accel lookahead", "PA: fly spline path", EV_NORMAL);
+Event EV_PA_ForceExplode("force_explode", EV_DEFAULT, NULL, NULL, "PA: force explode", EV_NORMAL);
+Event EV_PA_NoShooting("no_shooting", EV_DEFAULT, NULL, NULL, "PA: no shooting", EV_NORMAL);
+Event EV_PA_SetInWaterSpeed("setinwaterspeed", EV_DEFAULT, "f", "speed", "PA: torpedo in-water speed", EV_NORMAL);
+Event EV_PA_SetTargetPosition("settargetposition", EV_DEFAULT, "v", "position", "PA: target position", EV_NORMAL);
+Event EV_PA_StrafeLength("strafe_length", EV_DEFAULT, "f", "length", "PA: strafe length", EV_NORMAL);
+Event EV_PA_AttachBomb("attachbomb", EV_DEFAULT, "iss", "slot arg model", "PA: attach bomb", EV_RETURN);
+
+Event EV_PA_StrafeAttack("strafeattack", EV_DEFAULT, "s", "type", "PA: strafe attack", EV_NORMAL);
+Event EV_PA_DropBomb("dropbomb", EV_DEFAULT, "f", "delay", "PA: drop bomb", EV_NORMAL);
 CLASS_DECLARATION(SimpleEntity, Entity, NULL) {
+    {&EV_PA_GlobalPosteffect, &Entity::EventPADialect},
+    {&EV_PA_PostfxBlend, &Entity::EventPADialect},
+    {&EV_PA_PostfxBlendToDefault, &Entity::EventPADialect},
+    {&EV_PA_SetViewConstraint, &Entity::EventPADialect},
+    {&EV_PA_SmoothFlyToPosition, &Entity::EventPADialect},
+    {&EV_PA_SmoothFlyToEntity, &Entity::EventPADialect},
+    {&EV_PA_PlayTrack, &Entity::EventPADialect},
+    {&EV_PA_PauseDrive, &Entity::EventPADialect},
+    {&EV_PA_SetTutorial, &Entity::EventPADialect},
+    {&EV_PA_AltModel, &Entity::EventPADialect},
+    {&EV_PA_AltModelId, &Entity::EventPADialect},
+    {&EV_PA_InternalAmmo, &Entity::EventPADialect},
+    {&EV_PA_PlayClientSound, &Entity::EventPADialect},
+    {&EV_PA_AddWaitTill, &Entity::EventPADialect},
+    {&EV_PA_InvokeWaitTill, &Entity::EventPADialect},
+    {&EV_PA_SetMedicCallBool, &Entity::EventPADialect},
+    {&EV_PA_VergeOfDeath, &Entity::EventPADialect},
+    {&EV_PA_LerpAdjustFov, &Entity::EventPADialect},
+    {&EV_PA_AimSmoothAdjustFov, &Entity::EventPADialect},
+    {&EV_PA_BeginShellshock, &Entity::EventPADialect},
+    {&EV_PA_EndShellshock, &Entity::EventPADialect},
+    {&EV_PA_LowpassFrequencyTarget, &Entity::EventPADialect},
+    {&EV_PA_AmbientVolumeTarget, &Entity::EventPADialect},
+    {&EV_PA_TurnAttenuation, &Entity::EventPADialect},
+    {&EV_PA_GroupSpeed, &Entity::EventPADialect},
+    {&EV_PA_GroupHeight, &Entity::EventPADialect},
+    {&EV_PA_TurnInitSpeed, &Entity::EventPADialect},
+    {&EV_PA_TurnFinalSpeed, &Entity::EventPADialect},
+    {&EV_PA_FollowRatio, &Entity::EventPADialect},
+    {&EV_PA_DetachGunner, &Entity::EventPADialect},
+    {&EV_PA_AidGenericRandom, &Entity::EventPADialect},
+    {&EV_PA_AidVodDone, &Entity::EventPADialect},
+    {&EV_PA_KnockbackEffect, &Entity::EventPADialect},
+    {&EV_PA_PlayInEngineMovie, &Entity::EventPADialect},
+    {&EV_PA_StopInEngineMovie, &Entity::EventPADialect},
+    {&EV_PA_SetCarryoverData, &Entity::EventPADialect},
+    {&EV_PA_SquadDestination, &Entity::EventPADialect},
+    {&EV_PA_SquadUseMorale, &Entity::EventPADialect},
+    {&EV_PA_GetAlias, &Entity::EventPADialect},
+    {&EV_PA_MaxGiveableAmmo, &Entity::EventPADialect},
+    {&EV_PA_CompareUseSlot, &Entity::EventPADialect},
+    {&EV_PA_CalcSatchelToss, &Entity::EventPADialect},
+    {&EV_PA_QueryTurretSlotGunner, &Entity::EventPADialect},
+    {&EV_PA_FriendlyInLineOfFire, &Entity::EventPADialect},
+    {&EV_PA_HideJoint, &Entity::EventPADialect},
+    {&EV_PA_CameraIdle, &Entity::EventPADialect},
+    {&EV_PA_VisibleTeamOnly, &Entity::EventPADialect},
+    {&EV_PA_SniperWobble, &Entity::EventPADialect},
+    {&EV_PA_SidearmInternal, &Entity::EventPADialect},
+    {&EV_PA_SetUsableScriptOnly, &Entity::EventPADialect},
+    {&EV_PA_ScriptFinish, &Entity::EventPADialect},
+    {&EV_PA_PostTutorial, &Entity::EventPADialect},
+    {&EV_PA_Physics, &Entity::EventPADialect},
+    {&EV_PA_OrderCoverFire, &Entity::EventPADialect},
+    {&EV_PA_OrderCharge, &Entity::EventPADialect},
+    {&EV_PA_MaxYawRate, &Entity::EventPADialect},
+    {&EV_PA_MaxRollRate, &Entity::EventPADialect},
+    {&EV_PA_MakeGetHelpTrigger, &Entity::EventPADialect},
+    {&EV_PA_LeadTarget, &Entity::EventPADialect},
+    {&EV_PA_Home, &Entity::EventPADialect},
+    {&EV_PA_GroupJoin, &Entity::EventPADialect},
+    {&EV_PA_GroupDisband, &Entity::EventPADialect},
+    {&EV_PA_FollowStop, &Entity::EventPADialect},
+    {&EV_PA_AnimStop, &Entity::EventPADialect},
+    {&EV_PA_Ambush, &Entity::EventPADialect},
+    {&EV_PA_AttackChatter, &Entity::EventPADialect},
+    {&EV_PA_AnimEvent, &Entity::EventPADialect},
+    {&EV_PA_Fragile, &Entity::EventPADialect},
+    {&EV_PA_CustomHit, &Entity::EventPADialect},
+    {&EV_PA_UseSlot, &Entity::EventPADialect},
+    {&EV_PA_AidCombat, &Entity::EventPADialect},
+    {&EV_PA_AidBanzai, &Entity::EventPADialect},
+    {&EV_PA_AidSquadmateDown, &Entity::EventPADialect},
+    {&EV_PA_AidSight, &Entity::EventPADialect},
+    {&EV_PA_AidReload, &Entity::EventPADialect},
+    {&EV_PA_AidGrenRequest, &Entity::EventPADialect},
+    {&EV_PA_UseWeaponSlot, &Entity::EventPADialect},
+    {&EV_PA_RemoveUseSlot, &Entity::EventPADialect},
+    {&EV_PA_Overheat, &Entity::EventPADialect},
+    {&EV_PA_MaxPitchRate, &Entity::EventPADialect},
+    {&EV_PA_GroupLead, &Entity::EventPADialect},
+    {&EV_PA_StartSounds, &Entity::EventPADialect},
+    {&EV_PA_SquadName, &Entity::EventPADialect},
+    {&EV_PA_SetNewTarget, &Entity::EventPADialect},
+    {&EV_PA_RunAndShoot, &Entity::EventPADialect},
+    {&EV_PA_RemoveTutorial, &Entity::EventPADialect},
+    {&EV_PA_RemovePeople, &Entity::EventPADialect},
+    {&EV_PA_OrderCancel, &Entity::EventPADialect},
+    {&EV_PA_OrderAdvance, &Entity::EventPADialect},
+    {&EV_PA_InternalAmmoReplace, &Entity::EventPADialect},
+    {&EV_PA_IdleCover, &Entity::EventPADialect},
+    {&EV_PA_HoverIcon, &Entity::EventPADialect},
+    {&EV_PA_ExitMg, &Entity::EventPADialect},
+    {&EV_PA_DropBackpack, &Entity::EventPADialect},
+    {&EV_PA_DisableDrawOnRadar, &Entity::EventPADialect},
+    {&EV_PA_CombatAdvance, &Entity::EventPADialect},
+    {&EV_PA_Attack, &Entity::EventPADialect},
+    {&EV_PA_SetLocomotionBlend, &Entity::EventPADialect},
+    {&EV_PA_SetMaxTurnSpeed, &Entity::EventPADialect},
+    {&EV_PA_AimAnimationLimits, &Entity::EventPADialect},
+    {&EV_PA_AidTkcvr, &Entity::EventPADialect},
+    {&EV_PA_AidHldsprd, &Entity::EventPADialect},
+    {&EV_PA_AidHits, &Entity::EventPADialect},
+    {&EV_PA_QueryViewConstraint, &Entity::EventPADialect},
+    {&EV_PA_CheckLandMines, &Entity::EventPADialect},
+    {&EV_PA_EnableDrawOnRadar, &Entity::EventPADialect},
+    {&EV_PA_TypeSquad, &Entity::EventPADialect},
+    {&EV_PA_TurnSpeed, &Entity::EventPADialect},
+    {&EV_PA_StartType, &Entity::EventPADialect},
+    {&EV_PA_ShouldHaveReloader, &Entity::EventPADialect},
+    {&EV_PA_SetMaxRollAngle, &Entity::EventPADialect},
+    {&EV_PA_SetEnemy, &Entity::EventPADialect},
+    {&EV_PA_Retreat, &Entity::EventPADialect},
+    {&EV_PA_PlayerUse, &Entity::EventPADialect},
+    {&EV_PA_Morale, &Entity::EventPADialect},
+    {&EV_PA_MaxRollAngle, &Entity::EventPADialect},
+    {&EV_PA_IncrementStat, &Entity::EventPADialect},
+    {&EV_PA_GroupDestination, &Entity::EventPADialect},
+    {&EV_PA_Evade, &Entity::EventPADialect},
+    {&EV_PA_AssistAim, &Entity::EventPADialect},
+    {&EV_PA_Autopilot, &Entity::EventPADialect},
+    {&EV_PA_NodeProximityDist, &Entity::EventPADialect},
+    {&EV_PA_AidDeath, &Entity::EventPADialect},
+    {&EV_PA_EnemyNearby, &Entity::EventPADialect},
+    {&EV_PA_PlayerZoom, &Entity::EventPADialect},
+    {&EV_PA_ArtificialTerrainAltitude, &Entity::EventPADialect},
+    {&EV_PA_ExpendExplosivePack, &Entity::EventPADialect},
+    {&EV_PA_SetParkingBrake, &Entity::EventPADialect},
+    {&EV_PA_TypeSquadActive, &Entity::EventPADialect},
+    {&EV_PA_Acceleration, &Entity::EventPADialect},
+    {&EV_PA_Personality, &Entity::EventPADialect},
+    {&EV_PA_GroupLeave, &Entity::EventPADialect},
+    {&EV_PA_Allies, &Entity::EventPADialect},
+    {&EV_PA_SquadLeader, &Entity::EventPADialect},
+    {&EV_PA_ExitVehicle, &Entity::EventPADialect},
+    {&EV_PA_NodeProximityDistInner, &Entity::EventPADialect},
+    {&EV_PA_FinishHim, &Entity::EventPADialect},
+    {&EV_PA_UnlockTurrets, &Entity::EventPADialect},
+    {&EV_PA_Taxiing, &Entity::EventPADialect},
+    {&EV_PA_PathLookahead, &Entity::EventPADialect},
+    {&EV_PA_IdleCoverStop, &Entity::EventPADialect},
+    {&EV_PA_Experience, &Entity::EventPADialect},
+    {&EV_PA_EnterVehicle, &Entity::EventPADialect},
+    {&EV_PA_FlyTo, &Entity::EventPADialect},
+    {&EV_PA_ReloadInternalAmmo, &Entity::EventPADialect},
+    {&EV_PA_HealVod, &Entity::EventPADialect},
+    {&EV_PA_AllowShooting, &Entity::EventPADialect},
+    {&EV_PA_Danger, &Entity::EventPADialect},
+    {&EV_PA_Axis, &Entity::EventPADialect},
+    {&EV_PA_MaxPlayerHeals, &Entity::EventPADialect},
+    {&EV_PA_TypeDeath, &Entity::EventPADialect},
+    {&EV_PA_PatrolAlt, &Entity::EventPADialect},
+    {&EV_PA_OrderBanzai, &Entity::EventPADialect},
+    {&EV_PA_AltLeash, &Entity::EventPADialect},
+    {&EV_PA_AggressiveDogfighter, &Entity::EventPADialect},
+    {&EV_PA_MinimumAlt, &Entity::EventPADialect},
+    {&EV_PA_GetPrevLevelLifeStatus, &Entity::EventPADialect},
+    {&EV_PA_SquadSlowAdvance, &Entity::EventPADialect},
+    {&EV_PA_SetPrevLevelLifeStatus, &Entity::EventPADialect},
+    {&EV_PA_AttackAlt, &Entity::EventPADialect},
+    {&EV_PA_CannonDist2D, &Entity::EventPADialect},
+    {&EV_PA_IsIdleCover, &Entity::EventPADialect},
+    {&EV_PA_HoldFire, &Entity::EventPADialect},
+    {&EV_PA_MedicDisable, &Entity::EventPADialect},
+    {&EV_PA_MedicEnable, &Entity::EventPADialect},
+    {&EV_PA_SquadMovetypeRun, &Entity::EventPADialect},
+    {&EV_PA_SquadPlayerAdvance, &Entity::EventPADialect},
+    {&EV_PA_AttackGroundObject, &Entity::EventPADialect},
+    {&EV_PA_BombTarget, &Entity::EventPADialect},
+    {&EV_PA_CannonDist, &Entity::EventPADialect},
+    {&EV_PA_DyingRoll, &Entity::EventPADialect},
+    {&EV_PA_FlySplinePath, &Entity::EventPADialect},
+    {&EV_PA_ForceExplode, &Entity::EventPADialect},
+    {&EV_PA_NoShooting, &Entity::EventPADialect},
+    {&EV_PA_SetInWaterSpeed, &Entity::EventPADialect},
+    {&EV_PA_SetTargetPosition, &Entity::EventPADialect},
+    {&EV_PA_StrafeLength, &Entity::EventPADialect},
+    {&EV_PA_AttachBomb, &Entity::EventPADialect},
+    {&EV_PA_StrafeAttack, &Entity::EventPADialect},
+    {&EV_PA_DropBomb, &Entity::EventPADialect},
     {&EV_PA_HavokGameDriven,           &Entity::EventHavokStub           },
     {&EV_PA_HavokPhysicsDriven,        &Entity::EventHavokStub           },
     {&EV_PA_HavokForceAwake,           &Entity::EventHavokStub           },
@@ -5755,6 +6133,243 @@ void Entity::EventConnectPaths(Event *ev)
 void Entity::EventDisconnectPaths(Event *ev)
 {
     DisconnectPaths();
+}
+
+/*
+====================
+Entity::EventPADialect
+
+Pacific Assault Morpheus commands at entity scope (see the event
+definitions above).  Recorded state lives in script variables
+(pa_*) and cvars; effects with no engine counterpart yet are
+logged under developer rather than dropped silently.
+====================
+*/
+void Entity::EventPADialect(Event *ev)
+{
+    const char *name = ev->getName();
+    char        buf[128];
+
+    if (!Q_stricmp(name, "addwaittill")) {
+        AddWaitTill(ev->GetString(1));
+        return;
+    }
+    if (!Q_stricmp(name, "invokewaittill")) {
+        Notify(ev->GetString(1));
+        return;
+    }
+    if (!Q_stricmp(name, "playclientsound")) {
+        // Retail plays it client-local; positional playsound on the
+        // entity is the closest server-side equivalent.
+        Event *sound = new Event(EV_Sound);
+        sound->AddString(ev->GetString(1));
+        ProcessEvent(sound);
+        return;
+    }
+    if (!Q_stricmp(name, "smoothflytoposition")) {
+        // No camera spline yet: arrive at the authored endpoint;
+        // the jeep-trip script waits, then syncs its animated
+        // camera to this origin, so the endpoint is what matters.
+        setOrigin(ev->GetVector(1));
+        if (ev->NumArgs() > 1) {
+            setAngles(Vector(ev->GetString(2)));
+        }
+        gi.DPrintf("PA smoothflytoposition %s -> (%.0f %.0f %.0f) instant\n", targetname.c_str(), origin.x, origin.y, origin.z);
+        return;
+    }
+    if (!Q_stricmp(name, "smoothflytoentity")) {
+        Entity *dest = ev->GetEntity(1);
+        if (dest) {
+            setOrigin(dest->origin);
+        }
+        gi.DPrintf("PA smoothflytoentity %s instant\n", targetname.c_str());
+        return;
+    }
+    if (!Q_stricmp(name, "playtrack")) {
+        Vars()->SetVariable("pa_playtrack", ev->GetString(1));
+        if (inheritsFrom("Animate")) {
+            Event *anim = new Event("anim");
+            anim->AddString(ev->GetString(1));
+            ProcessEvent(anim);
+        } else {
+            gi.DPrintf("PA playtrack %s on non-Animate %s\n", ev->GetString(1).c_str(), getClassname());
+        }
+        return;
+    }
+    if (!Q_stricmp(name, "vergeofdeath")) {
+        Vars()->SetVariable("pa_vod_state", ev->GetString(1));
+        if (!Q_stricmp(ev->GetString(1), "die")) {
+            Event *kill = new Event("kill");
+            ProcessEvent(kill);
+        }
+        return;
+    }
+    if (!Q_stricmp(name, "global_posteffect") || !Q_stricmp(name, "postfx_blend")
+        || !Q_stricmp(name, "postfx_blend_to_default")) {
+        // Mode 7 is the colour-grade/saturation parameter
+        // (global/playershellshock.scr).  No timed blend in the
+        // renderer yet: land on the target value and record it.
+        int mode = ev->GetInteger(1);
+        gi.Cvar_Get("r_postfx_mode", "0", 0);
+        Com_sprintf(buf, sizeof(buf), "%d", mode);
+        gi.cvar_set("r_postfx_mode", buf);
+        if (!Q_stricmp(name, "postfx_blend") && mode == 7) {
+            gi.Cvar_Get("r_cc_sat", "", 0);
+            Com_sprintf(buf, sizeof(buf), "%f", ev->GetFloat(3));
+            gi.cvar_set("r_cc_sat", buf);
+        }
+        if (!Q_stricmp(name, "postfx_blend_to_default")) {
+            gi.Cvar_Get("r_cc_sat", "", 0);
+            gi.cvar_set("r_cc_sat", "1.0000");
+        }
+        gi.DPrintf("PA %s mode %d on %s (target applied, no timed blend)\n", name, mode, targetname.c_str());
+        return;
+    }
+    if (!Q_stricmp(name, "lerpadjustfov") || !Q_stricmp(name, "aimsmoothadjustfov")) {
+        gi.Cvar_Get("pa_fov_target", "0", 0);
+        Com_sprintf(buf, sizeof(buf), "%f", ev->GetFloat(1));
+        gi.cvar_set("pa_fov_target", buf);
+        Vars()->SetVariable("pa_fov_target", ev->GetFloat(1));
+        gi.DPrintf("PA %s %.1f over %.2fs on %s (recorded)\n", name, ev->GetFloat(1), ev->GetFloat(2), targetname.c_str());
+        return;
+    }
+    if (!Q_stricmp(name, "begin_shellshock") || !Q_stricmp(name, "end_shellshock")) {
+        int on = !Q_stricmp(name, "begin_shellshock") ? 1 : 0;
+        gi.Cvar_Get("pa_shellshock", "0", 0);
+        gi.cvar_set("pa_shellshock", on ? "1" : "0");
+        Vars()->SetVariable("pa_shellshock", on);
+        return;
+    }
+    if (!Q_stricmp(name, "useweaponslot")) {
+        gi.Cvar_Get("pa_useweaponslot", "-1", 0);
+        Com_sprintf(buf, sizeof(buf), "%d", ev->GetInteger(1));
+        gi.cvar_set("pa_useweaponslot", buf);
+        gi.DPrintf("PA useweaponslot %d on %s (recorded)\n", ev->GetInteger(1), targetname.c_str());
+        return;
+    }
+    if (!Q_stricmp(name, "animevent")) {
+        Notify("animevent");
+        return;
+    }
+    if (!Q_stricmp(name, "getalias")) {
+        // Model-specific alias resolution lives in the tiki; the
+        // authored fallback is the joined alias path.
+        str alias;
+        for (int i = 1; i <= ev->NumArgs(); i++) {
+            const char *part = ev->GetString(i);
+            if (part && part[0]) {
+                if (alias.length()) {
+                    alias += "_";
+                }
+                alias += part;
+            }
+        }
+        gi.DPrintf("PA getalias on %s -> '%s'\n", targetname.c_str(), alias.c_str());
+        ev->AddString(alias);
+        return;
+    }
+    if (!Q_stricmp(name, "maxgiveableammo")) {
+        // Recipient-need calculation not reproduced; do not block
+        // backpack giving.
+        ev->AddInteger(999);
+        return;
+    }
+    if (!Q_stricmp(name, "compareuseslot")) {
+        ScriptVariable *cur = Vars()->GetVariable("pa_useslot");
+        ev->AddInteger(cur && !Q_stricmp(cur->stringValue().c_str(), ev->GetString(1)) ? 0 : -1);
+        return;
+    }
+    if (!Q_stricmp(name, "calcsatcheltoss")) {
+        ev->AddString("");
+        return;
+    }
+    if (!Q_stricmp(name, "queryturretslotgunner")) {
+        ev->AddInteger(0);
+        return;
+    }
+    if (!Q_stricmp(name, "friendlyinlineoffire")) {
+        ev->AddInteger(0);
+        return;
+    }
+    if (!Q_stricmp(name, "setviewconstraint")) {
+        Com_sprintf(buf, sizeof(buf), "pa_viewconstraint_%s", ev->GetString(1).c_str());
+        Vars()->SetVariable(buf, ev->GetFloat(2));
+        return;
+    }
+    if (!Q_stricmp(name, "queryviewconstraint")) {
+        Com_sprintf(buf, sizeof(buf), "pa_viewconstraint_%s", ev->GetString(1).c_str());
+        ScriptVariable *cur = Vars()->GetVariable(buf);
+        ev->AddFloat(cur ? cur->floatValue() : 0.0f);
+        return;
+    }
+    if (!Q_stricmp(name, "checklandmines")) {
+        ev->AddInteger(0);
+        return;
+    }
+    if (!Q_stricmp(name, "removeuseslot")) {
+        ScriptVariable *cur = Vars()->GetVariable("pa_useslot");
+        if (cur && !Q_stricmp(cur->stringValue().c_str(), ev->GetString(1))) {
+            Vars()->SetVariable("pa_useslot", "");
+        }
+        return;
+    }
+    if (!Q_stricmp(name, "enemy_nearby")) {
+        ev->AddInteger(0);
+        return;
+    }
+    if (!Q_stricmp(name, "incrementstat")) {
+        char cvar[128];
+        Com_sprintf(cvar, sizeof(cvar), "pa_stat_%s", ev->GetString(1).c_str());
+        cvar_t *var = gi.Cvar_Get(cvar, "0", 0);
+        gi.cvar_set(cvar, va("%d", var->integer + 1));
+        return;
+    }
+    if (!Q_stricmp(name, "finishhim")) {
+        ev->AddInteger(0);
+        return;
+    }
+    if (!Q_stricmp(name, "reloadinternalammo") || !Q_stricmp(name, "heal_vod")) {
+        ev->AddInteger(1);
+        return;
+    }
+    if (!Q_stricmp(name, "flyto")) {
+        setOrigin(ev->GetVector(1));
+        return;
+    }
+    if (!Q_stricmp(name, "getprevlevellifestatus")) {
+        ev->AddInteger(1);
+        return;
+    }
+    if (!Q_stricmp(name, "isidlecover")) {
+        ev->AddInteger(0);
+        return;
+    }
+    if (!Q_stricmp(name, "attachbomb")) {
+        ev->AddInteger(0);
+        return;
+    }
+    // Recorded-state commands: keep the authored value on the
+    // entity where scripts/HUD can read it back, log under
+    // developer.  First argument, typed as authored.
+    Com_sprintf(buf, sizeof(buf), "pa_%s", name);
+    if (ev->NumArgs() >= 1) {
+        ScriptVariable& val = ev->GetValue(1);
+        if (val.GetType() == VARIABLE_VECTOR) {
+            Vector v = ev->GetVector(1);
+            Vars()->SetVariable(buf, v);
+        } else if (val.GetType() == VARIABLE_INTEGER) {
+            Vars()->SetVariable(buf, ev->GetInteger(1));
+        } else if (val.GetType() == VARIABLE_FLOAT) {
+            Vars()->SetVariable(buf, ev->GetFloat(1));
+        } else {
+            Vars()->SetVariable(buf, ev->GetString(1));
+        }
+    } else {
+        Vars()->SetVariable(buf, 1);
+    }
+    gi.DPrintf(
+        "PA %s on %s (%s) args %d -- recorded\n", name, targetname.c_str(), getClassname(), ev->NumArgs()
+    );
 }
 
 /*

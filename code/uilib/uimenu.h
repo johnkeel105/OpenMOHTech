@@ -65,6 +65,18 @@ public:
     void      PassEventToWidget(str name, Event *ev);
     void      PassEventToAllWidgets(Event& ev);
     void      CheckRestart(void);
+    // Disable (hide) every widget with this name anywhere in
+    // the menu tree, including postinclude items and children
+    // of disabled ancestors; returns how many matched.
+    // PassEventToWidget only reaches top-level items, and
+    // UIWidget::PassEventToWidget stops at disabled widgets,
+    // so neither could hide PA's loading continuebutton.
+    int       DisableNamedWidgets(const char *name);
+    void      DumpWidgets(void);
+
+private:
+    int       DisableNamedInTree(UIWidget *wid, const char *name);
+    void      DumpInTree(UIWidget *wid, int depth);
 };
 
 class MenuManager : public Listener
@@ -98,6 +110,7 @@ public:
     void  Unlock(Event *ev);
     void  PassEventToWidget(str name, Event *ev);
     void  PassEventToAllWidgets(Event& ev);
+    int   DisableNamedWidgetsAllMenus(const char *name);
     void  ResetCVars(void);
     void  CheckRestart(void);
     bool  ForceMenu(str name);

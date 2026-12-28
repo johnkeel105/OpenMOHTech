@@ -481,6 +481,7 @@ typedef struct {
 
 static consoleCommand_t commands[] = {
     {"useweaponclass",         &CG_UseWeaponClass_f        },
+    {"useweaponslot",          &CG_UseWeaponSlot_f         },
     {"weapnext",               &CG_NextWeapon_f            },
     {"weapprev",               &CG_PrevWeapon_f            },
     {"uselast",                &CG_UseLastWeapon_f         },
@@ -651,6 +652,31 @@ void CG_UseWeaponClass_f(void)
         cg.iWeaponCommand = WEAPON_COMMAND_USE_ITEM4;
     }
 
+    cg.iWeaponCommandSend = 0;
+}
+
+/* Retail PA weapon slots (pak5 ui/bind.scr, default.cfg
+   keys 1-5): 0 sidearm, 1 primary, 2 grenades,
+   3 explosives/class backpack item, 4 binoculars.
+   Mapped onto weapon commands the PA server interprets
+   (item2=primary, item3=class, item4=binoculars);
+   PA-data gated so AA binds keep AA behaviour. */
+void CG_UseWeaponSlot_f(void)
+{
+    int slot;
+
+    if (!CG_PADataMounted()) {
+        return;
+    }
+    slot = atoi(cgi.Argv(1));
+    switch (slot) {
+    case 0: cg.iWeaponCommand = WEAPON_COMMAND_USE_PISTOL; break;
+    case 1: cg.iWeaponCommand = WEAPON_COMMAND_USE_ITEM2; break;
+    case 2: cg.iWeaponCommand = WEAPON_COMMAND_USE_GRENADE; break;
+    case 3: cg.iWeaponCommand = WEAPON_COMMAND_USE_ITEM3; break;
+    case 4: cg.iWeaponCommand = WEAPON_COMMAND_USE_ITEM4; break;
+    default: return;
+    }
     cg.iWeaponCommandSend = 0;
 }
 

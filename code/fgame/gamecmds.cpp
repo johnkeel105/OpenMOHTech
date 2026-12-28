@@ -79,6 +79,7 @@ consolecmd_t G_ConsoleCmds[] = {
     {"pa_obj_status",   PA_ObjStatusCommand,  qtrue},
     {"pa_stance",       G_PAStanceCommand,    qtrue},
     {"pa_obj_complete", PA_ObjCompleteCommand, qfalse},
+    {"pa_obj_sub",      PA_ObjSubCommand,      qfalse},
     {"pa_obj_reset",    PA_ObjResetCommand,   qfalse},
     {"addbotnamed",     G_AddBotNamedCommand, qfalse},
     {"removebot",       G_RemoveBotCommand,   qfalse},

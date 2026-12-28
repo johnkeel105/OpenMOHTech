@@ -486,6 +486,12 @@ Event EV_World_VisDerived
     EV_NORMAL
 );
 
+// Pacific Assault: $world sunflare_size <float> (shell scripts;
+// 0 disables the flare) and $world farplane_distance <float>
+// (Wake script; same setter as farplane).
+Event EV_World_SunFlareSize("sunflare_size", EV_DEFAULT, "f", "size", "PA: sun flare size", EV_NORMAL);
+Event EV_World_FarPlaneDistance("farplane_distance", EV_DEFAULT, "f", "distance", "PA: far plane distance", EV_NORMAL);
+
 WorldPtr world;
 
 CLASS_DECLARATION(Entity, World, "worldspawn") {
@@ -506,6 +512,8 @@ CLASS_DECLARATION(Entity, World, "worldspawn") {
     {&EV_World_SetFarClipOverride,       &World::SetFarClipOverride      },
     {&EV_World_SetFarPlaneColorOverride, &World::SetFarPlaneColorOverride},
     {&EV_World_SetFarPlane2,             &World::SetFarPlane             },
+    {&EV_World_FarPlaneDistance,         &World::SetFarPlane             },
+    {&EV_World_SunFlareSize,             &World::SetSunFlareSize         },
     {&EV_World_GetFarPlaneBias,          &World::GetFarPlaneBias         },
     {&EV_World_SetFarPlaneBias,          &World::SetFarPlaneBias         },
     {&EV_World_SetFarPlaneBias2,         &World::SetFarPlaneBias         },
@@ -571,6 +579,7 @@ World::World()
 
     // set the default farplane parameters
     farplane_distance               = 0;
+    sunflare_size = 0;
     farplane_bias                   = 0.0;
     farplane_color                  = vec_zero;
     farplane_cull                   = qtrue;
@@ -680,6 +689,14 @@ void World::UpdateFog(void)
     }
 
     gi.setConfigstring(CS_FOGINFO, fogInfoString);
+}
+
+void World::SetSunFlareSize(Event *ev)
+{
+    sunflare_size = ev->GetFloat(1);
+    gi.Cvar_Get("r_sunflare_size", "0", 0);
+    gi.cvar_set("r_sunflare_size", va("%f", sunflare_size));
+    gi.DPrintf("PA sunflare_size %.1f\n", sunflare_size);
 }
 
 void World::SetFarClipOverride(Event *ev)

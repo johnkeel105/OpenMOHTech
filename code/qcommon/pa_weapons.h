@@ -11,9 +11,17 @@
    fgame parses their weapon .hag for charge/cook/ammo, the
    referenced models/projectiles/*.hag for speed/fuse/gravity/
    explosionmodel, and that explosion .tik for dm radiusdamage/
-   radius -- again no authored numbers here.  Still excluded:
-   flamethrower, corpsman/ammo satchels, packed mortars/Lewis/
-   Boys, binoculars, psyman.
+   radius -- again no authored numbers here.  Class backpack
+   items are indices 26-28 (corpsman bag / ammo satchels;
+   engineer mines are 24-25, ammotech satchel charge 23).
+   Binoculars (index 29, appended after the class items) are
+   the retail clickitem weapon (models/items/binoculars.hag,
+   aimedfov 30, Default=1 in weapon_mapping.xml): primary
+   click toggles the raised view.  Still excluded:
+   flamethrower (unfinished retail data: no weapon_mapping
+   record, no arms/HUD, placeholder stats), psyman.  Packed Lewis/
+   Boys are CarryableTurret statweapons, not entries here;
+   they run through the map-MG registry in fgame/player.cpp.
 
    Reload timing (2026-12-18) is the exception: the authored
    arms reload-anim durations are not in any .hag text the
@@ -36,6 +44,8 @@
    char at [2]: s/c/p; NULL = equip anim of the class). */
 #ifndef PA_WEAPONS_H
 #define PA_WEAPONS_H
+#include <stdio.h>
+#include <string.h>
 
 enum {
 	PA_TP_RIFLE = 0,
@@ -129,9 +139,46 @@ static const paWeaponEntry_t pa_weapons[] = {
 	  0, 0, 0, 0, 0, 0, PA_RELOAD_FULL, PA_TP_MISC, NULL },
 	{ "landmine_axis.hag", "models/characters/player/arms/satchelCharge/satchelCharge_idle.gr2",
 	  0, 0, 0, 0, 0, 0, PA_RELOAD_FULL, PA_TP_MISC, NULL },
+	/* class backpack items (26-28): corpsman heal (clickitem)
+	   and ammotech ammo-box throw (ammobox); arms poses are
+	   the retail 1stperson corpsman / satchel-charge idles */
+	{ "corpsman_bag.hag", "models/characters/player/1stperson/corpsman/sulpha_heal.gr2",
+	  0, 0, 0, 0, 0, 0, PA_RELOAD_FULL, PA_TP_MISC, NULL },
+	{ "ammo_satchel.hag", "models/characters/player/arms/satchelCharge/satchelCharge_idle.gr2",
+	  0, 0, 0, 0, 0, 0, PA_RELOAD_FULL, PA_TP_MISC, NULL },
+	{ "ammo_satchel_axis.hag", "models/characters/player/arms/satchelCharge/satchelCharge_idle.gr2",
+	  0, 0, 0, 0, 0, 0, PA_RELOAD_FULL, PA_TP_MISC, NULL },
+	/* binoculars (29): hag is a full path (models/items/, not
+	   models/weapons/); see PA_WeaponHagPath below */
+	{ "models/items/binoculars.hag", "models/characters/player/arms/binoculars/binoculars_idle.gr2",
+	  0, 0, 0, 0, 0, 0, PA_RELOAD_FULL, PA_TP_MISC, NULL },
 };
+#define PA_WEAPON_BINOCULARS 29 /* after class items 26-28 */
+/* hag field: bare filename = models/weapons/<hag>; a field
+   containing '/' is already a full path.  out must hold
+   MAX_QPATH; snprintf is used so this header stays usable
+   from both C (renderer) and C++ (fgame). */
+static void PA_WeaponHagPath( int idx, char *out, int outSize )
+{
+	const char *hag = pa_weapons[idx].hag;
+	if ( strchr( hag, '/' ) ) {
+		snprintf( out, outSize, "%s", hag );
+	} else {
+		snprintf( out, outSize, "models/weapons/%s", hag );
+	}
+}
 #define PA_NUM_WEAPONS ((int)(sizeof(pa_weapons) / sizeof(pa_weapons[0])))
 #define PA_DEFAULT_WEAPON 3 /* M1 Garand */
+/* class-item indices (slot 3, "Equip Explosives") */
+enum {
+	PA_WPN_SATCHEL = 23,	/* ammotech explosive satchel */
+	PA_WPN_MINE_ALLIED = 24,
+	PA_WPN_MINE_AXIS = 25,
+	PA_WPN_CORPSMAN_BAG = 26,
+	PA_WPN_AMMO_ALLIED = 27,
+	PA_WPN_AMMO_AXIS = 28,
+	PA_WPN_BINOCULARS = 29	/* slot 4, not a class item */
+};
 
 /* PA player-body skinNum packing (canonical comment in
    fgame/bg_public.h; duplicated here because the renderer

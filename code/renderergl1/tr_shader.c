@@ -4142,16 +4142,50 @@ shader_t *R_PA_CreateMaterialShader( const char *name, image_t *diffuse,
 		unfoggedStages[1].bundle[0].tcGen = TCGEN_LIGHTMAP;
 		unfoggedStages[1].bundle[0].isLightmap = qtrue;
 		unfoggedStages[1].active = qtrue;
-		unfoggedStages[1].rgbGen = CGEN_IDENTITY;
-		unfoggedStages[1].alphaGen = AGEN_IDENTITY;
-		/* LEQUAL, not EQUAL: coplanar authored geometry
-		   (bunker walls/sandbags/decals) z-fought the
-		   lightmap stage at EQUAL; nearer opaque still
-		   wins under LEQUAL. */
-		unfoggedStages[1].stateBits = GLS_SRCBLEND_DST_COLOR |
-			GLS_DSTBLEND_ZERO;
+		if ( !blendMode ) {
+			/* Collapse diffuse+lightmap into ONE
+			   multitexture stage (FinishShader /
+			   CollapseMultitexture): identical
+			   rgbGen/alphaGen and non-blend state
+			   bits are its preconditions.  The old
+			   identity two-pass lightmap stage had
+			   no alpha test and multiplied the
+			   framebuffer over the WHOLE card quad,
+			   so every alpha-test+lightmap material
+			   (weeds, fronds, ropes, overhangs,
+			   bicycle: 34 in the MP census) drew a
+			   see-through tinted square around the
+			   cutout (v.12 boxes).  Collapsed, the
+			   fragment alpha is diffuse alpha and
+			   the cutout discards before lightmap
+			   modulation.  Vertex colour applies
+			   once, as in the two-pass result. */
+			unfoggedStages[1].rgbGen = CGEN_VERTEX;
+			unfoggedStages[1].alphaGen = AGEN_VERTEX;
+			unfoggedStages[1].stateBits =
+				GLS_DEPTHMASK_TRUE |
+				( alphaTest ? GLS_ATEST_GE_80 : 0 ) |
+				( nofog ? GLS_FOG : 0 ) |
+				GLS_SRCBLEND_DST_COLOR |
+				GLS_DSTBLEND_ZERO;
+		} else {
+			/* Blend+lightmap cannot collapse (no
+			   table entry); cutout cards are
+			   converted to alpha-test by the caller
+			   (tr_pa_world), remaining blend is
+			   glass/foam whose quad is the shape. */
+			unfoggedStages[1].rgbGen = CGEN_IDENTITY;
+			unfoggedStages[1].alphaGen = AGEN_IDENTITY;
+			unfoggedStages[1].stateBits =
+				GLS_SRCBLEND_DST_COLOR |
+				GLS_DSTBLEND_ZERO;
+		}
 	}
-	if ( specular > 0.0f ) {
+	if ( specular > 0.0f && !alphaTest && !blendMode ) {
+		/* Env stage is additive over the whole quad with
+		   no diffuse-alpha test: on cutout/blend cards it
+		   would paint a see-through square (same v.12
+		   box family as the lightmap stage). */
 		/* Fresnel reflection of the AUTHORED env stage
 		   (Garand: textures/ocean/sunset_cubemap, mean
 		   118/119/127 -- not white; the white stand-in was

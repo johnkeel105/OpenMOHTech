@@ -30,6 +30,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "navigate.h"
 #include "gravpath.h"
 #include "entity.h"
+#include "playerstart.h"
 #include "dm_manager.h"
 #include "player.h"
 #include "Entities.h"
@@ -655,9 +656,22 @@ Event EV_Level_GetForceTeamObjectiveLocation
     EV_GETTER
 );
 
+// Pacific Assault level-scope dialect: spawn-pool accounting and
+// the HUD map rectangle authored by MP map scripts.
+Event EV_PA_PlayerSpawnCount("playerspawncount", EV_DEFAULT, "sSSS", "args", "PA: count player spawns", EV_RETURN);
+Event EV_PA_SetSpawnPool("setspawnpool", EV_DEFAULT, "ii", "allied axis", "PA: set spawn pool", EV_NORMAL);
+Event EV_PA_PlayerSpawn("playerspawn", EV_DEFAULT, "isSS", "index args", "PA: player spawn by index", EV_RETURN);
+Event EV_PA_GetMaxEntNum("getmaxentnum", EV_DEFAULT, NULL, NULL, "PA: max entity number", EV_GETTER);
+Event EV_PA_HUDMap("hudmap", EV_DEFAULT, "ffffffff", "rect worldrect", "PA: HUD map rectangle", EV_NORMAL);
+
 extern Event EV_Entity_Start;
 
 CLASS_DECLARATION(Listener, Level, NULL) {
+    {&EV_PA_PlayerSpawnCount, &Level::EventPADialect},
+    {&EV_PA_SetSpawnPool, &Level::EventPADialect},
+    {&EV_PA_HUDMap, &Level::EventPADialect},
+    {&EV_PA_PlayerSpawn, &Level::EventPADialect},
+    {&EV_PA_GetMaxEntNum, &Level::EventPADialect},
     {&EV_Level_GetTime,                       &Level::GetTime                      },
     {&EV_Level_GetTotalSecrets,               &Level::GetTotalSecrets              },
     {&EV_Level_GetFoundSecrets,               &Level::GetFoundSecrets              },
@@ -1629,6 +1643,121 @@ void Level::SetMap(const char *themapname)
     gi.cvar_set("mapfilename", m_mapfile.c_str());
 }
 
+void Level::EventPADialect(Event *ev)
+{
+    const char *name = ev->getName();
+    if (!Q_stricmp(name, "setspawnpool")) {
+        gi.Cvar_Get("pa_spawnpool_allied", "0", 0);
+        gi.Cvar_Get("pa_spawnpool_axis", "0", 0);
+        gi.cvar_set("pa_spawnpool_allied", va("%d", ev->GetInteger(1)));
+        gi.cvar_set("pa_spawnpool_axis", va("%d", ev->GetInteger(2)));
+        gi.DPrintf("PA setspawnpool %d %d\n", ev->GetInteger(1), ev->GetInteger(2));
+        return;
+    }
+    if (!Q_stricmp(name, "hudmap")) {
+        gi.Cvar_Get("pa_hudmap", "", 0);
+        gi.cvar_set(
+            "pa_hudmap",
+            va("%.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f",
+               ev->GetFloat(1), ev->GetFloat(2), ev->GetFloat(3), ev->GetFloat(4),
+               ev->GetFloat(5), ev->GetFloat(6), ev->GetFloat(7), ev->GetFloat(8))
+        );
+        return;
+    }
+    if (!Q_stricmp(name, "getmaxentnum")) {
+        // Retail: "highest ent number, used with
+        // getentbyentnum" -- scripts loop i <= getmaxentnum,
+        // so this is the last valid index, not the count.
+        // Returning the count (1024) crashed the Wake/Airfield
+        // havok_disable_wakeup sweep in getentbyentnum(1024).
+        ev->AddInteger(game.maxentities - 1);
+        return;
+    }
+    if (!Q_stricmp(name, "playerspawn")) {
+        // playerspawn index [mp] enabled|disabled [axis|allies]:
+        // the index-th matching spawn, same filter as the count.
+        int want = ev->GetInteger(1);
+        bool wantDisabled = false;
+        const char *team = NULL;
+        for (int i = 2; i <= ev->NumArgs(); i++) {
+            const char *arg = ev->GetString(i);
+            if (!Q_stricmp(arg, "disabled")) {
+                wantDisabled = true;
+            } else if (!Q_stricmp(arg, "axis") || !Q_stricmp(arg, "allies")) {
+                team = arg;
+            }
+        }
+        int seen = 0;
+        for (int i = 0; i < game.maxentities; i++) {
+            Entity *ent = g_entities[i].entity;
+            if (!ent || !ent->isSubclassOf(PlayerStart)) {
+                continue;
+            }
+            if (((PlayerStart *)ent)->m_bForbidSpawns != wantDisabled) {
+                continue;
+            }
+            if (team) {
+                str hay = ent->targetname + " " + ent->getClassname();
+                hay.tolower();
+                bool axis = strstr(hay.c_str(), "axis") != NULL;
+                bool allied = strstr(hay.c_str(), "allied") != NULL
+                              || strstr(hay.c_str(), "allies") != NULL;
+                if (!Q_stricmp(team, "axis") && !axis) {
+                    continue;
+                }
+                if (!Q_stricmp(team, "allies") && !allied) {
+                    continue;
+                }
+            }
+            if (++seen == want) {
+                ev->AddListener(ent);
+                return;
+            }
+        }
+        ev->AddInteger(0);
+        return;
+    }
+    if (!Q_stricmp(name, "playerspawncount")) {
+        // playerspawncount [mp] [deathmatch] enabled|disabled [axis|allies]
+        bool wantDisabled = false;
+        const char *team = NULL;
+        for (int i = 1; i <= ev->NumArgs(); i++) {
+            const char *arg = ev->GetString(i);
+            if (!Q_stricmp(arg, "disabled")) {
+                wantDisabled = true;
+            } else if (!Q_stricmp(arg, "axis") || !Q_stricmp(arg, "allies")) {
+                team = arg;
+            }
+        }
+        int count = 0;
+        for (int i = 0; i < game.maxentities; i++) {
+            Entity *ent = g_entities[i].entity;
+            if (!ent || !ent->isSubclassOf(PlayerStart)) {
+                continue;
+            }
+            bool disabled = ((PlayerStart *)ent)->m_bForbidSpawns;
+            if (disabled != wantDisabled) {
+                continue;
+            }
+            if (team) {
+                str hay = ent->targetname + " " + ent->getClassname();
+                hay.tolower();
+                bool axis = strstr(hay.c_str(), "axis") != NULL;
+                bool allied = strstr(hay.c_str(), "allied") != NULL
+                              || strstr(hay.c_str(), "allies") != NULL;
+                if (!Q_stricmp(team, "axis") && !axis) {
+                    continue;
+                }
+                if (!Q_stricmp(team, "allies") && !allied) {
+                    continue;
+                }
+            }
+            count++;
+        }
+        ev->AddInteger(count);
+        return;
+    }
+}
 void Level::LoadAllScripts(const char *name, const char *extension)
 {
     char **scriptFiles;
@@ -1906,9 +2035,12 @@ void Level::InitVoteOptions()
         return;
     }
 
-    // PA has no AA callvote.cfg vote tree; its vote options are
-    // the retail PA set, not yet modelled.  Skip rather than
-    // leak AA options into a PA server.
+    // PA has no callvote.cfg in its data (verified pak0-10):
+    // the retail PA vote tree is the text-form
+    // ui/dm_voice_commands_voting*.urc menus stuffing
+    // "callvote <cvar> <value>", handled in Player::CallVote.
+    // Skip the AA cfg tree rather than leak AA options into
+    // a PA server; the numeric-option path stays AA-only.
     if (!G_PADataMounted()) {
         m_voteOptions.SetupVoteOptions("callvote.cfg");
     }
@@ -2071,7 +2203,11 @@ void Level::CheckVote(void)
         G_PrintToAllClients(va("%s: %s\n", gi.CL_LV_ConvertString("Vote Failed"), m_voteName.c_str()));
         m_voteTime = 0;
         gi.setConfigstring(CS_VOTE_TIME, "");
-    } else if (m_voteYes > m_numVoters / 2) {
+    } else if (G_PADataMounted()
+                   ? (m_numVoters > 0
+                      && m_voteYes * 100
+                             > gi.Cvar_Get("dm_votemajority", "50", 0)->integer * m_numVoters)
+                   : (m_voteYes > m_numVoters / 2)) {
         // Pass arguments to console
         G_PrintToAllClients(va("%s: %s\n", gi.CL_LV_ConvertString("Vote Passed"), m_voteName.c_str()));
         m_nextVoteTime = level.inttime + 3000;
