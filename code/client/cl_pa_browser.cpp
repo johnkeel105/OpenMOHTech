@@ -82,6 +82,9 @@ struct PABrowserServer {
     int  gameType;
     bool bookmark;
     bool local; // own listen server
+    bool needpass;
+    bool dedicated;
+    bool pure;
     str  source; // LAN / Internet / Bookmark / This server
 };
 
@@ -177,9 +180,31 @@ static bool PA_Browser_Filtered(const PABrowserServer& server)
 {
     int maxPing = Cvar_VariableIntegerValue("ui_max_ping");
 
+    // "Bookmarks" filter set means bookmarks only (it used to
+    // refresh the full list, so the set did nothing).
+    if (!Q_stricmp(Cvar_VariableString("ui_filter_set_name"), "Bookmarks")
+        && !server.bookmark && !server.local) {
+        return true;
+    }
     if (server.bookmark || server.local) {
         return false; // explicit entries always show
     }
+    if (Cvar_VariableIntegerValue("ui_hide_internet")
+        && !Q_stricmp(server.source.c_str(), "Internet")) {
+        return true;
+    }
+    if (Cvar_VariableIntegerValue("ui_hide_locked") && server.needpass) {
+        return true;
+    }
+    if (Cvar_VariableIntegerValue("ui_hide_non_dedicated") && !server.dedicated) {
+        return true;
+    }
+    if (Cvar_VariableIntegerValue("ui_hide_pure") && server.pure) {
+        return true;
+    }
+    // ui_hide_demo/modded/restricted/tracked: servers advertise
+    // no such fields (retail GameSpy rules carried none either),
+    // so those checkboxes remain no-ops rather than hiding all.
     if (Cvar_VariableIntegerValue("ui_hide_empty") && server.clients <= 0) {
         return true;
     }
@@ -234,6 +259,9 @@ static void PA_Browser_Rebuild(void)
         server.gameType   = Cvar_VariableIntegerValue("g_gametype");
         server.bookmark   = false;
         server.local      = true;
+        server.needpass   = *Cvar_VariableString("password") != 0;
+        server.dedicated  = Cvar_VariableIntegerValue("dedicated") != 0;
+        server.pure       = Cvar_VariableIntegerValue("sv_pure") != 0;
         server.source     = "This server";
         g_servers.push_back(server);
     }
@@ -253,7 +281,16 @@ static void PA_Browser_Rebuild(void)
         server.gameType    = info.gameType;
         server.bookmark    = PA_Browser_IsBookmarked(server.address.c_str());
         server.local       = false;
+        server.needpass    = info.needpass;
+        server.dedicated   = info.dedicated;
+        server.pure        = info.pure;
         server.source      = "LAN";
+        // Directed loopback getinfo also answers for our own
+        // listen server, already listed first.
+        if (!g_servers.empty() && g_servers[0].local
+            && !Q_stricmp(g_servers[0].address.c_str(), server.address.c_str())) {
+            continue;
+        }
         if (!PA_Browser_Filtered(server)) {
             g_servers.push_back(server);
         }
@@ -292,6 +329,9 @@ static void PA_Browser_Rebuild(void)
             server.gameType    = internet[j].gameType;
             server.bookmark    = PA_Browser_IsBookmarked(server.address.c_str());
             server.local       = false;
+            server.needpass    = internet[j].needpass;
+            server.dedicated   = internet[j].dedicated;
+            server.pure        = internet[j].pure;
             server.source      = "Internet";
             if (!PA_Browser_Filtered(server)) {
                 g_servers.push_back(server);
@@ -329,6 +369,9 @@ static void PA_Browser_Rebuild(void)
                 server.gameType    = 0;
                 server.bookmark    = true;
                 server.local       = false;
+                server.needpass    = false;
+                server.dedicated   = false;
+                server.pure        = false;
                 server.source      = "Bookmark";
                 g_servers.push_back(server);
             }
@@ -361,6 +404,34 @@ void CL_PA_Browser_Refresh(void)
     PA_Browser_Defaults();
     // LAN broadcast scan; replies land in cls.localServers.
     CL_LocalServers_f();
+    // Directed getinfo to bookmarks + loopback server ports:
+    // broadcast does not reliably loop back to a dedicated
+    // server on this machine, and a bookmarked server off the
+    // LAN (or on a nonstandard port) was never queried at
+    // all -- it listed forever as "Bookmarked server - -".
+    // Replies take the same CL_ServerInfoPacket path while
+    // pingUpdateSource is AS_LOCAL.
+    {
+        const char *message = "\377\377\377\377\x02getinfo xxx";
+        char        buf[1024];
+        char       *tok;
+        int         j;
+
+        for (j = 0; j < NUM_SERVER_PORTS; j++) {
+            netadr_t to;
+            if (NET_StringToAdr(va("127.0.0.1:%d", PORT_SERVER + j), &to, NA_UNSPEC)) {
+                NET_SendPacket(NS_CLIENT, strlen(message), message, to);
+            }
+        }
+        Q_strncpyz(buf, Cvar_VariableString("pa_bookmarks"), sizeof(buf));
+        for (tok = strtok(buf, ";"); tok; tok = strtok(NULL, ";")) {
+            netadr_t to;
+            if (NET_StringToAdr(tok, &to, NA_UNSPEC)) {
+                NET_SendPacket(NS_CLIENT, strlen(message), message, to);
+                NET_SendPacket(NS_CLIENT, strlen(message), message, to);
+            }
+        }
+    }
     // Internet master query (no login); results merge in Rebuild
     // as CL_PA_Master_Poll reports them. Skipped when the filter
     // hides Internet servers or pa_master_enabled is 0.
@@ -438,6 +509,18 @@ static void PA_Browser_JoinSelected(void)
         Com_Printf("pa_browser: join with no server selected\n");
         return;
     }
+    if (server->needpass && !server->local) {
+        const char *pw = Cvar_VariableString("ui_server_password");
+        if (pw && *pw) {
+            Cvar_Set("password", pw);
+        } else if (!*Cvar_VariableString("password")) {
+            PA_Browser_SetStatus(
+                "That server is password-protected: set ui_server_password (Create page 1 field) or password in console, then Play."
+            );
+            Com_Printf("pa_browser: join locked %s with no password set\n", server->address.c_str());
+            return;
+        }
+    }
     Com_Printf(
         "pa_browser: joining %s (%s, %s)\n",
         server->address.c_str(),
@@ -483,7 +566,9 @@ class PABrowserItem : public UIListCtrlItem
     str m_strings[6];
 
 public:
-    explicit PABrowserItem(const PABrowserServer& server)
+    int m_serverIndex; // g_servers index, -1 for info rows
+    PABrowserItem(const PABrowserServer& server, int serverIndex)
+        : m_serverIndex(serverIndex)
     {
         m_strings[0] = server.bookmark && !server.local
             ? str(va("* %s", server.name.c_str()))
@@ -497,6 +582,7 @@ public:
         m_strings[5] = server.address;
     }
     PABrowserItem(const char *a, const char *b)
+        : m_serverIndex(-1)
     {
         m_strings[0] = a;
         m_strings[1] = b;
@@ -605,13 +691,22 @@ public:
 
         DeleteAllItems();
         for (i = 0; i < g_servers.size(); i++) {
-            AddItem(new PABrowserItem(g_servers[i]));
+            AddItem(new PABrowserItem(g_servers[i], (int)i));
         }
+        // Header clicks sort m_itemlist in place, so row number
+        // is NOT g_servers index after a sort. Re-apply the sort
+        // and highlight by stored server index, or Play joined
+        // whichever server happened to sit at that row.
+        SortByLastSortColumn();
         if (g_selected >= 0) {
-            // UIListCtrl has no public setCurrentItem; selection is
-            // driven by clicks/keys, g_selected is the truth for
-            // the info boxes and Play.
-            m_currentItem = g_selected + 1;
+            m_currentItem = 0;
+            for (i = 1; i <= (size_t)getNumItems(); i++) {
+                PABrowserItem *item = static_cast<PABrowserItem *>(GetItem((int)i));
+                if (item && item->m_serverIndex == g_selected) {
+                    m_currentItem = (int)i;
+                    break;
+                }
+            }
         }
         m_seenVersion = g_version;
     }
@@ -629,8 +724,13 @@ public:
     {
         int item = getCurrentItem();
 
-        if (item >= 1 && item <= (int)g_servers.size()) {
-            g_selected = item - 1;
+        if (item >= 1 && item <= getNumItems()) {
+            PABrowserItem *row = static_cast<PABrowserItem *>(GetItem(item));
+            if (!row || row->m_serverIndex < 0
+                || row->m_serverIndex >= (int)g_servers.size()) {
+                return;
+            }
+            g_selected = row->m_serverIndex;
             g_version++;
             Com_Printf(
                 "pa_browser: selected %s (%s)\n",
@@ -753,6 +853,8 @@ public:
             AddItem(new PABrowserItem("Ping", server->ping >= 0 ? va("%d", server->ping) : "-"));
             AddItem(new PABrowserItem("Address", server->address.c_str()));
             AddItem(new PABrowserItem("Source", server->source.c_str()));
+            AddItem(new PABrowserItem("Password", server->needpass ? "Required" : "None"));
+            AddItem(new PABrowserItem("Dedicated", server->dedicated ? "Yes" : "No"));
         }
         m_seenVersion = g_version;
     }

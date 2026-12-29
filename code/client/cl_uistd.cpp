@@ -32,6 +32,17 @@ Event EV_Layout_PlayerStat
     "set playerstat for layout\n"
 );
 // Added in 2.0
+// PA retail HUD: classstat sulfa / classstat morphine on
+// hud_ammo_corpsman bag. fgame mirrors sulfa onto STAT_CLIPAMMO (6)
+// and morphine onto STAT_AMMO (4) while the bag is equipped.
+Event EV_Layout_ClassStat
+(
+    "classstat",
+    EV_DEFAULT,
+    "s",
+    "classstatName",
+    "set PA class consumable stat for layout\n"
+);
 Event EV_Layout_PlayerStatAlpha
 (
     "playerstatalpha",
@@ -212,6 +223,7 @@ Event EV_ClearInvItemReference
 
 CLASS_DECLARATION(UILabel, UIFakkLabel, NULL) {
     {&EV_Layout_PlayerStat,                &UIFakkLabel::LayoutPlayerStat             },
+    {&EV_Layout_ClassStat,                 &UIFakkLabel::LayoutClassStat              },
     {&EV_Layout_PlayerStatAlpha,           &UIFakkLabel::LayoutPlayerStatAlpha        },
     {&EV_Layout_PlayerStatConfigstring,    &UIFakkLabel::LayoutPlayerStatConfigstring },
     {&EV_Layout_MaxPlayerStat,             &UIFakkLabel::LayoutMaxPlayerStat          },
@@ -259,6 +271,16 @@ UIFakkLabel::UIFakkLabel()
 void UIFakkLabel::LayoutPlayerStat(Event *ev)
 {
     m_stat = ev->GetInteger(1);
+}
+
+void UIFakkLabel::LayoutClassStat(Event *ev)
+{
+    const char *name = ev->GetString(1);
+    if (!str::icmp(name, "sulfa") || !str::icmp(name, "sulpha")) {
+        m_stat = 6; // STAT_CLIPAMMO
+    } else if (!str::icmp(name, "morphine")) {
+        m_stat = 4; // STAT_AMMO
+    }
 }
 
 void UIFakkLabel::LayoutPlayerStatAlpha(Event *ev)

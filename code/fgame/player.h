@@ -314,6 +314,10 @@ private:
 #endif
 
 public:
+    int GetButtons(void) const { return buttons; }
+    // pa_obj_drive verification harness drives use through here.
+    void SetButtons(int b) { buttons = b; }
+    int GetMovePosFlags(void) const { return m_iMovePosFlags; }
     MulticastDelegate<void(const str& text)> delegate_stufftext;
     MulticastDelegate<void()>                delegate_spawned;
 

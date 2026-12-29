@@ -198,6 +198,11 @@ private:
     int    m_iPAKills;
     int    m_iPADeaths;
     int    m_iPALastStatsLog;
+    int    m_iPAMgMountTime; // when bot mounted a map MG (ms)
+    int    m_iPAMgSeekTime;  // next MG seek-order throttle (ms)
+    int    m_iPAMgCooldown;  // no MG seek/mount until (ms)
+    bool   m_bPADeadRolled;  // was incapacitated; tap-out death needs re-roll
+    int    m_iPAObjLog;      // last objective-arrival log (ms)
 
     Vector            m_vLastCuriousPos;
     Vector            m_vNewCuriousPos;

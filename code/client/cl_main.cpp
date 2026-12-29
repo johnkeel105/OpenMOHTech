@@ -4063,6 +4063,9 @@ static void CL_SetServerInfo(serverInfo_t *server, const char *info, int ping) {
 			server->gameType = atoi(Info_ValueForKey(info, "gametype"));
 			Q_strncpyz(server->gameTypeString, Info_ValueForKey(info, "gametypestring"), sizeof(server->gameTypeString));
 			server->netType = atoi(Info_ValueForKey(info, "nettype"));
+			server->needpass = atoi(Info_ValueForKey(info, "needpass")) ? qtrue : qfalse;
+			server->dedicated = atoi(Info_ValueForKey(info, "dedicated")) ? qtrue : qfalse;
+			server->pure = atoi(Info_ValueForKey(info, "pure")) ? qtrue : qfalse;
 			server->minPing = atoi(Info_ValueForKey(info, "minping"));
 			server->maxPing = atoi(Info_ValueForKey(info, "maxping"));
 		}

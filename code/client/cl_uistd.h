@@ -76,6 +76,7 @@ public:
     UIFakkLabel();
 
     void LayoutPlayerStat(Event *ev);
+    void LayoutClassStat(Event *ev); // PA classstat sulfa/morphine
     void LayoutPlayerStatAlpha(Event *ev); // Added in 2.0
     void LayoutPlayerStatConfigstring(Event *ev);
     void LayoutMaxPlayerStat(Event *ev);

@@ -22,6 +22,9 @@ struct PAInternetServer {
     int         maxClients;
     int         ping; // ms, -1 = no UDP reply
     int         gameType;
+    bool        needpass;
+    bool        dedicated;
+    bool        pure;
 };
 
 // Register pa_master_* cvars (defaults; safe to call repeatedly).

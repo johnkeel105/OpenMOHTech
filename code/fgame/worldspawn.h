@@ -107,6 +107,7 @@ class World : public Entity
 public:
     // farplane variables
     float    farplane_distance;
+    float    sunflare_size; // PA: $world sunflare_size
     float    farplane_bias;
     Vector   farplane_color;
     qboolean farplane_cull;
@@ -185,6 +186,7 @@ public:
     void SetSkyboxSpeed(Event *ev);
     void GetFarPlane(Event *ev);
     void SetFarPlane(Event *ev);
+    void SetSunFlareSize(Event *ev); // PA
     void SetSkyAlpha(Event *ev);
     void SetSkyPortal(Event *ev);
     void SetNumArenas(Event *ev);

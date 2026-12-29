@@ -34,6 +34,14 @@ cvar_t *g_tempallieswinsinrow;
 
 DM_Manager dmManager;
 
+/* PA gametype 6 is Invasion, not AA Liberation: the Liberation
+   scoring heritage (deaths field counts kills, team score is
+   round wins) must not run on PA data. */
+static bool PA_InvasionScoring(void)
+{
+    return g_gametype->integer == GT_LIBERATION && G_PADataMounted();
+}
+
 static CTeamSpawnClock g_teamSpawnClock;
 
 typedef struct spawnsort_s {
@@ -211,6 +219,9 @@ void DM_Team::Reset(void)
 {
     m_spawnpoints.ClearObjectList();
     m_players.ClearObjectList();
+    m_iKills             = 0;
+    m_iDeaths            = 0;
+    m_bHasSpawnedPlayers = false;
 
     if (g_gametype->integer == GT_TEAM) {
         m_teamwins = 0;
@@ -267,7 +278,10 @@ void DM_Team::AddKills(Player *player, int numKills)
     if (m_teamnumber > TEAM_FREEFORALL) {
         m_iKills += numKills;
 
-        if ((g_gametype->integer >= GT_TEAM_ROUNDS && g_gametype->integer <= GT_TOW)
+        if (PA_InvasionScoring()) {
+            /* Invasion: kills/deaths are kills/deaths; m_teamwins
+               stays the round-win count TeamWin increments. */
+        } else if ((g_gametype->integer >= GT_TEAM_ROUNDS && g_gametype->integer <= GT_TOW)
             || g_gametype->integer == GT_LIBERATION) {
             player->AddDeaths(numKills);
         } else {
@@ -282,8 +296,9 @@ void DM_Team::AddDeaths(Player *player, int numDeaths)
         return;
     }
 
-    if ((g_gametype->integer >= GT_TEAM_ROUNDS && g_gametype->integer <= GT_TOW)
-        || g_gametype->integer == GT_LIBERATION) {
+    if (!PA_InvasionScoring()
+        && ((g_gametype->integer >= GT_TEAM_ROUNDS && g_gametype->integer <= GT_TOW)
+            || g_gametype->integer == GT_LIBERATION)) {
         return;
     }
 
@@ -842,7 +857,7 @@ int DM_Manager::compareScores(const void *elem1, const void *elem2)
     Player *p1 = (Player *)G_GetEntity(*(int *)elem1);
     Player *p2 = (Player *)G_GetEntity(*(int *)elem2);
 
-    switch (g_gametype->integer) {
+    switch (PA_InvasionScoring() ? GT_TEAM : g_gametype->integer) {
     case GT_TEAM_ROUNDS:
     case GT_OBJECTIVE:
     case GT_TOW:
@@ -908,7 +923,7 @@ void DM_Manager::Score(Player *player)
     pDMTeam = NULL;
 
     // make the winning team at top
-    if (g_gametype->integer >= GT_TEAM_ROUNDS) {
+    if (g_gametype->integer >= GT_TEAM_ROUNDS && !PA_InvasionScoring()) {
         if (m_team_allies.m_teamwins <= m_team_axis.m_teamwins) {
             if (m_team_axis.m_teamwins > m_team_allies.m_teamwins) {
                 pDMTeam = &m_team_axis;
@@ -964,7 +979,8 @@ void DM_Manager::Score(Player *player)
     // sort players by kills
     qsort(iPlayerList, j, sizeof(int), compareScores);
 
-    switch (g_gametype->integer) {
+    /* PA Invasion scoreboard has no Liberation toggle prefix. */
+    switch (PA_InvasionScoring() ? GT_TEAM : g_gametype->integer) {
     case GT_TOW:
         {
             char buffer[1024];
@@ -1100,13 +1116,25 @@ void DM_Manager::InitGame(void)
                 m_team_axis.m_spawnpoints.AddObject(spawnpoint);
             }
         } else if (!Q_stricmp(classname, "info_player_allied")) {
+            PlayerStart *const spawnpoint = static_cast<PlayerStart *>(ent);
             if (g_gametype->integer >= GT_TEAM) {
-                PlayerStart *const spawnpoint = static_cast<PlayerStart *>(ent);
                 m_team_allies.m_spawnpoints.AddObject(spawnpoint);
+            } else if (g_gametype->integer == GT_FFA && G_PADataMounted()) {
+                /* PA _inv maps author team spawns; FFA on them
+                   must not depend on deathmatch points existing. */
+                m_team_spectator.m_spawnpoints.AddObject(spawnpoint);
+                m_team_freeforall.m_spawnpoints.AddObject(spawnpoint);
+                m_team_allies.m_spawnpoints.AddObject(spawnpoint);
+                m_team_axis.m_spawnpoints.AddObject(spawnpoint);
             }
         } else if (!Q_stricmp(classname, "info_player_axis")) {
+            PlayerStart *const spawnpoint = static_cast<PlayerStart *>(ent);
             if (g_gametype->integer >= GT_TEAM) {
-                PlayerStart *const spawnpoint = static_cast<PlayerStart *>(ent);
+                m_team_axis.m_spawnpoints.AddObject(spawnpoint);
+            } else if (g_gametype->integer == GT_FFA && G_PADataMounted()) {
+                m_team_spectator.m_spawnpoints.AddObject(spawnpoint);
+                m_team_freeforall.m_spawnpoints.AddObject(spawnpoint);
+                m_team_allies.m_spawnpoints.AddObject(spawnpoint);
                 m_team_axis.m_spawnpoints.AddObject(spawnpoint);
             }
         } else if (!Q_stricmp(classname, "info_player_intermission")) {
@@ -1406,7 +1434,9 @@ bool DM_Manager::TeamHitScoreLimit(void)
     }
 
     for (int i = 1; i <= m_teams.NumObjects(); i++) {
-        if (m_teams.ObjectAt(i)->m_teamwins >= fraglimit->integer) {
+        int score = PA_InvasionScoring() ? m_teams.ObjectAt(i)->m_iKills
+                                         : m_teams.ObjectAt(i)->m_teamwins;
+        if (score >= fraglimit->integer) {
             return true;
         }
     }
@@ -1902,7 +1932,7 @@ void DM_Manager::BuildTeamInfo_ver6(DM_Team *dmTeam)
     Player *pTeamPlayer;
     char    entry[MAX_STRING_TOKENS];
 
-    for (int i = iNumPlayers; i > 0; i--) {
+    for (int i = dmTeam->m_players.NumObjects(); i > 0; i--) {
         pTeamPlayer = dmTeam->m_players.ObjectAt(i);
 
         if (pTeamPlayer->edict->r.svFlags & SVF_BOT) {
@@ -1917,7 +1947,10 @@ void DM_Manager::BuildTeamInfo_ver6(DM_Team *dmTeam)
         iPing /= iNumPlayers;
     }
 
-    if (g_gametype->integer >= GT_TEAM_ROUNDS) {
+    if (PA_InvasionScoring()) {
+        iKills  = dmTeam->m_iKills;
+        iDeaths = dmTeam->m_iDeaths;
+    } else if (g_gametype->integer >= GT_TEAM_ROUNDS) {
         iKills  = dmTeam->m_wins_in_a_row;
         iDeaths = dmTeam->m_teamwins;
     } else {
@@ -1947,7 +1980,7 @@ void DM_Manager::BuildTeamInfo_ver15(DM_Team *dmTeam)
     Player *pTeamPlayer;
     char    entry[MAX_STRING_TOKENS];
 
-    for (int i = iNumPlayers; i > 0; i--) {
+    for (int i = dmTeam->m_players.NumObjects(); i > 0; i--) {
         pTeamPlayer = dmTeam->m_players.ObjectAt(i);
 
         if (pTeamPlayer->edict->r.svFlags & SVF_BOT) {
@@ -1962,7 +1995,10 @@ void DM_Manager::BuildTeamInfo_ver15(DM_Team *dmTeam)
         iPing /= iNumPlayers;
     }
 
-    if (g_gametype->integer == GT_TEAM_ROUNDS || g_gametype->integer == GT_OBJECTIVE || g_gametype->integer == GT_TOW) {
+    if (PA_InvasionScoring()) {
+        iKills  = dmTeam->m_iKills;
+        iDeaths = dmTeam->m_iDeaths;
+    } else if (g_gametype->integer == GT_TEAM_ROUNDS || g_gametype->integer == GT_OBJECTIVE || g_gametype->integer == GT_TOW) {
         iKills  = dmTeam->m_teamwins;
         iDeaths = dmTeam->m_wins_in_a_row;
     } else {

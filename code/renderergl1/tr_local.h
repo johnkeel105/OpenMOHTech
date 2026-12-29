@@ -2596,7 +2596,7 @@ typedef struct {
 	int y;
 	int width;
 	int height;
-	char *fileName;
+	char fileName[MAX_QPATH];
 	qboolean jpeg;
 } screenshotCommand_t;
 

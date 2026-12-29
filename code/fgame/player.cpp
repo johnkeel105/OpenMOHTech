@@ -123,6 +123,16 @@ struct PAWeaponDef {
     float fireAdd, fireFalloff, fireCap, fireTimeCap;
     int   clipsize, startammo, semiauto, bulletcount;
     int   cantpartial, tracerfreq;
+    /* authored dm movementspeed (pistol 1.35-1.45, carbine
+       1.3, BAR 0.94, Model96 0.925), zoommovement (sniper
+       scoped), bulletlarge (rifles/MG only; pistols/SMGs
+       small impacts), meansofdeath, crosshair flag.
+       All were parsed by nobody: every gun moved at 1.0,
+       every impact was large, axe/sword/mortar showed a
+       crosshair retail does not author. */
+    float moveSpeed, zoomMoveSpeed;
+    int   bulletLarge, crosshair;
+    char  meansOfDeath[24];
     int   addGrenade, addSmoke; /* dm additionalstartammo */
     int   ammoClips;    /* turret ammoclips (mortar shells) */
     /* projectile/landmine firetypes (grenade/satchel/mine) */
@@ -148,7 +158,7 @@ static void PA_ParseHagFile(const char *path, PAWeaponDef *d, int depth)
 struct PAFieldRank {
     int damage, delay, range, spread, crouch, prone, fire, startammo,
         bulletcount, clipsize, projectile, explDamage, explRadius,
-        bashDamage, bashRange, tracer;
+        bashDamage, bashRange, tracer, moveSpeed;
 };
 static PAFieldRank pa_rank;
 /* When non-NULL, PA_ParseHagText also fills this projectile def
@@ -340,6 +350,16 @@ static void PA_ParseHagText(const char *text, PAWeaponDef *d, int depth)
         else if (!mode && !Q_stricmp(key, "aimedfov")) d->aimedFov = atof(val);
         else if (!mode && !Q_stricmp(key, "zoom")) d->zoomFov = atof(val);
         else if (!Q_stricmp(key, "zoomspreadmult")) d->zoomSpreadMult = atof(val);
+        else if (!pa_projTarget && !Q_stricmp(key, "movementspeed")
+                 && rank >= pa_rank.moveSpeed) {
+            pa_rank.moveSpeed = rank; d->moveSpeed = atof(val);
+        }
+        else if (!pa_projTarget && !Q_stricmp(key, "zoommovement")) d->zoomMoveSpeed = atof(val);
+        else if (!pa_projTarget && !mode && !Q_stricmp(key, "bulletlarge")) d->bulletLarge = atoi(val) ? 1 : 0;
+        else if (!pa_projTarget && !mode && !Q_stricmp(key, "crosshair")) d->crosshair = atoi(val) ? 1 : 0;
+        else if (!pa_projTarget && !mode && !Q_stricmp(key, "meansofdeath")) {
+            Q_strncpyz(d->meansOfDeath, val, sizeof(d->meansOfDeath));
+        }
         /* projectile .hag / explosion .tik keys (pa_projTarget) */
         else if (pa_projTarget && !mode && !Q_stricmp(key, "speed")) pa_projTarget->speed = atof(val);
         else if (pa_projTarget && !mode && !Q_stricmp(key, "minspeed")) pa_projTarget->minspeed = atof(val);
@@ -415,8 +435,9 @@ static void PA_ParseWeaponDefs()
         memset(&pa_rank, 0, sizeof(pa_rank));
         d.bulletcount = 1;
         d.knockback   = 25.0f;
+        d.moveSpeed   = 1.0f;
         char path[MAX_QPATH];
-        Com_sprintf(path, sizeof(path), "models/weapons/%s", pa_weapons[i].hag);
+        PA_WeaponHagPath(i, path, sizeof(path));
         PA_ParseHagFile(path, &d, 0);
         /* projectile/landmine: parse the referenced projectile
            .hag(s) and each one's explosion .tik init block */
@@ -448,23 +469,54 @@ static void PA_ParseWeaponDefs()
                        pr.ok ? "" : " [PARSE FAIL]");
         }
         bool explosive = !Q_stricmp(d.firetype, "projectile")
-                         || !Q_stricmp(d.firetype, "landmine");
+                         || !Q_stricmp(d.firetype, "landmine")
+                         || !Q_stricmp(d.firetype, "ammobox");
+        /* clickitem covers two items: corpsman_bag (damage 0
+           authored; heal values are the dm_corpsman* cvars,
+           not the .hag; ok on its delay) and binoculars
+           (usenoammo, aimedfov 30 is the whole function --
+           raise/lower the view; ok on aimedfov). */
+        bool clickItem = !Q_stricmp(d.firetype, "clickitem");
         d.ok = explosive ? (d.delay > 0 && d.proj.ok)
+               : clickItem ? (d.delay > 0 || d.aimedFov > 0)
                          : (d.damage > 0 && d.delay > 0);
         gi.Printf("PA_WeaponDef[%i] %s (%s/%s) dmg=%.0f delay=%.3f clip=%i "
                    "start=%i semi=%i spread=%.0f-%.0f range=%.0f pellets=%i snd=%s "
-                   "aimfov=%.0f zoom=%.0f vk=%.2f/%.2f rec=%.2f %c tracer=%i cantpartial=%i%s\n",
+                   "aimfov=%.0f zoom=%.0f vk=%.2f/%.2f rec=%.2f %c tracer=%i cantpartial=%i "
+                   "move=%.3f large=%i xhair=%i mod=%s%s\n",
                    i, d.name, d.type, d.firetype, d.damage, d.delay, d.clipsize,
                    d.startammo, d.semiauto, d.spreadMin, d.spreadMax, d.range, d.bulletcount,
                    d.sound, d.aimedFov, d.zoomFov, d.vkPitchMin, d.vkYawMin,
                    d.vkRecenter, d.vkPattern ? d.vkPattern : '-', d.tracerfreq,
-                   d.cantpartial, d.ok ? "" : " [PARSE FAIL]");
+                   d.cantpartial, d.moveSpeed, d.bulletLarge,
+                   d.crosshair, d.meansOfDeath,
+                   d.ok ? "" : " [PARSE FAIL]");
         if (d.hasBash) {
             gi.Printf("PA_WeaponDef[%i] %s bash dmg=%.0f range=%.0f kb=%.0f\n",
                        i, d.name, d.bashDamage, d.bashRange,
                        d.bashKnockback);
         }
     }
+}
+/* Retail class tuning cvars (mohpa.exe defaults, mirrored in
+   pak0 configs/TDMServer.cfg): dm_corpsmanHealAmount 125,
+   HealTime/ReviveTime 2.0, MaxSulfa 8, MaxMorphine 6,
+   AttentionDist 400, dm_engineerMaxExplosives 4 in the exe
+   (TDMServer.cfg sets 8), dm_landmineDefuseTimeEngineer 4.0 /
+   DefuseTime -1 (non-engineers cannot), spot 500/0.85/
+   0.33/0.5/1.0, dm_cornucopiaAmmo/dm_fullRestockAmmo 1,
+   dm_classMaxHealth infantry 125, others 100.  The
+   dm_*_count_init cvars ship empty; kit counts fall back to
+   the .hag sp startammo / backpack description (PA_GrantKit). */
+static float PA_ClassCvar(const char *name, float def)
+{
+    cvar_t *var = gi.Cvar_Get(name, va("%g", def), 0);
+    /* Retail dm_* cvars ship empty and the MP menus bind
+       several (dm_combatClassesEnabled et al.), creating
+       them empty before the first kit grant; Cvar_Get's
+       default then never applies and classes/heal values
+       read 0.  Empty means unset: use the retail default. */
+    return var->string[0] ? var->value : def;
 }
 struct PAWeaponState {
     int   cur;
@@ -485,9 +537,11 @@ struct PAWeaponState {
        classselectiondone (Start).  selClass/selWeapon are the
        pending choice (-1 = none yet), selDone means Start was
        pressed and the choice is the spawn loadout.  Class
-       backpacks (corpsman/engineer/ammotech items) are not
-       modelled yet; the class is recorded and logged, the
-       weapon is what spawns. */
+       backpacks are the slot-3 class items (corpsman bag /
+       engineer landmines / ammotech ammo satchel + satchel
+       charge) granted by PA_GrantKit.  Backpack drop/swap on
+       death (global/mp_backpack.scr) is not modelled yet, so
+       backpacktype == combat class for now. */
     int   selClass;
     int   selWeapon;
     bool  selDone;
@@ -512,17 +566,66 @@ struct PAWeaponState {
     int   reloadSoundIdx;  /* next framed sound to play */
     int   reloadSoundCount;
     struct { float at; const char *alias; } reloadSounds[24];
-    int   fireLoopWeapon; /* auto fire-loop alias playing for this weapon, -1 none */
+    int   fireLoopWeapon; /* auto fire-loop alias playing for this weapon, -1 none, -2 map MG */
+    char  fireLoopSound[64]; /* alias actually started (gun or MG turret) */
+    char  fireLoopDecay[64];
     float nextBash;       /* right-click bash cooldown end */
     int   mgIndex;        /* mounted map MG index, -1 none */
     float mgReloadDone;
+    int   mgClip, mgClipSize; /* mounted MG clip cache for R key */
+    char  mgReloadSound[64];
     int   deathVariant;   /* anims_shared death table index */
     float bashUntil;      /* bash anim held until (TP/FP) */
     float respawnAt;      /* PA auto-respawn time, 0 none */
     int   respawnShown;   /* last countdown second shown */
     char  lastPaWeapon[64]; /* pa_weapon cvar value already applied */
-    unsigned owned;     /* kit bitmask over pa_weapons[] (16) */
+    unsigned owned;     /* kit bitmask over pa_weapons[] */
     int   carryMortar;  /* PAMg carryable index carried, -1 none */
+    /* class backpack consumables (retail classstat sulfa/
+       morphine; engineer explosive packs for objectives) */
+    int   sulfa, morphine, explosivePacks;
+    int   healTarget;   /* entnum being healed, -1 none/self */
+    float healDone;     /* channel end time, 0 none */
+    bool  healSelf;
+    bool  healRevive;   /* channel is a morphine revive */
+    float defuseDone;   /* engineer mine-defuse channel end */
+    int   defuseMine;   /* pa_explosives index, -1 none */
+    /* Retail backpacktype (global/mp_backpack.scr): the pack
+       carried, which a swap can change away from selClass.
+       0 infantry (no pack) / 1 corpsman / 2 engineer /
+       3 ammotech.  Abilities follow the pack; revive,
+       self-heal and the plant/defuse speedups follow the
+       combat class (Backpack:*_desc, mp_defuse_bomb.scr). */
+    int   backpackType;
+    /* Incapacitated (retail MP): lethal damage downs instead
+       of killing; health is the dm_incapacitatedMaxHealth
+       pool, a corpsman revives with morphine, Use taps out,
+       a finishing move (melee/grenade/headshot within
+       dm_finishingmovedist) kills. */
+    bool  incapacitated;
+    float incapSince;
+    int   incapAttacker; /* entnum, -1 world/self */
+    int   incapMod;
+    float hideDone;      /* bury/hide own mine channel end */
+    int   hideMine;      /* pa_explosives index, -1 none */
+    /* Bleeding/wounded (retail MP): isWounded below the
+       wounded threshold (mp_tutorial.scr, gated by
+       sv_disablebleeding; dm_unhealthyIconThreshold 0.5),
+       bandage key (default.cfg bind b) applies over
+       dm_bandagespeed 2.0.  dm_bleedtodeath defaults 0 and
+       no drain rate is authored in data/scripts, so no
+       health drain is modelled (see PA_TickBleeding). */
+    bool  bleeding;      /* wounded + not yet bandaged */
+    bool  bandaged;      /* latch until next damage/heal */
+    float bandageDone;   /* bandage channel end, 0 none */
+    float bleedPromptAt; /* wounded prompt throttle */
+    float lastHealth;    /* damage-reopen detection */
+    float packPromptAt;  /* swap-prompt throttle */
+    int   testButtons;   /* pa_class_test press staging */
+    float testHoldUntil; /* staged button hold end */
+    bool  testPressed;   /* staged edge delivered */
+    float botClassNext; /* bot class-item check throttle */
+    bool  binocRaised;  /* binoculars (29) clickitem latch */
 };
 static PAWeaponState pa_weap[64];
 static bool PA_IsPacificMap()
@@ -571,21 +674,83 @@ static PAWeaponState &PA_WeapState(int entnum)
         st.respawnShown = -1;
         st.owned = 0;
         st.carryMortar = -1;
+        st.sulfa = st.morphine = st.explosivePacks = 0;
+        st.healTarget = -1;
+        st.healDone = 0;
+        st.healSelf = false;
+        st.healRevive = false;
+        st.testButtons = 0;
+        st.testHoldUntil = 0;
+        st.defuseDone = 0;
+        st.defuseMine = -1;
+        st.backpackType = 0;
+        st.incapacitated = false;
+        st.incapSince = 0;
+        st.incapAttacker = -1;
+        st.incapMod = 0;
+        st.hideDone = 0;
+        st.hideMine = -1;
+        st.bleeding = false;
+        st.bandaged = false;
+        st.bandageDone = 0;
+        st.bleedPromptAt = 0;
+        st.lastHealth = -1;
+        st.packPromptAt = 0;
+        st.botClassNext = 0;
+        st.binocRaised = false;
     }
     return st;
+}
+/* Combat class for pa_invasion engineer gating: 0 infantry,
+   1 corpsman, 2 engineer, 3 ammotech; -1 none selected yet. */
+int PA_PlayerCombatClass(int entnum)
+{
+    return PA_WeapState(entnum).selClass;
+}
+/* Carried backpack (mp_backpack.scr backpacktype), for
+   pa_invasion plant gating: 0 none/infantry, 1 corpsman,
+   2 engineer, 3 ammotech. */
+int PA_PlayerBackpackType(int entnum)
+{
+    return PA_WeapState(entnum).backpackType;
+}
+bool PA_PlayerIncapacitated(int entnum)
+{
+    return PA_WeapState(entnum).incapacitated;
+}
+/* Engineer explosive packs live in the weapon state (the
+   backpack counts), not a second invasion-side array. */
+int PA_PlayerExplosivePacks(int entnum)
+{
+    return PA_WeapState(entnum).explosivePacks;
+}
+void PA_ConsumeExplosivePack(int entnum)
+{
+    PAWeaponState &st = PA_WeapState(entnum);
+    if (st.explosivePacks > 0) st.explosivePacks--;
 }
 static void PA_InitWeaponAmmo(PAWeaponState &st, int idx)
 {
     if (st.init[idx]) return;
     st.init[idx] = true;
+    if (idx == PA_WPN_CORPSMAN_BAG) {
+        /* kit grant sets these; pa_weapon dev grant gets full */
+        if (!st.sulfa && !st.morphine) {
+            st.sulfa = (int)PA_ClassCvar("dm_corpsmanMaxSulfa", 8);
+            st.morphine = (int)PA_ClassCvar("dm_corpsmanMaxMorphine", 6);
+        }
+        st.clip[idx] = st.sulfa;
+        st.reserve[idx] = st.morphine;
+        return;
+    }
     const PAWeaponDef &d = pa_defs[idx];
     int start = d.startammo;
     if (start <= 0 && (!Q_stricmp(d.firetype, "projectile")
                        || !Q_stricmp(d.firetype, "landmine"))) {
         /* Retail dm startammo is 0 for grenades/mines/satchel:
            the combat-class loadout grants them, and class
-           backpacks are not modelled yet.  FFA deviation: grant
-           a small carried count so the class is usable. */
+           the class kit grants them.  FFA/dev deviation: grant
+           a small carried count so the item is usable. */
         start = !Q_stricmp(d.type, "explosive") ? 2 : 4;
     }
     st.clip[idx]    = d.clipsize > 0 ? (start < d.clipsize ? start : d.clipsize) : 0;
@@ -606,23 +771,48 @@ static bool PA_IsLoopSound(const PAWeaponDef &d)
 }
 static void PA_StopFireLoop(PAWeaponState &st, Entity *owner, const char *why)
 {
-    if (st.fireLoopWeapon < 0) {
+    if (st.fireLoopWeapon == -1) {
         return;
     }
-    const PAWeaponDef &d = pa_defs[st.fireLoopWeapon];
+    /* -2 is a mounted map MG: pa_defs[-2] was read on death
+       while the MG loop played (OOB).  Stop by the alias
+       actually started, which covers gun and turret alike. */
+    char sound[64], decay[64];
+    Q_strncpyz(sound, st.fireLoopSound, sizeof(sound));
+    Q_strncpyz(decay, st.fireLoopDecay, sizeof(decay));
+    if (!sound[0] && st.fireLoopWeapon >= 0
+        && st.fireLoopWeapon < PA_NUM_WEAPONS) {
+        Q_strncpyz(sound, pa_defs[st.fireLoopWeapon].sound,
+                   sizeof(sound));
+        Q_strncpyz(decay, pa_defs[st.fireLoopWeapon].decaySound,
+                   sizeof(decay));
+    }
     st.fireLoopWeapon    = -1;
-    if (!owner) {
+    st.fireLoopSound[0]  = 0;
+    st.fireLoopDecay[0]  = 0;
+    if (!owner || !sound[0]) {
         return;
     }
     AliasListNode_t *node = NULL;
-    gi.GlobalAlias_FindRandom(d.sound, &node);
+    gi.GlobalAlias_FindRandom(sound, &node);
     gi.StopSound(owner->entnum, node ? node->channel : CHAN_WEAPON);
     gi.StopSound(owner->entnum, CHAN_WEAPON);
-    if (d.decaySound[0]) {
-        owner->Sound(d.decaySound, CHAN_WEAPON, 1.0f, 300.0f);
+    if (decay[0]) {
+        owner->Sound(decay, CHAN_WEAPON, 1.0f, 300.0f);
     }
     gi.Printf("PA_Weapon: fire loop stop %s decay=%s (%s)\n",
-              d.name, d.decaySound[0] ? d.decaySound : "-", why);
+              sound, decay[0] ? decay : "-", why);
+}
+static void PA_StartFireLoop(PAWeaponState &st, Entity *owner,
+                             int weaponIdx, const PAWeaponDef &d,
+                             float minDist)
+{
+    PA_StopFireLoop(st, owner, "switch");
+    owner->Sound(d.sound, CHAN_WEAPON, 1.0f, minDist);
+    st.fireLoopWeapon = weaponIdx;
+    Q_strncpyz(st.fireLoopSound, d.sound, sizeof(st.fireLoopSound));
+    Q_strncpyz(st.fireLoopDecay, d.decaySound,
+               sizeof(st.fireLoopDecay));
 }
 
 /* Framed reload sounds from the retail TP anims_*.hag client
@@ -654,6 +844,8 @@ static const PAReloadSoundDef pa_reloadSounds[PA_NUM_WEAPONS][4] = {
     /* axe, sword */ {{0,NULL}}, {{0,NULL}},
     /* grenades: xgsxx_reload enter sound */ {{0,"m2frag_snd_forward"}}, {{0,"m2frag_snd_forward"}}, {{0,"m2frag_snd_forward"}},
     /* satchel, mines */ {{0,NULL}}, {{0,NULL}}, {{0,NULL}},
+    /* class items 26-28, binoculars 29 */
+    {{0,NULL}}, {{0,NULL}}, {{0,NULL}}, {{0,NULL}},
 };
 
 /* Build the absolute sound schedule for a reload starting at
@@ -784,7 +976,17 @@ static void PA_CycleWeapon(PAWeaponState &st, const char *type, int dir)
         int idx = (st.cur + dir * step) % PA_NUM_WEAPONS;
         if (idx < 0) idx += PA_NUM_WEAPONS;
         if (!pa_defs[idx].ok || !PA_Owned(st, idx)) continue;
-        if (type && Q_stricmp(pa_defs[idx].type, type)
+        if (type && !Q_stricmp(type, "grenade")) {
+            /* retail slot 2: frag grenades only, class items
+               are slot 3 (useweaponslot 3 / item3) */
+            if (idx < 20 || idx >= PA_WPN_SATCHEL) continue;
+        } else if (type && !Q_stricmp(type, "class")) {
+            /* slot 3 class items only; binoculars are slot 4 */
+            if (idx < PA_WPN_SATCHEL || idx == PA_WEAPON_BINOCULARS) continue;
+        } else if (type && !Q_stricmp(type, "primary")) {
+            if (idx >= 20 || !Q_stricmp(pa_defs[idx].type, "pistol")
+                || !Q_stricmp(pa_defs[idx].type, "sword")) continue;
+        } else if (type && Q_stricmp(pa_defs[idx].type, type)
             && !(type[0] == 'h' && !Q_stricmp(pa_defs[idx].type, "shotgun"))
             && !(!Q_stricmp(type, "grenade")
                  && !Q_stricmp(pa_defs[idx].type, "explosive"))
@@ -926,6 +1128,28 @@ bool PA_RequestReload(Player *player)
         return false;
     }
     PAWeaponState &st = PA_WeapState(player->entnum);
+    gi.Printf("PA_Weapon: reload requested cur=%i clip=%i reserve=%i mg=%i reloadDone=%.2f time=%.2f\n",
+              st.cur, st.clip[st.cur], st.reserve[st.cur],
+              st.mgIndex, st.reloadDone, level.time);
+    if (st.mgIndex >= 0) {
+        /* Mounted: R reloads the MG, not the hidden sidearm
+           (which it used to, silently, while the MG clip sat
+           partial until it ran dry mid-burst). */
+        if (!st.mgReloadDone && st.mgClipSize > 0
+            && st.mgClip < st.mgClipSize) {
+            st.mgReloadDone = level.time + 3.0f;
+            PA_StopFireLoop(st, player, "MG manual reload");
+            if (st.mgReloadSound[0]) {
+                player->Sound(st.mgReloadSound, CHAN_WEAPON,
+                              1.0f, 300.0f);
+            }
+            gi.Printf("PA_MG: %s manual reload clip=%i/%i\n",
+                      player->client ? player->client->pers.netname : "?",
+                      st.mgClip, st.mgClipSize);
+            return true;
+        }
+        return false;
+    }
     PA_InitWeaponAmmo(st, st.cur);
     return PA_StartReload(st, player, "manual");
 }
@@ -968,6 +1192,7 @@ struct PAMg {
     int          userEnt;    /* entnum or -1 */
     int          clip;
     int          kind;      /* 0 bullet MG, 1 mortar, 2 carryable */
+    int          carryKind; /* kind2: placed kind (0 bullet/heavy, 1 mortar) */
     int          reserve;   /* mortar shells in reserve */
     float        turnSpeed; /* authored turnspeed deg/s */
     float        pitchSpeed;
@@ -1016,8 +1241,11 @@ static void PA_ScanMachineGuns()
             continue;
         }
         bool isCarry = strstr(model, "_carryable") != NULL;
+        /* PortableTurret hags: *_placed.hag and the MP Lewis
+           *_placed_mp.hag (the _base/_setup companions carry
+           no stats and must not register) */
         bool isPlaced = strstr(model, "_placed.hag") != NULL
-                        || strstr(model, "_single_placed.hag") != NULL;
+                        || strstr(model, "_placed_mp.hag") != NULL;
         if (!isCarry && !isPlaced && !strstr(model, "_base")) {
             continue;
         }
@@ -1067,15 +1295,24 @@ static void PA_ScanMachineGuns()
         memset(&pa_rank, 0, sizeof(pa_rank));
         mg.def.bulletcount = 1;
         mg.def.knockback   = 25.0f;
+        mg.def.moveSpeed   = 1.0f;
+        mg.def.crosshair   = 1; /* turret default; authored 0 wins */
         PA_ParseHagFile(turret, &mg.def, 0);
         bool isMortar = !Q_stricmp(mg.def.firetype, "projectile")
                         && mg.def.proj.path[0];
-        if ((!isMortar && Q_stricmp(mg.def.firetype, "bullet"))
+        /* Boys .55 AT rifle: firetype heavy, dm bulletdamage
+           300 / firedelay 1.0 authored, ATround projectile
+           speed 6000 (near-hitscan) -- run it as a bullet
+           turret on the dm stats instead of dropping it. */
+        bool isHeavy = !Q_stricmp(mg.def.firetype, "heavy");
+        if ((!isMortar && !isHeavy
+             && Q_stricmp(mg.def.firetype, "bullet"))
             || mg.def.delay <= 0
             || (!isMortar && mg.def.damage <= 0)) {
-            continue; /* AA/howitzer/heavy: not modelled */
+            continue; /* AA/howitzer: not modelled */
         }
         mg.kind = isCarry ? 2 : isMortar ? 1 : 0;
+        mg.carryKind = isMortar ? 1 : 0;
         if (isMortar) {
             /* mortarprojectile.tik + mortar_pop explosion */
             pa_projTarget = &mg.def.proj;
@@ -1091,6 +1328,11 @@ static void PA_ScanMachineGuns()
             pa_projTarget = NULL;
             mg.def.proj.ok = mg.def.proj.speed > 0;
             mg.reserve = mg.def.ammoClips > 0 ? mg.def.ammoClips : 30;
+        } else if (mg.def.ammoClips > 0) {
+            /* authored spare clips (Lewis 7, Boys 3): reserve
+               rounds for the reload refill below */
+            mg.reserve = mg.def.ammoClips
+                         * (mg.def.clipsize > 0 ? mg.def.clipsize : 0);
         }
         char *tbuf = NULL;
         mg.yawCap    = 135.0f;
@@ -1153,7 +1395,8 @@ static float PA_WrapAngle(float a)
 struct PAExplosive;
 static PAExplosive *PA_SpawnExplosive(Entity *owner, int weaponIdx,
     const PAProjDef &pr, Vector pos, Vector vel, float fuse,
-    bool mine, bool touchExplode = false, const char *label = NULL);
+    bool mine, bool touchExplode = false, const char *label = NULL,
+    bool ammobox = false);
 /* Returns true while mounted (gun fire suppressed). */
 static float pa_mgTestFireUntil;
 static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
@@ -1166,17 +1409,7 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
             gi.Printf("PA_MG: %s dismount %s clip=%i\n",
                       player->client ? player->client->pers.netname : "?",
                       mg.def.name, mg.clip);
-            if (pw.fireLoopWeapon == -2) {
-                AliasListNode_t *node = NULL;
-                gi.GlobalAlias_FindRandom(mg.def.sound, &node);
-                gi.StopSound(player->entnum,
-                             node ? node->channel : CHAN_WEAPON);
-                if (mg.def.decaySound[0]) {
-                    player->Sound(mg.def.decaySound, CHAN_WEAPON,
-                                  1.0f, 300.0f);
-                }
-                pw.fireLoopWeapon = -1;
-            }
+            PA_StopFireLoop(pw, player, "dismount");
             mg.userEnt = -1;
             pw.mgIndex = -1;
             pw.mgReloadDone = 0;
@@ -1199,6 +1432,10 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
                 mg.def.clipsize > 0 ? mg.def.clipsize : 200;
             player->client->ps.stats[STAT_AMMO] = mg.reserve;
         }
+        pw.mgClip     = mg.clip;
+        pw.mgClipSize = mg.def.clipsize > 0 ? mg.def.clipsize : 200;
+        Q_strncpyz(pw.mgReloadSound, mg.def.reloadSound,
+                   sizeof(pw.mgReloadSound));
         /* clamp aim to authored caps */
         {
             Vector va = player->GetVAngles();
@@ -1255,11 +1492,26 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
             pw.mgReloadDone = 0;
             if (mg.kind == 1) {
                 if (mg.reserve > 0) { mg.reserve--; mg.clip = 1; }
+            } else if (mg.def.ammoClips > 0) {
+                int want = mg.def.clipsize > 0 ? mg.def.clipsize : 200;
+                if (want > mg.reserve) want = mg.reserve;
+                mg.clip = want;
+                mg.reserve -= want;
             } else {
                 mg.clip = mg.def.clipsize > 0 ? mg.def.clipsize : 200;
             }
             gi.Printf("PA_MG: %s reloaded clip=%i reserve=%i\n",
                       mg.def.name, mg.clip, mg.reserve);
+        }
+        if (mg.def.fireAdd != 0) {
+            float dt2 = level.frametime;
+            if (level.time - pw.lastShotTime
+                > mg.def.fireTimeCap) {
+                pw.fireMult = 0;
+            } else {
+                pw.fireMult -= dt2 * mg.def.fireFalloff;
+                if (pw.fireMult < 0) pw.fireMult = 0;
+            }
         }
         bool wantFire = (buttons & BUTTON_ATTACKLEFT) != 0
                         && !pw.mgReloadDone;
@@ -1267,16 +1519,7 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
             wantFire = !pw.mgReloadDone;
         }
         if (pw.fireLoopWeapon == -2 && !wantFire) {
-            AliasListNode_t *node = NULL;
-            gi.GlobalAlias_FindRandom(mg.def.sound, &node);
-            gi.StopSound(player->entnum,
-                         node ? node->channel : CHAN_WEAPON);
-            if (mg.def.decaySound[0]) {
-                player->Sound(mg.def.decaySound, CHAN_WEAPON,
-                              1.0f, 300.0f);
-            }
-            pw.fireLoopWeapon = -1;
-            gi.Printf("PA_MG: fire loop stop %s\n", mg.def.name);
+            PA_StopFireLoop(pw, player, "MG release");
         }
         if (wantFire && level.time >= pw.nextFire) {
             if (mg.clip > 0) {
@@ -1325,12 +1568,22 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
                         }
                     }
                 } else {
-                float spread = mg.def.spreadMax > 0
-                                   ? mg.def.spreadMax : mg.def.spread;
+                /* authored firespreadmult bloom (was flat
+                   spread forever on a held MG trigger) */
+                float spread = (mg.def.spreadMax > 0
+                                    ? mg.def.spreadMax
+                                    : mg.def.spread)
+                               * (1.0f + pw.fireMult);
+                pw.fireMult += mg.def.fireAdd;
+                if (mg.def.fireCap > 0
+                    && pw.fireMult > mg.def.fireCap) {
+                    pw.fireMult = mg.def.fireCap;
+                }
                 float dealt = BulletAttack(
                     barrel, barrel, f, r, u,
                     mg.def.range > 0 ? mg.def.range : 4000.0f,
-                    mg.def.damage, 1, mg.def.knockback, 0, MOD_BULLET,
+                    mg.def.damage, mg.def.bulletLarge,
+                    mg.def.knockback, 0, MOD_BULLET,
                     Vector(spread, spread, 0), 1, player,
                     mg.def.tracerfreq, &pw.tracerCount,
                     0, 0, NULL, 0);
@@ -1338,9 +1591,8 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
                 pw.lastShotTime = level.time;
                 if (mg.def.sound[0] && PA_IsLoopSound(mg.def)) {
                     if (pw.fireLoopWeapon != -2) {
-                        player->Sound(mg.def.sound, CHAN_WEAPON,
-                                      1.0f, 600.0f);
-                        pw.fireLoopWeapon = -2;
+                        PA_StartFireLoop(pw, player, -2, mg.def,
+                                         600.0f);
                         gi.Printf("PA_MG: fire loop start %s %s\n",
                                   mg.def.name, mg.def.sound);
                     }
@@ -1469,13 +1721,15 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
         if (dn.fraction < 1.0f) at = dn.endpos;
         mg.origin = at;
         mg.yaw = mg.gunYaw = va[1];
-        mg.gunPitch = -54.5f;
-        mg.kind = 1;
+        /* placed kind is the turret's own (mortar vs Lewis/
+           Boys bullet turret), not always mortar */
+        mg.kind = mg.carryKind;
+        mg.gunPitch = mg.kind == 1 ? -54.5f : 0.0f;
         mg.placed = true;
         mg.userEnt = -1;
         pw.carryMortar = -1;
         player->Sound("30cal_setup", CHAN_WEAPON, 1.0f, 300.0f);
-        gi.Printf("PA_Mortar: %s placed %s at (%.0f %.0f %.0f) "
+        gi.Printf("PA_Carryable: %s placed %s at (%.0f %.0f %.0f) "
                   "yaw=%.0f clip=%i reserve=%i (+use to mount)\n",
                   player->client ? player->client->pers.netname : "?",
                   mg.def.name, at.x, at.y, at.z, mg.yaw, mg.clip,
@@ -1539,7 +1793,7 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
         mg.userEnt = -2; /* taken; baked mesh remains (known) */
         player->Sound("bazooka_snd_pickup", CHAN_WEAPON, 1.0f,
                       300.0f);
-        gi.Printf("PA_Mortar: %s picked up packed %s "
+        gi.Printf("PA_Carryable: %s picked up packed %s "
                   "(secondary fire places it)\n",
                   player->client ? player->client->pers.netname : "?",
                   mg.def.name);
@@ -1550,6 +1804,7 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
     pw.mgIndex = best;
     pw.mgReloadDone = 0;
     PA_StopFireLoop(pw, player, "mount MG");
+    pw.fireMult = 0;
     PA_CancelReload(pw, "mount MG");
     player->SetViewAngles(Vector(
         mg.kind == 1 ? 0.0f : mg.gunPitch, mg.gunYaw, 0));
@@ -1559,6 +1814,30 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
               mg.kind, mg.def.name, bestDist, mg.clip, mg.reserve,
               mg.stance, mg.gunYaw, mg.gunPitch);
     return true;
+}
+
+/* Bot MG use (playerbot.cpp): nearest unoccupied map MG
+   (kind 0; mortars excluded) + whether this ent is mounted.
+   Mount/dismount/fire stay in PA_TickMachineGun via the same
+   BUTTON_USE edge a human presses. */
+bool PA_BotMgInfo(int entnum, const Vector& from, Vector *origin,
+                  float *dist, float *yaw, bool *mounted)
+{
+    PA_ScanMachineGuns();
+    *mounted = entnum >= 0 && entnum < 64 && pa_weap[entnum].initAll
+               && pa_weap[entnum].mgIndex >= 0;
+    *dist = 1e9f;
+    for (int i = 0; i < pa_mgCount; i++) {
+        PAMg &mg = pa_mgs[i];
+        if (mg.kind != 0 || mg.userEnt >= 0) continue;
+        float d = (mg.origin - from).length();
+        if (d < *dist) {
+            *dist = d;
+            *origin = mg.origin;
+            *yaw = mg.yaw;
+        }
+    }
+    return *dist < 1e8f;
 }
 
 /* ---- PA grenades / satchel / landmines ----
@@ -1579,16 +1858,26 @@ static bool PA_TickMachineGun(Player *player, PAWeaponState &pw,
    40 units (script noose floor), and do the script's
    landminedamage 100/150.  Live explosives are ticked from
    the PA player-think block once per frame. */
+static int PA_RestockPlayer(Player *player, const char *why);
 struct PAExplosive {
     Projectile *ent;
     int         ownerNum;
     int         weaponIdx;
     bool        mine;
+    bool        ammobox; /* thrown ammo box: pickup, no blast */
+    bool        spotted; /* engineer mine-spotting announced */
+    bool        hidden;  /* mine buried (landmine.scr hide_mine) */
+    int         stepper; /* mine: entnum caught in the noose, -1 */
+    float       noose;   /* mine: step-off distance that detonates */
+    float       stepperDefuseDone; /* stepped-on defuse channel */
     bool        armLogged;
     float       explodeTime; /* fuse end; 0 for mines */
     float       armTime;     /* mines: armed from here */
     float       born;
     float       peakZ;
+    bool        settled; /* satchel: mp_scharge settle gate */
+    float       settleCheckAt;
+    Vector      settlePos;
     Vector      startPos;
     PAProjDef   proj;   /* own copy (mortar shell) */
     char        label[64];
@@ -1608,6 +1897,10 @@ static int PA_MeansOfDeath(const char *name)
     if (!Q_stricmp(name, "grenade")) return MOD_GRENADE;
     if (!Q_stricmp(name, "satchel")) return MOD_GRENADE;
     if (!Q_stricmp(name, "landmine")) return MOD_LANDMINE;
+    if (!Q_stricmp(name, "bullet")) return MOD_BULLET;
+    if (!Q_stricmp(name, "shotgun")) return MOD_SHOTGUN;
+    if (!Q_stricmp(name, "bash")) return MOD_BASH;
+    if (!Q_stricmp(name, "rocket")) return MOD_ROCKET;
     return MOD_EXPLOSION;
 }
 static void PA_Detonate(PAExplosive *ex, const char *why)
@@ -1654,6 +1947,12 @@ static void PA_Detonate(PAExplosive *ex, const char *why)
 static void PA_TickExplosives()
 {
     if (pa_explosivesTicked == level.time) return;
+    if (level.time < pa_explosivesTicked) {
+        /* map restart in the same game .so: entity pointers
+           are dangling, drop slots without dereferencing */
+        for (int i = 0; i < 64; i++) pa_explosives[i].ent = NULL;
+        pa_mgMap[0] = 0; /* force MG rescan (userEnt/clip) */
+    }
     pa_explosivesTicked = level.time;
     for (int i = 0; i < 64; i++) {
         PAExplosive *ex = &pa_explosives[i];
@@ -1669,6 +1968,56 @@ static void PA_TickExplosives()
             continue;
         }
         if (ex->ent->origin.z > ex->peakZ) ex->peakZ = ex->ent->origin.z;
+        if (ex->ammobox) {
+            /* AmmoEntity pickup: a teammate running over the
+               box restocks (dm_cornucopiaAmmo/dm_fullRestockAmmo
+               in PA_RestockPlayer).  Pickup radius 48 is a
+               flagged default (no authored radius in the .hag);
+               the thrower may pick it back up after 0.5s.
+               Expires at the projectile dmlife (3.0) with no
+               explosion -- the .hag explosionmodel is the
+               AmmoEntity blast-on-damage, not a fuse. */
+            bool picked = false;
+            if (level.time - ex->born > 0.5f) {
+                Entity *ownerEnt = G_GetEntity(ex->ownerNum);
+                int ownerTeam = ownerEnt && ownerEnt->IsSubclassOfPlayer()
+                    ? (int)static_cast<Player *>(ownerEnt)->GetTeam() : -1;
+                for (int c = 0; c < game.maxclients && !picked; c++) {
+                    gentity_t *e = &g_entities[c];
+                    if (!e->inuse || !e->client || !e->entity
+                        || !e->entity->IsSubclassOfPlayer()
+                        || e->entity->deadflag != DEAD_NO) continue;
+                    Player *pl = static_cast<Player *>(e->entity);
+                    if (pl->IsSpectator()
+                        || PA_WeapState(c).incapacitated) continue;
+                    if ((g_gametype->integer == GT_TEAM
+                         || g_gametype->integer == GT_LIBERATION)
+                        && ownerTeam >= 0
+                        && (int)pl->GetTeam() != ownerTeam) continue;
+                    Vector d = pl->origin - ex->ent->origin;
+                    if (fabs(d.z) < 64.0f
+                        && d.x * d.x + d.y * d.y < 48.0f * 48.0f
+                        && PA_RestockPlayer(pl, "ammobox") > 0) {
+                        gi.Printf("PA_Class: ammobox picked up by %s "
+                                  "owner=%i age=%.2f\n",
+                                  e->client->pers.netname, ex->ownerNum,
+                                  level.time - ex->born);
+                        picked = true;
+                    }
+                }
+            }
+            if (picked || level.time >= ex->explodeTime) {
+                if (!picked) {
+                    gi.Printf("PA_Class: ammobox expired owner=%i\n",
+                              ex->ownerNum);
+                }
+                ex->ent->setSolidType(SOLID_NOT);
+                ex->ent->setMoveType(MOVETYPE_NONE);
+                ex->ent->PostEvent(EV_Remove, level.frametime);
+                ex->ent = NULL;
+            }
+            continue;
+        }
         if (ex->mine) {
             if (level.time < ex->armTime) continue;
             if (!ex->armLogged) {
@@ -1678,6 +2027,89 @@ static void PA_TickExplosives()
                           ex->ent->origin.y, ex->ent->origin.z);
                 ex->ent->Sound("landmine_primed", CHAN_WEAPON, 1.0f, 300.0f);
             }
+            /* global/landmine.scr trigger_mine: stepping on a
+               live enemy mine does not instantly explode --
+               the stepper is caught in a noose (never less
+               than 40, tightening as they approach), stepping
+               beyond it detonates, and an engineer crouching/
+               prone holding Use defuses in
+               dm_landmineDefuseTimeEngineer.  Owner/team are
+               immune (isimmune; team damage off). */
+            Entity *ownerEnt = G_GetEntity(ex->ownerNum);
+            int ownerTeam = ownerEnt && ownerEnt->IsSubclassOfPlayer()
+                ? (int)static_cast<Player *>(ownerEnt)->GetTeam() : -1;
+            if (ex->stepper >= 0) {
+                gentity_t *e = &g_entities[ex->stepper];
+                Player *pl = e->inuse && e->entity
+                                 && e->entity->IsSubclassOfPlayer()
+                             ? static_cast<Player *>(e->entity) : NULL;
+                if (!pl || pl->deadflag != DEAD_NO
+                    || pl->IsSpectator()) {
+                    ex->stepper = -1;
+                    ex->stepperDefuseDone = 0;
+                    continue;
+                }
+                float dist = (pl->origin - ex->ent->origin).length();
+                if (dist > ex->noose) {
+                    gi.Printf("PA_Explosive: landmine stepper %s "
+                              "stepped off dist=%.0f noose=%.0f\n",
+                              e->client ? e->client->pers.netname
+                                        : "?",
+                              dist, ex->noose);
+                    PA_Detonate(ex, "stepped off");
+                    continue;
+                }
+                if (dist < ex->noose) {
+                    /* landmine.scr trigger_mine tightens
+                       mindist to the actual distance (the 40
+                       floor is only the initial noose; the
+                       script's dist<40 clamp applies to its
+                       local dist, not mindist) */
+                    ex->noose = dist;
+                }
+                PAWeaponState &sw = PA_WeapState(ex->stepper);
+                bool low = (pl->GetMovePosFlags()
+                            & (MPF_POSITION_CROUCHING
+                               | MPF_POSITION_PRONE)) != 0;
+                float skill = sw.selClass == 2
+                    ? PA_ClassCvar("dm_landmineDefuseTimeEngineer",
+                                   4.0f)
+                    : PA_ClassCvar("dm_landmineDefuseTime", -1);
+                if (low && skill > 0
+                    && (pl->GetButtons() & BUTTON_USE)) {
+                    if (!ex->stepperDefuseDone) {
+                        ex->stepperDefuseDone = level.time + skill;
+                        gi.Printf("PA_Class: %s defusing stepped "
+                                  "landmine in %.1fs\n",
+                                  e->client ? e->client->pers.netname
+                                            : "?",
+                                  skill);
+                        if (!G_IsBot(pl->edict)) {
+                            gi.centerprintf(pl->edict,
+                                            "Defusing landmine...");
+                        }
+                    } else if (level.time >= ex->stepperDefuseDone) {
+                        ex->ent->Sound("landmine_defuse", CHAN_WEAPON,
+                                       1.0f, 300.0f);
+                        gi.Printf("PA_Class: %s defused stepped "
+                                  "landmine\n",
+                                  e->client ? e->client->pers.netname
+                                            : "?");
+                        if (!G_IsBot(pl->edict)) {
+                            gi.centerprintf(pl->edict,
+                                            "landmine defused!");
+                        }
+                        ex->ent->setSolidType(SOLID_NOT);
+                        ex->ent->PostEvent(EV_Remove, 0);
+                        ex->ent = NULL;
+                        ex->stepper = -1;
+                        continue;
+                    }
+                } else {
+                    ex->stepperDefuseDone = 0;
+                }
+                continue;
+            }
             for (int c = 0; c < game.maxclients; c++) {
                 gentity_t *e = &g_entities[c];
                 if (!e->inuse || !e->client || !e->entity
@@ -1686,14 +2118,108 @@ static void PA_TickExplosives()
                     || c == ex->ownerNum) {
                     continue;
                 }
-                Vector d = e->entity->origin - ex->ent->origin;
+                Player *pl = static_cast<Player *>(e->entity);
+                if (pl->IsSpectator()
+                    || PA_WeapState(c).incapacitated) continue;
+                if ((g_gametype->integer == GT_TEAM
+                     || g_gametype->integer == GT_LIBERATION)
+                    && ownerTeam >= 0
+                    && (int)pl->GetTeam() == ownerTeam) {
+                    continue; /* friendly immune */
+                }
+                Vector d = pl->origin - ex->ent->origin;
                 if (fabs(d.z) < 64.0f
                     && d.x * d.x + d.y * d.y < 40.0f * 40.0f) {
-                    gi.Printf("PA_Explosive: landmine stepped on by %s\n",
-                               e->client->pers.netname);
-                    PA_Detonate(ex, "stepped on");
+                    ex->stepper = c;
+                    ex->noose = d.length() + 3.0f;
+                    if (ex->noose < 40.0f) ex->noose = 40.0f;
+                    ex->hidden = false; /* expose_landmine */
+                    ex->spotted = true;
+                    ex->ent->Sound("landmine_trigger", CHAN_WEAPON,
+                                   1.0f, 300.0f);
+                    gi.Printf("PA_Explosive: landmine stepped on by "
+                              "%s noose=%.0f\n",
+                               e->client->pers.netname, ex->noose);
+                    if (!G_IsBot(pl->edict)) {
+                        /* COMBATCLASS:SteppedOnLandmine */
+                        gi.centerprintf(
+                            pl->edict,
+                            "You've stepped on a landmine! Crouch "
+                            "and hold Use to defuse.");
+                    }
                     break;
                 }
+            }
+        } else if (ex->weaponIdx == PA_WPN_SATCHEL
+                   && level.time < ex->explodeTime) {
+            /* global/mp_scharge.scr toss/detect: can't defuse
+               in the first 2s, then only once settled (origin
+               moves <1 per 0.1s check); the trigger box is
+               (-20 -20 -20)-(20 20 20) and detect checks
+               combatclass == ammotech only (no owner/team
+               exclusion in the script), granting ammo
+               satchel 1.  Was: age>2 only, radius 48, owner
+               excluded, grant only if already owned. */
+            if (!ex->settled && level.time - ex->born > 2.0f) {
+                if (!ex->settleCheckAt) {
+                    ex->settleCheckAt = level.time;
+                    ex->settlePos = ex->ent->origin;
+                } else if (level.time - ex->settleCheckAt >= 0.1f) {
+                    if ((ex->ent->origin - ex->settlePos).length()
+                        < 1.0f) {
+                        ex->settled = true;
+                        gi.Printf("PA_Class: satchel charge settled "
+                                  "owner=%i age=%.2f defusable\n",
+                                  ex->ownerNum,
+                                  level.time - ex->born);
+                    }
+                    ex->settleCheckAt = level.time;
+                    ex->settlePos = ex->ent->origin;
+                }
+            }
+            bool defused = false;
+            for (int c = 0; c < game.maxclients && !defused
+                            && ex->settled; c++) {
+                gentity_t *e = &g_entities[c];
+                if (!e->inuse || !e->client || !e->entity
+                    || !e->entity->IsSubclassOfPlayer()
+                    || e->entity->deadflag != DEAD_NO) {
+                    continue;
+                }
+                Player *pl = static_cast<Player *>(e->entity);
+                PAWeaponState &sw = PA_WeapState(c);
+                if (pl->IsSpectator() || sw.incapacitated
+                    || sw.selClass != 3) {
+                    continue;
+                }
+                Vector d = pl->origin - ex->ent->origin;
+                if (fabs(d.z) < 64.0f
+                    && d.x * d.x + d.y * d.y < 20.0f * 20.0f) {
+                    sw.owned |= (1u << PA_WPN_SATCHEL);
+                    sw.init[PA_WPN_SATCHEL] = true;
+                    if (sw.clip[PA_WPN_SATCHEL] <= 0) {
+                        sw.clip[PA_WPN_SATCHEL] = 1;
+                    } else {
+                        sw.reserve[PA_WPN_SATCHEL]++;
+                    }
+                    gi.Printf("PA_Class: %s defused satchel charge "
+                              "owner=%i age=%.2f\n",
+                              e->client->pers.netname, ex->ownerNum,
+                              level.time - ex->born);
+                    if (!G_IsBot(pl->edict)) {
+                        /* COMBATCLASS:YouDefusedSatchel */
+                        gi.centerprintf(pl->edict,
+                                        "You defused a satchel charge");
+                    }
+                    ex->ent->setSolidType(SOLID_NOT);
+                    ex->ent->setMoveType(MOVETYPE_NONE);
+                    ex->ent->PostEvent(EV_Remove, 0);
+                    ex->ent = NULL;
+                    defused = true;
+                }
+            }
+            if (!defused && level.time >= ex->explodeTime) {
+                PA_Detonate(ex, "fuse");
             }
         } else if (level.time >= ex->explodeTime) {
             PA_Detonate(ex, "fuse");
@@ -1704,7 +2230,7 @@ static void PA_TickExplosives()
 static PAExplosive *PA_SpawnExplosive(
     Entity *owner, int weaponIdx, const PAProjDef &pr, Vector pos,
     Vector vel, float fuse, bool mine, bool touchExplode,
-    const char *label)
+    const char *label, bool ammobox)
 {
     PAExplosive *ex = PA_NewExplosiveSlot();
     if (!ex) return NULL;
@@ -1715,7 +2241,7 @@ static PAExplosive *PA_SpawnExplosive(
     proj->SetOwner(owner);
     proj->velocity     = vel;
     proj->gravity      = pr.gravity > 0 ? pr.gravity : 1.0f;
-    proj->damage       = mine ? 0 : pr.hitdamage;
+    proj->damage       = (mine || ammobox) ? 0 : pr.hitdamage;
     proj->knockback    = 25.0f;
     proj->meansofdeath = (meansOfDeath_t)PA_MeansOfDeath(pr.meansOfDeath);
     if (!touchExplode) proj->projFlags |= P_BOUNCE_TOUCH;
@@ -1748,8 +2274,17 @@ static PAExplosive *PA_SpawnExplosive(
     ex->ownerNum    = owner->entnum;
     ex->weaponIdx   = weaponIdx;
     ex->mine        = mine;
+    ex->ammobox     = ammobox;
+    ex->spotted     = false;
+    ex->hidden      = false;
+    ex->stepper     = -1;
+    ex->noose       = 40.0f;
+    ex->stepperDefuseDone = 0;
     ex->born        = level.time;
     ex->peakZ       = pos.z;
+    ex->settled     = false;
+    ex->settleCheckAt = 0;
+    ex->settlePos   = pos;
     ex->startPos    = pos;
     ex->proj        = pr;
     Q_strncpyz(ex->label,
@@ -1836,52 +2371,125 @@ static bool PA_SelectFlow(void)
    frag grenades from the primary .hag dm
    additionalstartammo (2, axis rifles 4; smokegrenade has
    no pa_weapons entry yet, count parsed/logged only) +
-   class item (engineer landmines x4, ammotech satchels
-   x2 -- the .hag sp startammo, dm is 0 because the class
-   grants them).  Everything else is denied by
-   PA_SelectWeapon/PA_CycleWeapon until a pickup grants it
-   (pa_weapon dev cvar grants explicitly). */
+   class backpack item(s), slot 3 "Equip Explosives"
+   (pak5 ui/bind.scr useweaponslot 3, default key 4):
+   - corpsman: corpsman_bag.hag (clickitem, bulletrange
+     100), sulfa/morphine at the dm_corpsmanMax* caps
+     (8/6; init counts are not authored separately, so a
+     fresh kit starts full -- flagged assumption)
+   - engineer: landmine_[allied|axis].hag x4 (.hag sp
+     startammo; dm startammo 0 because the class grants
+     them; dm_landmines_count_init overrides when set) +
+     explosive packs at dm_engineerMaxExplosives for
+     objective planting (planting itself is the Invasion
+     objective slice, not this one)
+   - ammotech: ammo_satchel[_axis].hag ammo boxes (sp
+     startammo 10, dm 0 class-granted;
+     dm_ammoboxes_count_init overrides) + ONE explosive
+     satchel charge (Backpack:ammotech_desc "a single
+     explosive satchel charge"; was x2 from the dm_satchel
+     sp startammo before the description was read;
+     dm_satchelcharges_count_init overrides)
+   dm_combatClassesEnabled 0 grants no class item.
+   Everything else is denied by PA_SelectWeapon/
+   PA_CycleWeapon until a pickup grants it (pa_weapon dev
+   cvar grants explicitly). */
 static void PA_GrantKit(PAWeaponState &st, int team, int cls,
                         int primary, const char *why)
 {
     bool axis = team == TEAM_AXIS;
     int sidearm = axis ? 2 : 0;
     int grenade = axis ? 21 : 20;
-    int classItem = cls == 2 ? (axis ? 25 : 24)
-                    : cls == 3 ? 23 : -1;
+    bool classes = PA_ClassCvar("dm_combatClassesEnabled", 1) != 0;
     int grenades = pa_defs[primary].addGrenade > 0
                        ? pa_defs[primary].addGrenade : 2;
     PA_CancelReload(st, "kit");
     st.chargeStart = 0;
     st.carryMortar = -1;
+    st.sulfa = st.morphine = st.explosivePacks = 0;
+    st.healTarget = -1;
+    st.healDone = 0;
+    st.healSelf = false;
+    st.healRevive = false;
+    st.defuseDone = 0;
+    st.defuseMine = -1;
+    st.backpackType = classes ? cls : 0;
+    st.incapacitated = false;
+    st.incapSince = 0;
+    st.incapAttacker = -1;
+    st.hideDone = 0;
+    st.hideMine = -1;
+    st.bleeding = false;
+    st.bandaged = false;
+    st.bandageDone = 0;
+    st.lastHealth = -1;
     st.owned = 0;
     for (int i = 0; i < PA_NUM_WEAPONS; i++) {
         st.init[i] = false;
         st.clip[i] = st.reserve[i] = 0;
     }
-    st.owned |= (1u << primary) | (1u << sidearm) | (1u << grenade);
-    if (classItem >= 0) st.owned |= (1u << classItem);
+    /* binoculars (29) are kit for every class:
+       weapon_mapping Default=1.  Class items (23-28) are
+       granted by the class branches below. */
+    st.owned |= (1u << primary) | (1u << sidearm) | (1u << grenade)
+              | (1u << PA_WEAPON_BINOCULARS);
+    st.binocRaised = false;
     PA_InitWeaponAmmo(st, primary);
     PA_InitWeaponAmmo(st, sidearm);
     st.init[grenade] = true;
     st.clip[grenade] = 1;
     st.reserve[grenade] = grenades > 1 ? grenades - 1 : 0;
-    if (classItem >= 0) {
-        int n = cls == 2 ? 4 : 2;
-        st.init[classItem] = true;
-        st.clip[classItem] = 1;
-        st.reserve[classItem] = n - 1;
+    char classLog[128] = "";
+    if (classes && cls == 1) { /* corpsman */
+        int bag = PA_WPN_CORPSMAN_BAG;
+        st.owned |= (1u << bag);
+        st.sulfa = (int)PA_ClassCvar("dm_corpsmanMaxSulfa", 8);
+        st.morphine = (int)PA_ClassCvar("dm_corpsmanMaxMorphine", 6);
+        st.init[bag] = true;
+        st.clip[bag] = st.sulfa;
+        st.reserve[bag] = st.morphine;
+        Com_sprintf(classLog, sizeof(classLog),
+                    " classitem=%s sulfa=%i morphine=%i",
+                    pa_defs[bag].name, st.sulfa, st.morphine);
+    } else if (classes && cls == 2) { /* engineer */
+        int mine = axis ? PA_WPN_MINE_AXIS : PA_WPN_MINE_ALLIED;
+        int n = (int)PA_ClassCvar("dm_landmines_count_init", 0);
+        if (n <= 0) n = 4; /* landmine .hag sp startammo */
+        st.owned |= (1u << mine);
+        st.init[mine] = true;
+        st.clip[mine] = 1;
+        st.reserve[mine] = n > 1 ? n - 1 : 0;
+        st.explosivePacks =
+            (int)PA_ClassCvar("dm_engineerMaxExplosives", 4);
+        Com_sprintf(classLog, sizeof(classLog),
+                    " classitem=%s x%i explosivepacks=%i",
+                    pa_defs[mine].name, n, st.explosivePacks);
+    } else if (classes && cls == 3) { /* ammotech */
+        int ammo = axis ? PA_WPN_AMMO_AXIS : PA_WPN_AMMO_ALLIED;
+        int boxes = (int)PA_ClassCvar("dm_ammoboxes_count_init", 0);
+        if (boxes <= 0) boxes = 10; /* ammo_satchel sp startammo */
+        int satchels =
+            (int)PA_ClassCvar("dm_satchelcharges_count_init", 0);
+        if (satchels <= 0) satchels = 1; /* backpack description */
+        st.owned |= (1u << ammo) | (1u << PA_WPN_SATCHEL);
+        st.init[ammo] = true;
+        st.clip[ammo] = 1; /* dm clipsize 1 */
+        st.reserve[ammo] = boxes > 1 ? boxes - 1 : 0;
+        st.init[PA_WPN_SATCHEL] = true;
+        st.clip[PA_WPN_SATCHEL] = 1;
+        st.reserve[PA_WPN_SATCHEL] = satchels > 1 ? satchels - 1 : 0;
+        Com_sprintf(classLog, sizeof(classLog),
+                    " classitem=%s x%i satchel x%i",
+                    pa_defs[ammo].name, boxes, satchels);
     }
     st.cur = primary;
     gi.Printf("PA_Kit: %s team=%s class=%s primary=[%i]%s "
-              "sidearm=%s grenade=%s x%i%s%s smoke=%i owned=%08x\n",
+              "sidearm=%s grenade=%s x%i%s smoke=%i owned=%08x\n",
               why, axis ? "axis" : "allies",
               cls >= 0 && cls < PA_NUM_CLASSES ? pa_classNames[cls]
                                                : "infantry",
               primary, pa_defs[primary].name, pa_defs[sidearm].name,
-              pa_defs[grenade].name, grenades,
-              classItem >= 0 ? " classitem=" : "",
-              classItem >= 0 ? pa_defs[classItem].name : "",
+              pa_defs[grenade].name, grenades, classLog,
               pa_defs[primary].addSmoke, st.owned);
 }
 
@@ -1893,8 +2501,1903 @@ static void PA_ApplySelection(int entnum, const char *why, int team)
     if (st.selWeapon < 0) {
         return;
     }
+    /* A selection carried across a gametype/team change must not
+       grant the other side's gun in a team mode. */
+    if ((g_gametype->integer == GT_TEAM || g_gametype->integer == GT_LIBERATION)
+        && ((team == TEAM_AXIS && st.selWeapon != 7 && st.selWeapon != 8
+             && st.selWeapon != 9 && st.selWeapon != 13 && st.selWeapon != 16)
+            || (team != TEAM_AXIS && (st.selWeapon == 7 || st.selWeapon == 8
+                                      || st.selWeapon == 9 || st.selWeapon == 13
+                                      || st.selWeapon == 16)))) {
+        st.selWeapon = team == TEAM_AXIS ? 8 : PA_DEFAULT_WEAPON;
+    }
     PA_GrantKit(st, team, st.selClass >= 0 ? st.selClass : 0,
                 st.selWeapon, why);
+}
+
+/* ---- PA backpack drop/swap + incapacitated/revive ----
+   Retail sources: global/mp_backpack.scr (drop on death
+   under dm_classesDeathDropBackpack, same-type walk-over
+   restock capped at the dm_* maxima, different-type swap
+   on Use-held with the old pack dropped, >20 packs pruned
+   on the 20s monitor, triggerable after 1s), the
+   *_backpack.hag trigger size (-8 -8 0)-(8 8 8),
+   Backpack:*_desc + TUTORIAL:EquipCorpsmanPouch/URIncap/
+   Swap* (abilities follow the pack; revive + self-heal
+   are corpsman-class only), dm_incapacitatedMaxHealth 25,
+   dm_corpsmanReviveTime 2.0, dm_finishingmovedist 100
+   (exe strings: finishing move = melee/grenade/headshot,
+   "Cant kill someone who is incapacitated without a
+   finishing move").  Revive health is not authored in
+   data/scripts: dm_corpsmanHealAmount capped at
+   max_health, the same grant a sulfa heal makes, flagged. */
+static int PA_ItemCount(const PAWeaponState &st, int idx)
+{
+    return PA_Owned(st, idx) && st.init[idx]
+               ? st.clip[idx] + st.reserve[idx] : 0;
+}
+static void PA_SetItemCount(PAWeaponState &st, int idx, int count)
+{
+    if (count < 0) count = 0;
+    st.owned |= (1u << idx);
+    st.init[idx] = true;
+    st.clip[idx] = count > 0 ? 1 : 0;
+    st.reserve[idx] = count > 1 ? count - 1 : 0;
+}
+static int PA_PackItem(int type, int team)
+{
+    bool axis = team == TEAM_AXIS;
+    switch (type) {
+    case 1: return PA_WPN_CORPSMAN_BAG;
+    case 2: return axis ? PA_WPN_MINE_AXIS : PA_WPN_MINE_ALLIED;
+    case 3: return axis ? PA_WPN_AMMO_AXIS : PA_WPN_AMMO_ALLIED;
+    default: return -1;
+    }
+}
+/* Mirror the class state onto script variables so map
+   scripts reading backpacktype/combatclass/sulfacount/
+   morphinecount/explosivepackcount/incapacitated (the
+   retail names) see the native truth. */
+static void PA_SyncClassVars(Player *player)
+{
+    if (!player) return;
+    PAWeaponState &st = PA_WeapState(player->entnum);
+    int cls = st.selClass >= 0 ? st.selClass : 0;
+    player->Vars()->SetVariable("combatclass", pa_classNames[cls]);
+    player->Vars()->SetVariable(
+        "backpacktype",
+        pa_classNames[st.backpackType >= 0 && st.backpackType < 4
+                          ? st.backpackType : 0]);
+    player->Vars()->SetVariable("sulfacount", st.sulfa);
+    player->Vars()->SetVariable("morphinecount", st.morphine);
+    player->Vars()->SetVariable("explosivepackcount",
+                                st.explosivePacks);
+    player->Vars()->SetVariable("incapacitated",
+                                st.incapacitated ? 1 : 0);
+    /* retail wounded/bleeding script names (mp_tutorial.scr
+       isWounded, playerprompts.scr isbleeding) */
+    player->Vars()->SetVariable("isWounded",
+                                st.bleeding ? 1 : 0);
+    player->Vars()->SetVariable("isbleeding",
+                                st.bleeding ? 1 : 0);
+}
+struct PABackpack {
+    Entity *ent;
+    int     type; /* 1 corpsman 2 engineer 3 ammotech */
+    int     sulfa, morphine, landmines, explosives;
+    int     ammoboxes, satchels;
+    int     ownerNum;
+    float   born;
+    float   nextMonitor;
+};
+static PABackpack pa_backpacks[32];
+static int PA_BackpackCount(void)
+{
+    int n = 0;
+    for (int i = 0; i < 32; i++) {
+        if (pa_backpacks[i].ent) n++;
+    }
+    return n;
+}
+static void PA_RemoveBackpack(PABackpack *bp, const char *why)
+{
+    if (!bp->ent) return;
+    gi.Printf("PA_Class: backpack %s removed (%s) left=%i\n",
+              pa_classNames[bp->type], why, PA_BackpackCount() - 1);
+    bp->ent->setSolidType(SOLID_NOT);
+    bp->ent->PostEvent(EV_Remove, 0);
+    bp->ent = NULL;
+}
+/* Drop the carried pack with its remaining consumables
+   (mp_backpack.scr counts).  Death drops honour
+   dm_classesDeathDropBackpack; a swap always drops the
+   old pack (script dropBackpack).  Infantry has no pack. */
+static bool PA_DropBackpack(Player *player, bool death)
+{
+    PAWeaponState &st = PA_WeapState(player->entnum);
+    int type = st.backpackType;
+    if (type < 1 || type > 3) return false;
+    if (PA_ClassCvar("dm_combatClassesEnabled", 1) == 0) return false;
+    if (death
+        && PA_ClassCvar("dm_classesDeathDropBackpack", 1) == 0) {
+        return false;
+    }
+    PABackpack *bp = NULL;
+    for (int i = 0; i < 32; i++) {
+        if (!pa_backpacks[i].ent) { bp = &pa_backpacks[i]; break; }
+    }
+    if (!bp) return false;
+    int team = (int)player->GetTeam();
+    Entity *ent = new Entity;
+    ent->setMoveType(MOVETYPE_NONE);
+    ent->setSolidType(SOLID_TRIGGER);
+    ent->edict->clipmask = MASK_PLAYERSOLID;
+    /* *_backpack.hag setsize "-8 -8 0" "8 8 8"; the pickup
+       scan widens to a player-touch radius (see tick). */
+    ent->setSize(Vector(-8, -8, 0), Vector(8, 8, 8));
+    Vector at = player->origin;
+    trace_t dn = G_Trace(at + Vector(0, 0, 32), vec_zero, vec_zero,
+                         at - Vector(0, 0, 256), player,
+                         MASK_PLAYERSOLID, false, "PA backpack floor");
+    if (dn.fraction < 1.0f) at = dn.endpos;
+    ent->setOrigin(at + Vector(0, 0, 4));
+    /* visible marker: cgame 'PG' -> renderer draws the class
+       item's retail .gr2 (the *_backpack.gr2 itself is not
+       in the PG table yet) */
+    int item = PA_PackItem(type, team);
+    ent->edict->s.skinNum = item + 1;
+    ent->edict->s.eFlags |= EF_PA_FIRING;
+    bp->ent = ent;
+    bp->type = type;
+    bp->sulfa = st.sulfa;
+    bp->morphine = st.morphine;
+    bp->landmines = PA_ItemCount(
+        st, team == TEAM_AXIS ? PA_WPN_MINE_AXIS : PA_WPN_MINE_ALLIED);
+    bp->explosives = st.explosivePacks;
+    bp->ammoboxes = PA_ItemCount(
+        st, team == TEAM_AXIS ? PA_WPN_AMMO_AXIS : PA_WPN_AMMO_ALLIED);
+    bp->satchels = PA_ItemCount(st, PA_WPN_SATCHEL);
+    bp->ownerNum = player->entnum;
+    bp->born = level.time;
+    bp->nextMonitor = level.time + 20.0f;
+    gi.Printf("PA_Class: %s dropped %s backpack at (%.0f %.0f %.0f) "
+              "sulfa=%i morphine=%i mines=%i packs=%i boxes=%i "
+              "satchels=%i total=%i (%s)\n",
+              player->client ? player->client->pers.netname : "?",
+              pa_classNames[type], at.x, at.y, at.z, bp->sulfa,
+              bp->morphine, bp->landmines, bp->explosives,
+              bp->ammoboxes, bp->satchels, PA_BackpackCount(),
+              death ? "death" : "swap");
+    return true;
+}
+/* Give the slot-3 item(s) for a pack type with the given
+   consumable counts, removing the previous pack's items.
+   Swap counts come from the dropped pack (script sets, not
+   adds); class-gated counts (morphine/landmines/satchels)
+   only land for the matching combat class. */
+static void PA_GivePack(Player *player, int type, PABackpack *bp)
+{
+    PAWeaponState &st = PA_WeapState(player->entnum);
+    int team = (int)player->GetTeam();
+    bool axis = team == TEAM_AXIS;
+    for (int i = PA_WPN_SATCHEL; i <= PA_WPN_AMMO_AXIS; i++) {
+        st.owned &= ~(1u << i);
+        st.init[i] = false;
+        st.clip[i] = st.reserve[i] = 0;
+    }
+    st.sulfa = st.morphine = st.explosivePacks = 0;
+    st.healDone = 0;
+    st.healTarget = -1;
+    st.defuseDone = 0;
+    st.defuseMine = -1;
+    st.backpackType = type;
+    if (type == 1) {
+        st.owned |= (1u << PA_WPN_CORPSMAN_BAG);
+        st.sulfa = bp ? bp->sulfa
+                      : (int)PA_ClassCvar("dm_corpsmanMaxSulfa", 8);
+        st.morphine = st.selClass == 1
+                          ? (bp ? bp->morphine
+                                : (int)PA_ClassCvar(
+                                      "dm_corpsmanMaxMorphine", 6))
+                          : 0;
+        st.init[PA_WPN_CORPSMAN_BAG] = true;
+        st.clip[PA_WPN_CORPSMAN_BAG] = st.sulfa;
+        st.reserve[PA_WPN_CORPSMAN_BAG] = st.morphine;
+    } else if (type == 2) {
+        int mine = axis ? PA_WPN_MINE_AXIS : PA_WPN_MINE_ALLIED;
+        int mines = st.selClass == 2 ? (bp ? bp->landmines : 4) : 0;
+        PA_SetItemCount(st, mine, mines);
+        st.explosivePacks = bp ? bp->explosives
+                               : (int)PA_ClassCvar(
+                                     "dm_engineerMaxExplosives", 4);
+    } else if (type == 3) {
+        int ammo = axis ? PA_WPN_AMMO_AXIS : PA_WPN_AMMO_ALLIED;
+        PA_SetItemCount(st, ammo, bp ? bp->ammoboxes : 10);
+        if (st.selClass == 3) {
+            PA_SetItemCount(st, PA_WPN_SATCHEL,
+                            bp ? bp->satchels : 1);
+        }
+    }
+    int item = PA_PackItem(type, team);
+    if (item >= 0 && PA_Owned(st, item)) {
+        PA_SelectWeapon(st, item, "backpack swap");
+    } else if (st.selWeapon >= 0) {
+        PA_SelectWeapon(st, st.selWeapon, "backpack swap");
+    }
+    PA_SyncClassVars(player);
+    gi.Printf("PA_Class: %s now carries %s backpack sulfa=%i "
+              "morphine=%i packs=%i class=%s\n",
+              player->client ? player->client->pers.netname : "?",
+              pa_classNames[type], st.sulfa, st.morphine,
+              st.explosivePacks,
+              st.selClass >= 0 ? pa_classNames[st.selClass] : "?");
+}
+/* Same-type walk-over restock (mp_backpack.scr *_trigger
+   first branch): capped takes, pack removed only if
+   something was actually taken. */
+static bool PA_RestockFromPack(Player *player, PABackpack *bp)
+{
+    PAWeaponState &st = PA_WeapState(player->entnum);
+    int team = (int)player->GetTeam();
+    bool took = false;
+    char msg[128] = "";
+    if (bp->type == 1) {
+        int maxSulfa = (int)PA_ClassCvar("dm_corpsmanMaxSulfa", 8);
+        if (bp->sulfa > 0 && st.sulfa < maxSulfa) {
+            int take = bp->sulfa < maxSulfa - st.sulfa
+                           ? bp->sulfa : maxSulfa - st.sulfa;
+            st.sulfa += take;
+            bp->sulfa -= take;
+            st.clip[PA_WPN_CORPSMAN_BAG] = st.sulfa;
+            Com_sprintf(msg, sizeof(msg), "You picked up %i sulfa powder.",
+                        take);
+            took = true;
+        }
+        int maxMorph = (int)PA_ClassCvar("dm_corpsmanMaxMorphine", 6);
+        if (st.selClass == 1 && bp->morphine > 0
+            && st.morphine < maxMorph) {
+            int take = bp->morphine < maxMorph - st.morphine
+                           ? bp->morphine : maxMorph - st.morphine;
+            st.morphine += take;
+            bp->morphine -= take;
+            st.reserve[PA_WPN_CORPSMAN_BAG] = st.morphine;
+            if (!msg[0]) {
+                Com_sprintf(msg, sizeof(msg),
+                            "You picked up %i morphine syrettes.", take);
+            }
+            took = true;
+        }
+    } else if (bp->type == 2) {
+        int mine = team == TEAM_AXIS ? PA_WPN_MINE_AXIS
+                                     : PA_WPN_MINE_ALLIED;
+        int have = PA_ItemCount(st, mine);
+        /* maxgiveableammo landmine: no authored cap in data;
+           the placed-mine cap is 8, used as the carry cap */
+        if (st.selClass == 2 && bp->landmines > 0 && have < 8) {
+            int take = bp->landmines < 8 - have ? bp->landmines
+                                                : 8 - have;
+            PA_SetItemCount(st, mine, have + take);
+            bp->landmines -= take;
+            Com_sprintf(msg, sizeof(msg), "You picked up %i landmines",
+                        take);
+            took = true;
+        }
+        int maxPacks = (int)PA_ClassCvar("dm_engineerMaxExplosives", 4);
+        if (bp->explosives > 0 && st.explosivePacks < maxPacks) {
+            int take = bp->explosives < maxPacks - st.explosivePacks
+                           ? bp->explosives
+                           : maxPacks - st.explosivePacks;
+            st.explosivePacks += take;
+            bp->explosives -= take;
+            if (!msg[0]) {
+                Com_sprintf(msg, sizeof(msg),
+                            "You picked up %i explosives.", take);
+            }
+            took = true;
+        }
+    } else if (bp->type == 3) {
+        int ammo = team == TEAM_AXIS ? PA_WPN_AMMO_AXIS
+                                     : PA_WPN_AMMO_ALLIED;
+        int have = PA_ItemCount(st, ammo);
+        int maxBoxes = (int)PA_ClassCvar("dm_ammoboxes_count_max", 0);
+        if (maxBoxes <= 0) maxBoxes = 10; /* sp startammo cap */
+        if (st.selClass == 3 && bp->satchels > 0
+            && PA_ItemCount(st, PA_WPN_SATCHEL) < 1) {
+            PA_SetItemCount(st, PA_WPN_SATCHEL, 1);
+            bp->satchels--;
+            Com_sprintf(msg, sizeof(msg),
+                        "You picked up 1 satchel charges");
+            took = true;
+        }
+        if (bp->ammoboxes > 0 && have < maxBoxes) {
+            int take = bp->ammoboxes < maxBoxes - have
+                           ? bp->ammoboxes : maxBoxes - have;
+            PA_SetItemCount(st, ammo, have + take);
+            bp->ammoboxes -= take;
+            if (!msg[0]) {
+                Com_sprintf(msg, sizeof(msg),
+                            "You picked up %i ammoboxes", take);
+            }
+            took = true;
+        }
+    }
+    if (took) {
+        gi.Printf("PA_Class: %s restocked from %s backpack sulfa=%i "
+                  "morphine=%i packs=%i\n",
+                  player->client ? player->client->pers.netname : "?",
+                  pa_classNames[bp->type], st.sulfa, st.morphine,
+                  st.explosivePacks);
+        if (!G_IsBot(player->edict) && msg[0]) {
+            gi.centerprintf(player->edict, "%s", msg);
+        }
+        PA_SyncClassVars(player);
+    }
+    return took;
+}
+/* Per-frame pack scan (called once per frame from the PA
+   think block): 1s trigger delay, 20s monitor pruning
+   above 20 packs, same-type restock on touch, different
+   type swap while Use is held (script useslot loop).
+   Touch radius 48: the .hag trigger is 16 wide, a player
+   bbox touch is wider; 48 matches the ammobox pickup. */
+static float pa_backpacksTicked = -1;
+static void PA_TickBackpacks(void)
+{
+    if (pa_backpacksTicked == level.time) return;
+    if (level.time < pa_backpacksTicked) {
+        for (int i = 0; i < 32; i++) pa_backpacks[i].ent = NULL;
+    }
+    pa_backpacksTicked = level.time;
+    for (int i = 0; i < 32; i++) {
+        PABackpack *bp = &pa_backpacks[i];
+        if (!bp->ent) continue;
+        if (level.time >= bp->nextMonitor) {
+            bp->nextMonitor = level.time + 20.0f;
+            if (PA_BackpackCount() > 20) {
+                PA_RemoveBackpack(bp, "monitor >20");
+                continue;
+            }
+        }
+        if (level.time - bp->born < 1.0f) continue;
+        for (int c = 0; c < game.maxclients && bp->ent; c++) {
+            gentity_t *e = &g_entities[c];
+            if (!e->inuse || !e->client || !e->entity
+                || !e->entity->IsSubclassOfPlayer()
+                || e->entity->deadflag != DEAD_NO) continue;
+            Player *pl = static_cast<Player *>(e->entity);
+            if (pl->IsSpectator()) continue;
+            PAWeaponState &st = PA_WeapState(c);
+            if (st.incapacitated) continue;
+            Vector d = pl->origin - bp->ent->origin;
+            if (fabs(d.z) >= 64.0f
+                || d.x * d.x + d.y * d.y >= 48.0f * 48.0f) {
+                continue;
+            }
+            if (st.backpackType == bp->type) {
+                if (PA_RestockFromPack(pl, bp)) {
+                    PA_RemoveBackpack(bp, "restock pickup");
+                }
+            } else if (pl->GetButtons() & BUTTON_USE) {
+                /* swap: drop the old pack first (script
+                   dropBackpack), then take this one.  The
+                   dropped pack's 1s trigger delay stops an
+                   instant re-swap bounce. */
+                PABackpack taken = *bp;
+                PA_RemoveBackpack(bp, "swap pickup");
+                PA_DropBackpack(pl, false);
+                if (!G_IsBot(pl->edict)) {
+                    gi.centerprintf(
+                        pl->edict, "You picked up a%s %s backpack",
+                        taken.type == 3 ? "n" : "",
+                        pa_classNames[taken.type]);
+                }
+                gi.Printf("PA_Class: %s swapped backpack -> %s\n",
+                          pl->client ? pl->client->pers.netname : "?",
+                          pa_classNames[taken.type]);
+                PA_GivePack(pl, taken.type, &taken);
+            } else if (!G_IsBot(pl->edict)
+                       && level.time >= st.packPromptAt) {
+                st.packPromptAt = level.time + 3.0f;
+                gi.centerprintf(
+                    pl->edict,
+                    "Hold Use to pick up the %s backpack",
+                    pa_classNames[bp->type]);
+            }
+        }
+    }
+}
+/* Lethal-damage intercept (Sentient::ArmorDamage): team
+   modes with classes on down the player instead of
+   killing.  Already incapacitated: only a finishing move
+   (melee, grenade/satchel, headshot, within
+   dm_finishingmovedist of the attacker) or tap-out kills;
+   other damage is absorbed by the incapacitated pool
+   floor.  Returns true when death was averted/absorbed. */
+bool PA_TryIncapacitate(Entity *victim, Entity *attacker,
+                        int meansofdeath, int location)
+{
+    if (!victim || !victim->IsSubclassOfPlayer()) return false;
+    if (!PA_IsPacificMap()) return false;
+    if (g_gametype->integer != GT_TEAM
+        && g_gametype->integer != GT_LIBERATION) {
+        return false;
+    }
+    if (PA_ClassCvar("dm_combatClassesEnabled", 1) == 0) return false;
+    if (meansofdeath == MOD_TELEFRAG) return false;
+    Player *pl = static_cast<Player *>(victim);
+    if (pl->IsSpectator() || pl->deadflag != DEAD_NO) return false;
+    PAWeaponState &st = PA_WeapState(pl->entnum);
+    if (st.incapacitated) {
+        bool finishing = meansofdeath == MOD_BASH
+                         || meansofdeath == MOD_GRENADE
+                         || location == HITLOC_HEAD
+                         || location == HITLOC_HELMET;
+        float dist = attacker
+                         ? (attacker->origin - pl->origin).length()
+                         : 0.0f;
+        if (finishing
+            && dist <= PA_ClassCvar("dm_finishingmovedist", 100)) {
+            gi.Printf("PA_Class: %s finishing move on incapacitated "
+                      "%s mod=%i loc=%i dist=%.0f\n",
+                      attacker && attacker->IsSubclassOfPlayer()
+                          && static_cast<Player *>(attacker)->client
+                          ? static_cast<Player *>(attacker)
+                                ->client->pers.netname
+                          : "?",
+                      pl->client ? pl->client->pers.netname : "?",
+                      meansofdeath, location, dist);
+            return false; /* death proceeds */
+        }
+        /* absorbed: pool floor, still down */
+        pl->health = PA_ClassCvar("dm_incapacitatedMaxHealth", 25);
+        gi.Printf("PA_Class: incapacitated %s absorbed hit mod=%i "
+                  "(no finishing move)\n",
+                  pl->client ? pl->client->pers.netname : "?",
+                  meansofdeath);
+        return true;
+    }
+    st.incapacitated = true;
+    st.incapSince = level.time;
+    st.incapAttacker = attacker && attacker != victim
+                           ? attacker->entnum : -1;
+    st.incapMod = meansofdeath;
+    st.healDone = 0;
+    st.healTarget = -1;
+    st.chargeStart = 0;
+    PA_CancelReload(st, "incapacitated");
+    pl->health = PA_ClassCvar("dm_incapacitatedMaxHealth", 25);
+    pl->velocity = vec_zero;
+    gi.Printf("PA_Class: %s incapacitated by %s mod=%i health=%.0f\n",
+              pl->client ? pl->client->pers.netname : "?",
+              attacker && attacker->IsSubclassOfPlayer()
+                      && static_cast<Player *>(attacker)->client
+                  ? static_cast<Player *>(attacker)
+                        ->client->pers.netname
+                  : "world",
+              meansofdeath, pl->health);
+    if (!G_IsBot(pl->edict)) {
+        /* DMSlugline:IncapacitatedTapOut / TUTORIAL:URIncap */
+        gi.centerprintf(pl->edict,
+                        "You are incapacitated. Wait for a corpsman, "
+                        "or press Use to tap out.");
+    }
+    PA_SyncClassVars(pl);
+    return true;
+}
+/* Tap-out: Use while incapacitated dies for real (the
+   stored attacker/mod keep the obituary honest), which
+   drops the backpack and starts the respawn countdown. */
+static void PA_TapOut(Player *player)
+{
+    PAWeaponState &st = PA_WeapState(player->entnum);
+    if (!st.incapacitated) return;
+    st.incapacitated = false;
+    gi.Printf("PA_Class: %s tapped out after %.1fs incapacitated\n",
+              player->client ? player->client->pers.netname : "?",
+              level.time - st.incapSince);
+    PA_SyncClassVars(player);
+    Entity *attacker = st.incapAttacker >= 0
+                           ? G_GetEntity(st.incapAttacker) : NULL;
+    if (!attacker) attacker = player;
+    Event *ev = new Event(EV_Killed, 10);
+    ev->AddEntity(attacker);
+    ev->AddFloat(player->max_health);
+    ev->AddEntity(attacker);
+    ev->AddVector(player->origin);
+    ev->AddVector(vec_zero);
+    ev->AddVector(Vector(0, 0, 1));
+    ev->AddInteger(0);
+    ev->AddInteger(0);
+    ev->AddInteger(st.incapMod);
+    ev->AddInteger(HITLOC_GENERAL);
+    player->health = 0;
+    player->ProcessEvent(ev);
+    /* bots: delegate_killed never fired (no damage event);
+       BotController re-rolls on seeing the dead state */
+}
+
+
+/* ---- PA bleeding / bandage (retail MP) ----
+   Evidence in retail data (pak0): global/mp_tutorial.scr
+   posts u_r_injured when isWounded==1, not incapacitated,
+   and sv_disablebleeding is 0 (exe default 1; the shipped
+   configs/*Server.cfg set it 0); dm_unhealthyIconThreshold
+   0.5 (mp_tuning.scr, commented) + the tutorial's "was for
+   health < 50" give the wounded threshold; default.cfg
+   binds b to "bandage" (player_bandage event,
+   Slugline:BandageApplied, ui_bandage_used in the exe);
+   configs set dm_bandagespeed 2.0 ("speed at which
+   bandages can be applied" -- read as seconds, flagged)
+   and dm_bleedtodeath 0 ("allow players to bleed to death
+   when they take aggravated wounds").  No bleed drain
+   rate, aggravated-wound trigger, or bandage heal amount
+   is authored in scripts/.hag/cfgs (bleeding_manager.scr
+   is grunt/heartbeat/breath sounds only; the MP
+   player_bleed alias is sound/null.wav), so this models
+   the wounded/bleeding state + bandage channel only and
+   invents no drain: with the retail default
+   dm_bleedtodeath 0 there is no authored health loss to
+   apply.  Bandaging stops the bleeding (latch) without
+   healing; fresh damage reopens it, healing back over
+   the threshold clears it.  Bots bandage themselves
+   (retail had no bots; same mechanism a human drives). */
+static bool PA_BleedingEnabled(void)
+{
+    /* exe default sv_disablebleeding 1; server cfgs set 0 */
+    return PA_ClassCvar("sv_disablebleeding", 1) == 0;
+}
+static void PA_StartBandage(Player *player, PAWeaponState &pw)
+{
+    if (!pw.bleeding || pw.bandageDone) return;
+    float t = PA_ClassCvar("dm_bandagespeed", 2.0f);
+    if (t <= 0) t = 2.0f;
+    pw.bandageDone = level.time + t;
+    gi.Printf("PA_Class: %s applying bandage in %.1fs "
+              "health=%.0f/%.0f\n",
+              player->client ? player->client->pers.netname : "?",
+              t, player->health, player->max_health);
+    if (!G_IsBot(player->edict)) {
+        gi.centerprintf(player->edict, "Applying bandage...");
+    }
+}
+qboolean PA_BandageCommand(gentity_t *ent)
+{
+    Player *me = ent && ent->entity
+                     && ent->entity->IsSubclassOfPlayer()
+                     ? static_cast<Player *>(ent->entity) : NULL;
+    if (!me) {
+        for (int i = 0; i < game.maxclients && !me; i++) {
+            gentity_t *e = &g_entities[i];
+            if (e->inuse && e->client && !G_IsBot(e) && e->entity
+                && e->entity->IsSubclassOfPlayer()) {
+                me = static_cast<Player *>(e->entity);
+            }
+        }
+    }
+    if (!me || me->IsSpectator() || me->deadflag != DEAD_NO) {
+        return qfalse;
+    }
+    PAWeaponState &pw = PA_WeapState(me->entnum);
+    if (!pw.bleeding) {
+        gi.Printf("PA_Class: %s bandage denied, not bleeding "
+                  "health=%.0f/%.0f\n",
+                  me->client ? me->client->pers.netname : "?",
+                  me->health, me->max_health);
+        if (!G_IsBot(me->edict)) {
+            gi.centerprintf(me->edict, "You are not bleeding");
+        }
+        return qtrue;
+    }
+    PA_StartBandage(me, pw);
+    return qtrue;
+}
+static void PA_TickBleeding(Player *player, PAWeaponState &pw)
+{
+    float thresh = PA_ClassCvar("dm_unhealthyIconThreshold",
+                                 0.5f);
+    bool wounded = PA_BleedingEnabled() && !pw.incapacitated
+                   && player->health > 0
+                   && player->max_health > 0
+                   && player->health
+                          < thresh * player->max_health;
+    /* fresh damage reopens a bandaged wound */
+    if (pw.lastHealth >= 0
+        && player->health < pw.lastHealth - 0.5f) {
+        pw.bandaged = false;
+    }
+    pw.lastHealth = player->health;
+    if (!wounded) {
+        if (pw.bleeding || pw.bandageDone) {
+            gi.Printf("PA_Class: %s bleeding cleared "
+                      "health=%.0f/%.0f incap=%i\n",
+                      player->client
+                          ? player->client->pers.netname : "?",
+                      player->health, player->max_health,
+                      pw.incapacitated ? 1 : 0);
+            pw.bleeding = false;
+            pw.bandageDone = 0;
+            PA_SyncClassVars(player);
+        }
+        pw.bandaged = false;
+        return;
+    }
+    if (!pw.bleeding && !pw.bandaged) {
+        pw.bleeding = true;
+        gi.Printf("PA_Class: %s wounded/bleeding "
+                  "health=%.0f/%.0f threshold=%.2f "
+                  "bleedtodeath=%g\n",
+                  player->client ? player->client->pers.netname
+                                 : "?",
+                  player->health, player->max_health, thresh,
+                  PA_ClassCvar("dm_bleedtodeath", 0));
+        PA_SyncClassVars(player);
+    }
+    if (!pw.bleeding) return;
+    if (pw.bandageDone) {
+        if (level.time >= pw.bandageDone) {
+            pw.bandageDone = 0;
+            pw.bleeding = false;
+            pw.bandaged = true;
+            gi.Printf("PA_Class: %s bandage applied, bleeding "
+                      "stopped health=%.0f/%.0f\n",
+                      player->client
+                          ? player->client->pers.netname : "?",
+                      player->health, player->max_health);
+            if (!G_IsBot(player->edict)) {
+                /* Slugline:BandageApplied */
+                gi.centerprintf(player->edict, "Bandage applied");
+            }
+            PA_SyncClassVars(player);
+        }
+        return;
+    }
+    if (G_IsBot(player->edict)) {
+        PA_StartBandage(player, pw);
+    } else if (level.time >= pw.bleedPromptAt) {
+        pw.bleedPromptAt = level.time + 8.0f;
+        /* Slugline:PressKeyToBandage (playerprompts.scr
+           re-prompts every 8s while bleeding) */
+        gi.centerprintf(player->edict,
+                        "You are wounded! Press B to bandage.");
+    }
+}
+
+/* ---- PA class backpack use ----
+   Retail mechanism (pak5 data): class items are slot-3
+   weapons fired with attack -- corpsman_bag clickitem
+   (TUTORIAL:EquipCorpsmanPouch: Fire heals yourself,
+   Alt-Fire revives or heals teammates near you; sulfa
+   heals, morphine revives, revive/self-heal corpsman
+   class only), ammo_satchel ammobox throw (+ Alt-Fire
+   MG supply), engineer landmines with spotting, stepped
+   noose + Use defuse, bury/hide.  Values: .hag
+   range/delay/projectile + dm_* cvar defaults
+   (PA_ClassCvar) + global/landmine.scr. */
+static bool PA_SameSide(Player *a, Player *b)
+{
+    if (g_gametype->integer != GT_TEAM
+        && g_gametype->integer != GT_LIBERATION) {
+        return true; /* FFA: no sides */
+    }
+    return a->GetTeam() == b->GetTeam();
+}
+static Player *PA_FindPatient(Player *player, float range,
+                              const Vector &fwd)
+{
+    Player *best = NULL;
+    float bestDist = range;
+    for (int c = 0; c < game.maxclients; c++) {
+        gentity_t *e = &g_entities[c];
+        if (!e->inuse || !e->client || !e->entity
+            || !e->entity->IsSubclassOfPlayer()
+            || e->entity == player
+            || e->entity->deadflag != DEAD_NO) continue;
+        Player *pl = static_cast<Player *>(e->entity);
+        if (pl->IsSpectator() || pl->health >= pl->max_health
+            || PA_WeapState(c).incapacitated
+            || !PA_SameSide(player, pl)) continue;
+        Vector to = pl->origin - player->origin;
+        float dist = to.length();
+        if (dist < bestDist && dist > 0.01f
+            && (to.x * fwd.x + to.y * fwd.y + to.z * fwd.z) / dist
+                   > 0.5f) {
+            bestDist = dist;
+            best = pl;
+        }
+    }
+    return best;
+}
+static Player *PA_FindIncap(Player *player, float range,
+                            const Vector &fwd)
+{
+    Player *best = NULL;
+    float bestDist = range;
+    for (int c = 0; c < game.maxclients; c++) {
+        gentity_t *e = &g_entities[c];
+        if (!e->inuse || !e->client || !e->entity
+            || !e->entity->IsSubclassOfPlayer()
+            || e->entity == player
+            || e->entity->deadflag != DEAD_NO) continue;
+        Player *pl = static_cast<Player *>(e->entity);
+        if (pl->IsSpectator() || !PA_WeapState(c).incapacitated
+            || !PA_SameSide(player, pl)) continue;
+        Vector to = pl->origin - player->origin;
+        float dist = to.length();
+        if (dist < bestDist && dist > 0.01f
+            && (to.x * fwd.x + to.y * fwd.y + to.z * fwd.z) / dist
+                   > 0.5f) {
+            bestDist = dist;
+            best = pl;
+        }
+    }
+    return best;
+}
+static void PA_StartHeal(Player *player, PAWeaponState &pw,
+                         Player *patient, bool self,
+                         bool revive = false)
+{
+    pw.healSelf = self;
+    pw.healRevive = revive;
+    pw.healTarget = self ? -1 : patient->entnum;
+    float t = revive ? PA_ClassCvar("dm_corpsmanReviveTime", 2.0f)
+                     : PA_ClassCvar("dm_corpsmanHealTime", 2.0f);
+    pw.healDone = level.time + t;
+    player->Sound("snd_medic_heal01", CHAN_WEAPON, 1.0f, 300.0f);
+    gi.Printf("PA_Class: %s %s %s sulfa=%i morphine=%i done in %.1fs\n",
+              player->client ? player->client->pers.netname : "?",
+              revive ? "reviving" : "healing",
+              self ? "self"
+                   : (patient->client ? patient->client->pers.netname
+                                      : "?"),
+              pw.sulfa, pw.morphine, t);
+    if (!G_IsBot(player->edict)) {
+        gi.centerprintf(player->edict,
+                        revive ? "Reviving teammate..."
+                        : self ? "Healing yourself..."
+                               : "Healing teammate...");
+    }
+}
+/* Corpsman bag tick (TUTORIAL:EquipCorpsmanPouch):
+   Fire heals yourself (corpsman class only, sulfa);
+   Alt-Fire heals the wounded teammate in front within
+   the .hag bulletrange 100 (any pack holder, sulfa) or
+   revives the incapacitated teammate there (corpsman
+   class only, morphine, dm_corpsmanReviveTime).
+   dm_corpsmanAttentionDist 400 is the attention/alert
+   distance bots seek patients at.  Channel while the
+   button is held and the patient stays in range; grants
+   dm_corpsmanHealAmount capped at max_health.  Bots
+   hold automatically. */
+static void PA_TickCorpsman(Player *player, PAWeaponState &pw,
+                            int buttons, int newButtons,
+                            const Vector &fwd)
+{
+    const PAWeaponDef &def = pa_defs[PA_WPN_CORPSMAN_BAG];
+    float range = def.range > 0 ? def.range : 100.0f;
+    bool bot = G_IsBot(player->edict) != 0;
+    if (pw.healDone) {
+        bool held = bot || (buttons & (BUTTON_ATTACKLEFT
+                                       | BUTTON_ATTACKRIGHT)) != 0;
+        Player *patient = player;
+        bool ok = held && (pw.healRevive ? pw.morphine > 0
+                                         : pw.sulfa > 0);
+        if (ok && !pw.healSelf) {
+            gentity_t *e = pw.healTarget >= 0
+                               ? &g_entities[pw.healTarget] : NULL;
+            if (!e || !e->inuse || !e->entity
+                || !e->entity->IsSubclassOfPlayer()
+                || e->entity->deadflag != DEAD_NO) {
+                ok = false;
+            } else {
+                patient = static_cast<Player *>(e->entity);
+                if ((patient->origin - player->origin).length()
+                    > range + 32.0f) {
+                    ok = false;
+                }
+                if (pw.healRevive
+                    && !PA_WeapState(patient->entnum).incapacitated) {
+                    ok = false;
+                }
+            }
+        }
+        if (!ok) {
+            gi.Printf("PA_Class: %s %s cancelled held=%i sulfa=%i "
+                      "morphine=%i\n",
+                      player->client ? player->client->pers.netname
+                                     : "?",
+                      pw.healRevive ? "revive" : "heal",
+                      held ? 1 : 0, pw.sulfa, pw.morphine);
+            pw.healDone = 0;
+            pw.healTarget = -1;
+            pw.healRevive = false;
+            if (bot && pw.selWeapon >= 0) {
+                PA_SelectWeapon(pw, pw.selWeapon, "bot heal cancel");
+            }
+            return;
+        }
+        if (level.time < pw.healDone) return;
+        bool revive = pw.healRevive;
+        pw.healDone = 0;
+        pw.healTarget = -1;
+        pw.healRevive = false;
+        if (revive) {
+            pw.morphine--;
+            pw.reserve[PA_WPN_CORPSMAN_BAG] = pw.morphine;
+            PAWeaponState &ps = PA_WeapState(patient->entnum);
+            ps.incapacitated = false;
+            ps.incapAttacker = -1;
+            patient->health = 0; /* grant below is the revive pool */
+            PA_SyncClassVars(patient);
+        } else {
+            pw.sulfa--;
+            pw.clip[PA_WPN_CORPSMAN_BAG] = pw.sulfa;
+        }
+        float amount = PA_ClassCvar("dm_corpsmanHealAmount", 125);
+        float before = patient->health;
+        patient->health += amount;
+        if (patient->health > patient->max_health) {
+            patient->health = patient->max_health;
+        }
+        PA_SyncClassVars(player);
+        player->Sound("snd_medic_heal01", CHAN_WEAPON, 1.0f, 300.0f);
+        gi.Printf("PA_Class: %s %s %s %.0f->%.0f (+%.0f) "
+                  "sulfa=%i morphine=%i\n",
+                  player->client ? player->client->pers.netname : "?",
+                  revive ? "revived" : "healed",
+                  patient->client ? patient->client->pers.netname : "?",
+                  before, patient->health, patient->health - before,
+                  pw.sulfa, pw.morphine);
+        if (!G_IsBot(player->edict)) {
+            if (revive) {
+                gi.centerprintf(player->edict,
+                                "Revived %s  morphine %i",
+                                patient->client
+                                    ? patient->client->pers.netname
+                                    : "?",
+                                pw.morphine);
+            } else {
+                gi.centerprintf(player->edict,
+                                "Healed %s (+%.0f)  sulfa %i",
+                                patient->client
+                                    ? patient->client->pers.netname
+                                    : "?",
+                                patient->health - before, pw.sulfa);
+            }
+        }
+        if (patient != player && !G_IsBot(patient->edict)) {
+            gi.centerprintf(patient->edict,
+                            revive ? "Revived by %s"
+                                   : "Healed by %s (+%.0f)",
+                            player->client
+                                ? player->client->pers.netname : "?",
+                            patient->health - before);
+        }
+        pw.nextFire = level.time + def.delay;
+        if (bot && pw.selWeapon >= 0) {
+            PA_SelectWeapon(pw, pw.selWeapon, "bot heal done");
+        }
+        return;
+    }
+    if (level.time < pw.nextFire) return;
+    bool newL = (newButtons & BUTTON_ATTACKLEFT) != 0;
+    bool newR = (newButtons & BUTTON_ATTACKRIGHT) != 0;
+    if (!newL && !newR) return;
+    if (newR) {
+        /* Alt-Fire: revive first, then heal a teammate */
+        Player *down = PA_FindIncap(player, range, fwd);
+        if (down) {
+            if (pw.selClass != 1) {
+                if (!bot) {
+                    gi.centerprintf(player->edict,
+                                    "Only a corpsman can revive");
+                }
+                gi.Printf("PA_Class: %s revive denied, not corpsman "
+                          "class (pack=%s)\n",
+                          player->client ? player->client->pers.netname
+                                         : "?",
+                          pa_classNames[pw.backpackType]);
+                pw.nextFire = level.time + 0.3f;
+                return;
+            }
+            if (pw.morphine <= 0) {
+                if (def.noAmmoSound[0]) {
+                    player->Sound(def.noAmmoSound, CHAN_WEAPON, 1.0f,
+                                  300.0f);
+                }
+                if (!bot) {
+                    gi.centerprintf(player->edict, "No morphine left");
+                }
+                gi.Printf("PA_Class: %s revive denied, no morphine\n",
+                          player->client ? player->client->pers.netname
+                                         : "?");
+                pw.nextFire = level.time + 0.3f;
+                return;
+            }
+            PA_StartHeal(player, pw, down, false, true);
+            return;
+        }
+        Player *patient = PA_FindPatient(player, range, fwd);
+        if (patient) {
+            if (pw.sulfa <= 0) {
+                if (!bot) {
+                    gi.centerprintf(player->edict, "No sulfa left");
+                }
+                gi.Printf("PA_Class: %s heal denied, no sulfa\n",
+                          player->client ? player->client->pers.netname
+                                         : "?");
+                pw.nextFire = level.time + 0.3f;
+                return;
+            }
+            PA_StartHeal(player, pw, patient, false);
+            return;
+        }
+        if (!bot) {
+            gi.centerprintf(player->edict,
+                            "No wounded teammate in range");
+        }
+        pw.nextFire = level.time + 0.3f;
+        return;
+    }
+    /* Fire: heal yourself, corpsman class only */
+    if (pw.selClass != 1) {
+        if (!bot) {
+            gi.centerprintf(player->edict,
+                            "Only a corpsman can heal themselves; "
+                            "Alt-Fire heals teammates");
+        }
+        gi.Printf("PA_Class: %s self-heal denied, not corpsman "
+                  "class (pack=%s)\n",
+                  player->client ? player->client->pers.netname : "?",
+                  pa_classNames[pw.backpackType]);
+        pw.nextFire = level.time + 0.3f;
+        return;
+    }
+    if (pw.sulfa <= 0) {
+        if (def.noAmmoSound[0]) {
+            player->Sound(def.noAmmoSound, CHAN_WEAPON, 1.0f, 300.0f);
+        }
+        if (!bot) gi.centerprintf(player->edict, "No sulfa left");
+        gi.Printf("PA_Class: %s heal denied, no sulfa\n",
+                  player->client ? player->client->pers.netname : "?");
+        pw.nextFire = level.time + 0.3f;
+        return;
+    }
+    if (player->health >= player->max_health) {
+        /* COMBATCLASS:HealSelfAlreadyFull */
+        if (!bot) {
+            gi.centerprintf(player->edict,
+                            "You can't heal yourself - you're at "
+                            "full health.");
+        }
+        gi.Printf("PA_Class: %s self-heal denied (full health)\n",
+                  player->client ? player->client->pers.netname : "?");
+        pw.nextFire = level.time + 0.3f;
+        return;
+    }
+    PA_StartHeal(player, pw, player, true);
+}
+/* Ammotech resupply: dm_cornucopiaAmmo 1 = every owned gun,
+   0 = weapon in hand only; dm_fullRestockAmmo 1 = reserve
+   topped to the .hag startammo total, 0 = one clip.
+   Class items/grenades are not restocked (no authored
+   rule; prevents box->box loops).  Returns rounds granted. */
+static int PA_RestockPlayer(Player *player, const char *why)
+{
+    if (!player || player->IsSpectator() || player->IsDead()) return 0;
+    PAWeaponState &st = PA_WeapState(player->entnum);
+    bool cornucopia = PA_ClassCvar("dm_cornucopiaAmmo", 1) != 0;
+    bool full = PA_ClassCvar("dm_fullRestockAmmo", 1) != 0;
+    int granted = 0;
+    for (int i = 0; i < 20; i++) {
+        if (!PA_Owned(st, i) || !st.init[i]) continue;
+        if (!cornucopia && i != st.cur) continue;
+        const PAWeaponDef &d = pa_defs[i];
+        if (d.clipsize <= 0 || d.startammo <= 0) continue;
+        int want = full ? d.startammo - st.clip[i]
+                        : st.reserve[i] + d.clipsize;
+        if (want > d.startammo - st.clip[i]) {
+            want = d.startammo - st.clip[i];
+        }
+        if (want > st.reserve[i]) {
+            granted += want - st.reserve[i];
+            st.reserve[i] = want;
+        }
+    }
+    if (granted > 0) {
+        gi.Printf("PA_Class: %s restocked +%i rounds (%s) "
+                  "cornucopia=%i full=%i\n",
+                  player->client ? player->client->pers.netname : "?",
+                  granted, why, cornucopia ? 1 : 0, full ? 1 : 0);
+        if (!G_IsBot(player->edict)) {
+            gi.centerprintf(player->edict, "Ammo resupplied (+%i)",
+                            granted);
+        }
+        player->Sound("m1_snd_pickup_ammo", CHAN_WEAPON, 1.0f,
+                      300.0f);
+    }
+    return granted;
+}
+static bool PA_ThrowAmmoBox(Player *player, PAWeaponState &pw,
+                            const Vector &dir)
+{
+    const PAWeaponDef &def = pa_defs[pw.cur];
+    if (pw.clip[pw.cur] <= 0) return false;
+    Vector pos = player->EyePosition() + dir * 16.0f;
+    Vector vel = dir * def.proj.speed
+                 + Vector(0, 0, def.proj.addVelZ);
+    float fuse = def.proj.dmlife > 0 ? def.proj.dmlife
+                                     : def.proj.life;
+    PAExplosive *ex = PA_SpawnExplosive(
+        player, pw.cur, def.proj, pos, vel, fuse, false, false,
+        def.name, true);
+    if (!ex) return false;
+    pw.clip[pw.cur]--;
+    pw.nextFire = level.time + def.delay; /* authored 1.5 */
+    pw.fireUntil = level.time + 0.367f;
+    if (pw.reserve[pw.cur] > 0) {
+        PA_StartReload(pw, player, "equip");
+    }
+    if (def.sound[0]) {
+        player->Sound(def.sound, CHAN_WEAPON, 1.0f, 300.0f);
+    }
+    PA_BumpLocalSeq(player, "pa_vm_kick_seq");
+    gi.Printf("PA_Class: %s threw ammo box clip=%i reserve=%i "
+              "speed=%.0f fuse=%.1f\n",
+              player->client ? player->client->pers.netname : "?",
+              pw.clip[pw.cur], pw.reserve[pw.cur], def.proj.speed,
+              fuse);
+    return true;
+}
+/* Ammotech MG supply (TUTORIAL:URAmmotech: Alt-Fire
+   with the ammo box equipped supplies placed machine
+   guns): consume one box, add dm_mgSupplySize (30) to
+   the nearest MG reserve within dm_mgUserDistance (64),
+   capped at dm_mgSupplyMaxCount (5) supplies.  Mortars
+   use dm_artillerySupplySize (1) / MaxCount (5). */
+static bool PA_TryMgSupply(Player *player, PAWeaponState &pw)
+{
+    PA_ScanMachineGuns();
+    int best = -1;
+    float bestDist = PA_ClassCvar("dm_mgUserDistance", 64);
+    for (int i = 0; i < pa_mgCount; i++) {
+        float d = (pa_mgs[i].origin - player->origin).length();
+        if (d < bestDist) {
+            bestDist = d;
+            best = i;
+        }
+    }
+    if (best < 0) return false;
+    if (pw.clip[pw.cur] <= 0) return false;
+    PAMg &mg = pa_mgs[best];
+    bool mortar = mg.kind == 1;
+    int size = (int)PA_ClassCvar(
+        mortar ? "dm_artillerySupplySize" : "dm_mgSupplySize",
+        mortar ? 1 : 30);
+    int maxReserve = size * (int)PA_ClassCvar(
+        mortar ? "dm_artillerySupplyMaxCount"
+               : "dm_mgSupplyMaxCount", 5);
+    if (mg.reserve >= maxReserve) {
+        if (!G_IsBot(player->edict)) {
+            gi.centerprintf(player->edict,
+                            "Machine gun fully supplied");
+        }
+        gi.Printf("PA_Class: %s MG supply denied, reserve=%i "
+                  "max=%i\n",
+                  player->client ? player->client->pers.netname : "?",
+                  mg.reserve, maxReserve);
+        pw.nextFire = level.time + 0.3f;
+        return true;
+    }
+    pw.clip[pw.cur]--;
+    mg.reserve += size;
+    if (mg.reserve > maxReserve) mg.reserve = maxReserve;
+    pw.nextFire = level.time + pa_defs[pw.cur].delay;
+    pw.fireUntil = level.time + 0.367f;
+    if (pw.reserve[pw.cur] > 0) {
+        PA_StartReload(pw, player, "equip");
+    }
+    gi.Printf("PA_Class: %s supplied MG %s +%i reserve=%i "
+              "boxes clip=%i reserve=%i dist=%.0f\n",
+              player->client ? player->client->pers.netname : "?",
+              mg.def.name, size, mg.reserve, pw.clip[pw.cur],
+              pw.reserve[pw.cur], bestDist);
+    if (!G_IsBot(player->edict)) {
+        gi.centerprintf(player->edict,
+                        "Supplied machine gun (+%i)", size);
+    }
+    return true;
+}
+/* Engineer mine spotting (global/mp_combat_classes.scr
+   engineer_thread, 0.3s cadence there; per-frame here with
+   the announced flag): enemy mine within
+   dm_landmineMaxSpotDistance x stance mult, looking at it
+   within dm_landmineSpottingNarrowness. */
+static void PA_TickMineSpot(Player *player, PAWeaponState &pw,
+                            const Vector &fwd, int movePosFlags)
+{
+    if (pw.selClass != 2) return;
+    float mult = (movePosFlags & MPF_POSITION_PRONE)
+                     ? PA_ClassCvar("dm_landmineSpotMultProne", 1.0f)
+                 : (movePosFlags & MPF_POSITION_CROUCHING)
+                     ? PA_ClassCvar("dm_landmineSpotMultCrouch", 0.5f)
+                     : PA_ClassCvar("dm_landmineSpotMultStand", 0.33f);
+    float range = PA_ClassCvar("dm_landmineMaxSpotDistance", 500)
+                  * mult;
+    float narrow = PA_ClassCvar("dm_landmineSpottingNarrowness",
+                                0.85f);
+    for (int i = 0; i < 64; i++) {
+        PAExplosive *ex = &pa_explosives[i];
+        if (!ex->ent || !ex->mine || ex->spotted
+            || ex->ownerNum == player->entnum) continue;
+        Entity *ownerEnt = G_GetEntity(ex->ownerNum);
+        if ((g_gametype->integer == GT_TEAM
+             || g_gametype->integer == GT_LIBERATION)
+            && ownerEnt && ownerEnt->IsSubclassOfPlayer()
+            && PA_SameSide(player,
+                           static_cast<Player *>(ownerEnt))) {
+            continue; /* friendly mine: already known */
+        }
+        Vector to = ex->ent->origin - player->EyePosition();
+        float dist = to.length();
+        if (dist < range && dist > 0.01f
+            && (to.x * fwd.x + to.y * fwd.y + to.z * fwd.z) / dist
+                   > narrow) {
+            ex->spotted = true;
+            ex->ent->Sound("landmine_trigger", CHAN_WEAPON, 1.0f,
+                           300.0f);
+            gi.Printf("PA_Class: %s discovered landmine owner=%i "
+                      "dist=%.0f range=%.0f\n",
+                      player->client ? player->client->pers.netname
+                                     : "?",
+                      ex->ownerNum, dist, range);
+            if (!G_IsBot(player->edict)) {
+                /* COMBATCLASS:DiscoveredLandmine */
+                gi.centerprintf(player->edict, "Landmine discovered!");
+            }
+        }
+    }
+}
+/* Mine defuse + bury (TUTORIAL:DefuseMines/HideMine,
+   global/landmine.scr hide_mine/defuse): hold Use near a
+   mine.  Enemy mine: engineer class defuses in
+   dm_landmineDefuseTimeEngineer (4.0); non-engineers
+   cannot (dm_landmineDefuseTime -1) unless the server
+   sets a time.  Own/team mine: crouch or prone + Use
+   for 2s within 57 buries/hides it (visible to the
+   owning team only; spotting still exposes it).
+   Defusing returns 1 landmine ammo (landmine.scr::defuse)
+   to an engineer-pack holder. */
+static bool PA_MineFriendly(Player *player, PAExplosive *ex)
+{
+    if (ex->ownerNum == player->entnum) return true;
+    Entity *ownerEnt = G_GetEntity(ex->ownerNum);
+    return ownerEnt && ownerEnt->IsSubclassOfPlayer()
+           && PA_SameSide(player, static_cast<Player *>(ownerEnt));
+}
+static void PA_TickDefuse(Player *player, PAWeaponState &pw,
+                          int buttons, int newButtons,
+                          const Vector &fwd, int movePosFlags)
+{
+    (void)newButtons;
+    bool held = (buttons & BUTTON_USE) != 0;
+    bool low = (movePosFlags & (MPF_POSITION_CROUCHING
+                                | MPF_POSITION_PRONE)) != 0;
+    if (pw.defuseDone || pw.hideDone) {
+        bool hiding = pw.hideDone != 0;
+        int idx = hiding ? pw.hideMine : pw.defuseMine;
+        PAExplosive *ex = idx >= 0 ? &pa_explosives[idx] : NULL;
+        bool ok = held && ex && ex->ent && ex->mine
+                  && (!hiding || low)
+                  && (ex->ent->origin - player->origin).length()
+                         <= (hiding ? 57.0f : 64.0f);
+        if (!ok) {
+            gi.Printf("PA_Class: %s mine %s cancelled\n",
+                      player->client ? player->client->pers.netname
+                                     : "?",
+                      hiding ? "hide" : "defuse");
+            pw.defuseDone = pw.hideDone = 0;
+            pw.defuseMine = pw.hideMine = -1;
+            return;
+        }
+        if (level.time < (hiding ? pw.hideDone : pw.defuseDone)) {
+            return;
+        }
+        pw.defuseDone = pw.hideDone = 0;
+        pw.defuseMine = pw.hideMine = -1;
+        if (hiding) {
+            ex->hidden = true;
+            ex->spotted = false;
+            gi.Printf("PA_Class: %s hid landmine owner=%i\n",
+                      player->client ? player->client->pers.netname
+                                     : "?",
+                      ex->ownerNum);
+            if (!G_IsBot(player->edict)) {
+                /* COMBATCLASS:HidLandmine */
+                gi.centerprintf(player->edict, "landmine hidden!");
+            }
+            return;
+        }
+        ex->ent->Sound("landmine_defuse", CHAN_WEAPON, 1.0f, 300.0f);
+        ex->ent->PostEvent(EV_Remove, 0);
+        ex->ent = NULL;
+        ex->stepper = -1;
+        {
+            /* landmine.scr::defuse grants ammo landmine 1
+               unconditionally (pack swap may have taken the
+               engineer pack; the class gate is upstream) */
+            int mine = PA_PackItem(2, (int)player->GetTeam());
+            int have = PA_ItemCount(pw, mine);
+            if (have < 8) PA_SetItemCount(pw, mine, have + 1);
+        }
+        gi.Printf("PA_Class: %s defused landmine\n",
+                  player->client ? player->client->pers.netname : "?");
+        if (!G_IsBot(player->edict)) {
+            /* COMBATCLASS:DefusedLandmine */
+            gi.centerprintf(player->edict, "landmine defused!");
+        }
+        return;
+    }
+    if (!held) return;
+    int best = -1;
+    float bestDist = 64.0f;
+    for (int i = 0; i < 64; i++) {
+        PAExplosive *ex = &pa_explosives[i];
+        if (!ex->ent || !ex->mine) continue;
+        Vector to = ex->ent->origin - player->origin;
+        float dist = to.length();
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = i;
+        }
+    }
+    if (best < 0) return;
+    PAExplosive *ex = &pa_explosives[best];
+    if (PA_MineFriendly(player, ex)) {
+        if (!ex->hidden && low && bestDist < 57.0f) {
+            pw.hideMine = best;
+            pw.hideDone = level.time + 2.0f;
+            gi.Printf("PA_Class: %s burying landmine dist=%.0f "
+                      "in 2.0s\n",
+                      player->client ? player->client->pers.netname
+                                     : "?",
+                      bestDist);
+            if (!G_IsBot(player->edict)) {
+                gi.centerprintf(player->edict, "Burying landmine...");
+            }
+        }
+        return;
+    }
+    float t = pw.selClass == 2
+                  ? PA_ClassCvar("dm_landmineDefuseTimeEngineer", 4.0f)
+                  : PA_ClassCvar("dm_landmineDefuseTime", -1);
+    if (t < 0) {
+        if (level.time >= pw.nextFire) {
+            pw.nextFire = level.time + 1.0f;
+            gi.Printf("PA_Class: %s defuse denied, not engineer\n",
+                      player->client ? player->client->pers.netname
+                                     : "?");
+            if (!G_IsBot(player->edict)) {
+                gi.centerprintf(player->edict,
+                                "Only engineers can defuse landmines");
+            }
+        }
+        return;
+    }
+    pw.defuseMine = best;
+    pw.defuseDone = level.time + t;
+    gi.Printf("PA_Class: %s defusing landmine dist=%.0f in %.1fs\n",
+              player->client ? player->client->pers.netname : "?",
+              bestDist, t);
+    if (!G_IsBot(player->edict)) {
+        gi.centerprintf(player->edict, "Defusing landmine...");
+    }
+}
+/* Organic bot support goal (playerbot.cpp State_Idle): the
+   movement half PA_BotClassUse never had -- it only acted
+   when a patient happened to be within bag range.  A bot
+   corpsman now seeks the nearest incapacitated teammate
+   (revive, morphine) or badly wounded teammate (heal,
+   sulfa); a bot ammotech seeks the nearest manned friendly
+   MG whose reserve is below the dm_mgSupply cap.  Retail
+   PA had no bots; ranges are bot-only tuning (revive/MG
+   3500, heal 2500) and every action at the goal still goes
+   through the human mechanism (PA_StartHeal channel /
+   PA_TryMgSupply).  kind: 1 revive, 2 heal, 3 MG supply. */
+bool PA_BotSupportGoal(int entnum, Vector *goal, int *kind,
+                       float *stopDist, int *targetEnt)
+{
+    *kind = 0;
+    *targetEnt = -1;
+    if (entnum < 0 || entnum >= game.maxclients) return false;
+    gentity_t *be = &g_entities[entnum];
+    if (!be->inuse || !be->entity
+        || !be->entity->IsSubclassOfPlayer()) return false;
+    Player *bot = static_cast<Player *>(be->entity);
+    PAWeaponState &pw = PA_WeapState(entnum);
+    if (bot->IsSpectator() || bot->deadflag != DEAD_NO
+        || pw.incapacitated || pw.mgIndex >= 0) {
+        return false;
+    }
+    if (pw.backpackType == 1 && PA_Owned(pw, PA_WPN_CORPSMAN_BAG)) {
+        Player *bestDown = NULL, *bestWounded = NULL;
+        float bestDownDist = 3500.0f, bestWoundedDist = 2500.0f;
+        for (int c = 0; c < game.maxclients; c++) {
+            gentity_t *e = &g_entities[c];
+            if (!e->inuse || !e->client || !e->entity
+                || !e->entity->IsSubclassOfPlayer()
+                || e->entity == bot
+                || e->entity->deadflag != DEAD_NO) continue;
+            Player *pl = static_cast<Player *>(e->entity);
+            if (pl->IsSpectator() || !PA_SameSide(bot, pl)) continue;
+            float dist = (pl->origin - bot->origin).length();
+            if (PA_WeapState(c).incapacitated) {
+                if (pw.selClass == 1 && pw.morphine > 0
+                    && dist < bestDownDist) {
+                    bestDownDist = dist;
+                    bestDown = pl;
+                }
+            } else if (pw.sulfa > 0
+                       && pl->health < pl->max_health * 0.8f
+                       && dist < bestWoundedDist) {
+                /* another corpsman much closer owns the patient */
+                bool claimed = false;
+                for (int o = 0; o < game.maxclients && !claimed; o++) {
+                    gentity_t *oe = &g_entities[o];
+                    if (o == entnum || o == c || !oe->inuse
+                        || !oe->entity
+                        || !oe->entity->IsSubclassOfPlayer()
+                        || oe->entity->deadflag != DEAD_NO) continue;
+                    Player *op = static_cast<Player *>(oe->entity);
+                    if (!op->IsSpectator() && PA_SameSide(bot, op)
+                        && PA_WeapState(o).backpackType == 1
+                        && PA_WeapState(o).sulfa > 0
+                        && (pl->origin - op->origin).length()
+                               < dist - 200.0f) {
+                        claimed = true;
+                    }
+                }
+                if (!claimed) {
+                    bestWoundedDist = dist;
+                    bestWounded = pl;
+                }
+            }
+        }
+        Player *patient = bestDown ? bestDown : bestWounded;
+        if (patient) {
+            *goal = patient->origin;
+            *kind = bestDown ? 1 : 2;
+            *stopDist = 64.0f;
+            *targetEnt = patient->entnum;
+            return true;
+        }
+        return false;
+    }
+    if (pw.backpackType == 3) {
+        int ammo = PA_Owned(pw, PA_WPN_AMMO_AXIS) ? PA_WPN_AMMO_AXIS
+                                                  : PA_WPN_AMMO_ALLIED;
+        if (!PA_Owned(pw, ammo)
+            || pw.clip[ammo] + pw.reserve[ammo] <= 0) {
+            return false;
+        }
+        PA_ScanMachineGuns();
+        float bestDist = 3500.0f;
+        int best = -1;
+        for (int i = 0; i < pa_mgCount; i++) {
+            PAMg &mg = pa_mgs[i];
+            if (mg.userEnt < 0 || mg.userEnt == entnum) continue;
+            gentity_t *ue = &g_entities[mg.userEnt];
+            if (!ue->inuse || !ue->entity
+                || !ue->entity->IsSubclassOfPlayer()) continue;
+            Player *gunner = static_cast<Player *>(ue->entity);
+            if (gunner->IsSpectator() || gunner->deadflag != DEAD_NO
+                || !PA_SameSide(bot, gunner)) continue;
+            bool mortar = mg.kind == 1;
+            int size = (int)PA_ClassCvar(
+                mortar ? "dm_artillerySupplySize" : "dm_mgSupplySize",
+                mortar ? 1 : 30);
+            int maxReserve = size * (int)PA_ClassCvar(
+                mortar ? "dm_artillerySupplyMaxCount"
+                       : "dm_mgSupplyMaxCount", 5);
+            if (mg.reserve >= maxReserve) continue;
+            float dist = (mg.origin - bot->origin).length();
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = i;
+            }
+        }
+        if (best >= 0) {
+            *goal = pa_mgs[best].origin;
+            *kind = 3;
+            *stopDist = 48.0f;
+            *targetEnt = pa_mgs[best].userEnt;
+            return true;
+        }
+    }
+    return false;
+}
+/* Bot class-item use (retail PA had no bots; behaviour is
+   the same server mechanism a human drives, opportunistic
+   and out of combat): corpsman seeks a wounded teammate
+   within dm_corpsmanAttentionDist and heals in bag range,
+   or self-heals below 60%; ammotech throws a box to a
+   nearby low-reserve teammate; engineer places a mine
+   when none of his is nearby.  Reselects the primary
+   afterwards so bot fire logic never spams class items. */
+static void PA_BotClassUse(Player *player, PAWeaponState &pw,
+                           const Vector &fwd)
+{
+    if (!G_IsBot(player->edict) || pw.reloadDone || pw.chargeStart
+        || pw.healDone || level.time < pw.botClassNext
+        || level.time < pw.lastShotTime + 2.0f
+        || pw.selWeapon < 0) {
+        return;
+    }
+    pw.botClassNext = level.time + 1.0f;
+    if (pw.backpackType == 1
+        && PA_Owned(pw, PA_WPN_CORPSMAN_BAG)) {
+        /* revive first: corpsman class + morphine, in range */
+        if (pw.selClass == 1 && pw.morphine > 0) {
+            Player *down = PA_FindIncap(player, 100.0f, fwd);
+            if (!down) {
+                for (int c = 0; c < game.maxclients; c++) {
+                    gentity_t *e = &g_entities[c];
+                    if (!e->inuse || !e->entity
+                        || !e->entity->IsSubclassOfPlayer()
+                        || e->entity == player
+                        || e->entity->deadflag != DEAD_NO) continue;
+                    Player *pl = static_cast<Player *>(e->entity);
+                    if (!pl->IsSpectator() && PA_SameSide(player, pl)
+                        && PA_WeapState(c).incapacitated
+                        && (pl->origin - player->origin).length()
+                               < 100.0f) {
+                        down = pl;
+                        break;
+                    }
+                }
+            }
+            if (down) {
+                PA_SelectWeapon(pw, PA_WPN_CORPSMAN_BAG, "bot revive");
+                PA_StartHeal(player, pw, down, false, true);
+                pw.botClassNext = level.time + 5.0f;
+                return;
+            }
+        }
+        if (pw.sulfa <= 0) return;
+        float attention = PA_ClassCvar("dm_corpsmanAttentionDist",
+                                       400);
+        Player *patient = PA_FindPatient(player, attention, fwd);
+        if (!patient) {
+            /* any direction: bot turns are the movement
+               system's job; heal only once in bag range */
+            for (int c = 0; c < game.maxclients; c++) {
+                gentity_t *e = &g_entities[c];
+                if (!e->inuse || !e->entity
+                    || !e->entity->IsSubclassOfPlayer()
+                    || e->entity == player
+                    || e->entity->deadflag != DEAD_NO) continue;
+                Player *pl = static_cast<Player *>(e->entity);
+                if (!pl->IsSpectator() && PA_SameSide(player, pl)
+                    && pl->health < pl->max_health
+                    && (pl->origin - player->origin).length()
+                           < 100.0f) {
+                    patient = pl;
+                    break;
+                }
+            }
+        }
+        if (patient
+            && (patient->origin - player->origin).length() < 100.0f) {
+            PA_SelectWeapon(pw, PA_WPN_CORPSMAN_BAG, "bot heal");
+            PA_StartHeal(player, pw, patient, false);
+            pw.botClassNext = level.time + 5.0f;
+        } else if (pw.selClass == 1
+                   && player->health < player->max_health * 0.6f) {
+            PA_SelectWeapon(pw, PA_WPN_CORPSMAN_BAG, "bot self-heal");
+            PA_StartHeal(player, pw, player, true);
+            pw.botClassNext = level.time + 5.0f;
+        }
+    } else if (pw.backpackType == 3) {
+        int ammo = PA_Owned(pw, PA_WPN_AMMO_AXIS) ? PA_WPN_AMMO_AXIS
+                                                  : PA_WPN_AMMO_ALLIED;
+        if (!PA_Owned(pw, ammo)
+            || pw.clip[ammo] + pw.reserve[ammo] <= 0) {
+            return;
+        }
+        /* manned friendly MG in supply range first: the same
+           alt-fire PA_TryMgSupply a human ammotech drives */
+        {
+            Vector mgGoal;
+            int mgKind = 0, mgTarget = -1;
+            float mgStop = 0;
+            if (PA_BotSupportGoal(player->entnum, &mgGoal, &mgKind,
+                                  &mgStop, &mgTarget)
+                && mgKind == 3
+                && (mgGoal - player->origin).length()
+                       < PA_ClassCvar("dm_mgUserDistance", 64)) {
+                PA_SelectWeapon(pw, ammo, "bot MG supply");
+                if (pw.clip[ammo] <= 0 && pw.reserve[ammo] > 0) {
+                    PA_StartReload(pw, player, "bot MG supply equip");
+                } else if (PA_TryMgSupply(player, pw)) {
+                    gi.Printf("PA_BotSupport: %s supplied manned MG "
+                              "(gunner ent %i)\n",
+                              player->client
+                                  ? player->client->pers.netname : "?",
+                              mgTarget);
+                    PA_SelectWeapon(pw, pw.selWeapon,
+                                    "bot MG supply done");
+                }
+                pw.botClassNext = level.time + 8.0f;
+                return;
+            }
+        }
+        for (int c = 0; c < game.maxclients; c++) {
+            gentity_t *e = &g_entities[c];
+            if (!e->inuse || !e->entity
+                || !e->entity->IsSubclassOfPlayer()
+                || e->entity == player
+                || e->entity->deadflag != DEAD_NO) continue;
+            Player *pl = static_cast<Player *>(e->entity);
+            if (pl->IsSpectator() || !PA_SameSide(player, pl)
+                || PA_WeapState(c).incapacitated) {
+                continue;
+            }
+            Vector to = pl->origin - player->origin;
+            float dist = to.length();
+            if (dist > 300.0f || dist < 0.01f) continue;
+            PAWeaponState &ts = PA_WeapState(pl->entnum);
+            if (ts.cur >= 20
+                || ts.reserve[ts.cur] >= pa_defs[ts.cur].clipsize) {
+                continue;
+            }
+            PA_SelectWeapon(pw, ammo, "bot resupply");
+            if (pw.clip[ammo] <= 0 && pw.reserve[ammo] > 0) {
+                PA_StartReload(pw, player, "bot equip");
+            } else {
+                Vector dir = to * (1.0f / dist);
+                dir.z = 0.25f; /* lob onto the teammate */
+                dir.normalize();
+                PA_ThrowAmmoBox(player, pw, dir);
+                PA_SelectWeapon(pw, pw.selWeapon, "bot resupply done");
+            }
+            pw.botClassNext = level.time + 10.0f;
+            break;
+        }
+    } else if (pw.backpackType == 2) {
+        int mine = PA_Owned(pw, PA_WPN_MINE_AXIS) ? PA_WPN_MINE_AXIS
+                                                  : PA_WPN_MINE_ALLIED;
+        if (!PA_Owned(pw, mine)
+            || pw.clip[mine] + pw.reserve[mine] <= 0) {
+            return;
+        }
+        int own = 0;
+        bool near = false;
+        for (int i = 0; i < 64; i++) {
+            PAExplosive *ex = &pa_explosives[i];
+            if (ex->ent && ex->mine && ex->ownerNum == player->entnum) {
+                own++;
+                if ((ex->ent->origin - player->origin).length()
+                    < 200.0f) {
+                    near = true;
+                }
+            }
+        }
+        if (near || own >= 8) return;
+        PA_SelectWeapon(pw, mine, "bot mine");
+        Vector at = player->origin + fwd * 48.0f;
+        trace_t dn = G_Trace(at + Vector(0, 0, 32), vec_zero,
+                             vec_zero, at - Vector(0, 0, 256), player,
+                             MASK_PLAYERSOLID, false, "PA bot mine");
+        if (dn.fraction < 1.0f) at = dn.endpos;
+        PAExplosive *ex = PA_SpawnExplosive(
+            player, mine, pa_defs[mine].proj, at + Vector(0, 0, 4),
+            vec_zero, 0, true);
+        if (ex) {
+            if (pw.clip[mine] > 0) pw.clip[mine]--;
+            else pw.reserve[mine]--;
+            if (pw.clip[mine] <= 0 && pw.reserve[mine] > 0) {
+                pw.clip[mine] = 1;
+                pw.reserve[mine]--;
+            }
+            player->Sound("landmine_place", CHAN_WEAPON, 1.0f, 300.0f);
+            gi.Printf("PA_Class: bot %s placed landmine at "
+                      "(%.0f %.0f %.0f) clip=%i reserve=%i\n",
+                      player->client ? player->client->pers.netname
+                                     : "?",
+                      at.x, at.y, at.z, pw.clip[mine],
+                      pw.reserve[mine]);
+        }
+        PA_SelectWeapon(pw, pw.selWeapon, "bot mine done");
+        pw.botClassNext = level.time + 30.0f;
+    }
+}
+
+
+/* Verification staging (like pa_bottest / pa_obj_sub):
+   pa_class_test status|wound [hp]|down|drop|givepack <class>|
+   stage.  stage freezes bots, lines them up in front of
+   the caller, wounds the nearest teammate and downs the
+   next one so heal/revive/backpack flows can be driven
+   from a client cfg at 16:9 and 4:3. */
+static void PA_ClassTestStatus(void)
+{
+    for (int i = 0; i < game.maxclients; i++) {
+        gentity_t *e = &g_entities[i];
+        if (!e->inuse || !e->client || !e->entity
+            || !e->entity->IsSubclassOfPlayer()) continue;
+        Player *pl = static_cast<Player *>(e->entity);
+        PAWeaponState &st = PA_WeapState(i);
+        gi.Printf("PA_ClassTest: %s team=%i class=%s pack=%s "
+                  "health=%.0f/%.0f incap=%i bleeding=%i bandaged=%i "
+                  "sulfa=%i morphine=%i "
+                  "packs=%i cur=%i origin=(%.0f %.0f %.0f) bot=%i spec=%i dead=%i buttons=%i\n",
+                  e->client->pers.netname, (int)pl->GetTeam(),
+                  st.selClass >= 0 ? pa_classNames[st.selClass]
+                                   : "?",
+                  pa_classNames[st.backpackType], pl->health,
+                  pl->max_health, st.incapacitated ? 1 : 0,
+                  st.bleeding ? 1 : 0, st.bandaged ? 1 : 0,
+                  st.sulfa, st.morphine, st.explosivePacks, st.cur,
+                  pl->origin.x, pl->origin.y, pl->origin.z,
+                  G_IsBot(e) ? 1 : 0, pl->IsSpectator() ? 1 : 0,
+                  (int)pl->deadflag, pl->GetButtons());
+    }
+    gi.Printf("PA_ClassTest: dropped backpacks=%i\n",
+              PA_BackpackCount());
+    for (int i = 0; i < 64; i++) {
+        PAExplosive *ex = &pa_explosives[i];
+        if (!ex->ent) continue;
+        gi.Printf("PA_ClassTest: explosive %i %s mine=%i "
+                  "owner=%i origin=(%.0f %.0f %.0f) hidden=%i "
+                  "stepper=%i noose=%.0f settled=%i age=%.1f\n",
+                  i, ex->label, ex->mine ? 1 : 0, ex->ownerNum,
+                  ex->ent->origin.x, ex->ent->origin.y,
+                  ex->ent->origin.z, ex->hidden ? 1 : 0,
+                  ex->stepper, ex->noose, ex->settled ? 1 : 0,
+                  level.time - ex->born);
+    }
+}
+static void PA_ClassTestDamage(Player *victim, Player *attacker,
+                               int mod)
+{
+    victim->CancelInvulnerable(); // spawn protection
+    Event *ev = new Event(EV_Damage, 10);
+    ev->AddEntity(attacker ? attacker : victim);
+    ev->AddFloat(1000.0f); // ArmorDamage reads GetFloat(2)
+    ev->AddEntity(attacker ? attacker : victim);
+    ev->AddVector(victim->origin);
+    ev->AddVector(Vector(1, 0, 0));
+    ev->AddVector(Vector(0, 0, 1));
+    ev->AddInteger(0);
+    ev->AddInteger(0);
+    ev->AddInteger(mod);
+    ev->AddInteger(HITLOC_GENERAL);
+    victim->ProcessEvent(ev);
+    gi.Printf("PA_ClassTest: damage %s health=%.0f incap=%i "
+              "spec=%i dead=%i takedamage=%i\n",
+              victim->client ? victim->client->pers.netname : "?",
+              victim->health,
+              PA_WeapState(victim->entnum).incapacitated ? 1 : 0,
+              victim->IsSpectator() ? 1 : 0, (int)victim->deadflag,
+              (int)victim->takedamage);
+}
+qboolean PA_ClassTestCommand(gentity_t *ent)
+{
+    Player *me = ent && ent->entity && ent->entity->IsSubclassOfPlayer()
+                     ? static_cast<Player *>(ent->entity) : NULL;
+    if (!me) {
+        // Local listen-server cfg runs as server console
+        // (ent NULL): stage around the first human player.
+        for (int i = 0; i < game.maxclients && !me; i++) {
+            gentity_t *e = &g_entities[i];
+            if (e->inuse && e->client && !G_IsBot(e) && e->entity
+                && e->entity->IsSubclassOfPlayer()) {
+                me = static_cast<Player *>(e->entity);
+            }
+        }
+    }
+    const char *arg = gi.Argc() > 1 ? gi.Argv(1) : "status";
+    if (!Q_stricmp(arg, "status")) {
+        PA_ClassTestStatus();
+        return qtrue;
+    }
+    if (!me) {
+        gi.Printf("pa_class_test: caller is not a player\n");
+        return qfalse;
+    }
+    if (!Q_stricmp(arg, "wound")) {
+        float hp = gi.Argc() > 2 ? atof(gi.Argv(2)) : 40.0f;
+        me->health = hp;
+        gi.Printf("PA_ClassTest: %s health=%.0f\n",
+                  me->client->pers.netname, me->health);
+    } else if (!Q_stricmp(arg, "down")) {
+        PA_ClassTestDamage(me, NULL, MOD_BULLET);
+        PA_ClassTestStatus();
+    } else if (!Q_stricmp(arg, "drop")) {
+        PA_DropBackpack(me, false);
+        PA_GivePack(me, 0, NULL);
+        PA_ClassTestStatus();
+    } else if (!Q_stricmp(arg, "givepack") && gi.Argc() > 2) {
+        int cls = PA_ParseClass(gi.Argv(2));
+        if (cls >= 0) PA_GivePack(me, cls, NULL);
+        PA_ClassTestStatus();
+    } else if (!Q_stricmp(arg, "equip")) {
+        PAWeaponState &st = PA_WeapState(me->entnum);
+        int item = PA_PackItem(st.backpackType, (int)me->GetTeam());
+        if (item >= 0 && PA_Owned(st, item)) {
+            PA_SelectWeapon(st, item, "pa_class_test equip");
+        }
+        PA_ClassTestStatus();
+    } else if (!Q_stricmp(arg, "press") && gi.Argc() > 2) {
+        PAWeaponState &st = PA_WeapState(me->entnum);
+        const char *b = gi.Argv(2);
+        st.testButtons = !Q_stricmp(b, "left") ? BUTTON_ATTACKLEFT
+                         : !Q_stricmp(b, "right") ? BUTTON_ATTACKRIGHT
+                         : !Q_stricmp(b, "use") ? BUTTON_USE : 0;
+        float secs = gi.Argc() > 3 ? atof(gi.Argv(3)) : 4.0f;
+        st.testHoldUntil = level.time + secs;
+        st.testPressed = false;
+        gi.Printf("PA_ClassTest: press %s hold %.1fs buttons=%i time=%.1f\n",
+                  b, secs, st.testButtons, level.time);
+    } else if (!Q_stricmp(arg, "bandage")) {
+        PA_BandageCommand(ent);
+        PA_ClassTestStatus();
+    } else if (!Q_stricmp(arg, "stance") && gi.Argc() > 2) {
+        const char *s = gi.Argv(2);
+        me->m_iPAStancePending = !Q_stricmp(s, "crouch") ? 1
+                                 : !Q_stricmp(s, "prone") ? 2
+                                 : !Q_stricmp(s, "stand") ? 3 : 0;
+        gi.Printf("PA_ClassTest: stance %s pending=%i\n", s,
+                  me->m_iPAStancePending);
+    } else if (!Q_stricmp(arg, "forward") && gi.Argc() > 2) {
+        Vector fwd, right, up;
+        Vector(0, me->client->ps.viewangles[1], 0)
+            .AngleVectors(&fwd, &right, &up);
+        fwd.z = 0;
+        fwd.normalize();
+        me->setOrigin(me->origin + fwd * atof(gi.Argv(2))
+                      + Vector(0, 0, 8));
+        me->velocity = vec_zero;
+        gi.Printf("PA_ClassTest: forward %s origin=(%.0f %.0f %.0f)\n",
+                  gi.Argv(2), me->origin.x, me->origin.y,
+                  me->origin.z);
+    } else if (!Q_stricmp(arg, "clear")) {
+        int n = 0;
+        for (int i = 0; i < 64; i++) {
+            PAExplosive *ex = &pa_explosives[i];
+            if (!ex->ent) continue;
+            ex->ent->setSolidType(SOLID_NOT);
+            ex->ent->PostEvent(EV_Remove, 0);
+            ex->ent = NULL;
+            ex->stepper = -1;
+            n++;
+        }
+        gi.Printf("PA_ClassTest: cleared %i explosives\n", n);
+    } else if (!Q_stricmp(arg, "explosive") && gi.Argc() > 4) {
+        /* explosive mine|satchel enemy|own <dist>: stage a
+           live charge that far in front of the caller, owned
+           by an enemy bot (or the caller), at floor height,
+           so defuse/bury/stepped/satchel paths can be driven
+           from a cfg.  Mine arms after the retail 1.2s;
+           satchel fuse is the authored dmlife. */
+        bool mine = !Q_stricmp(gi.Argv(2), "mine");
+        bool own = !Q_stricmp(gi.Argv(3), "own");
+        float dist = atof(gi.Argv(4));
+        Player *owner = own ? me : NULL;
+        for (int i = 0; i < game.maxclients && !owner; i++) {
+            gentity_t *e = &g_entities[i];
+            if (e->inuse && e->client && G_IsBot(e) && e->entity
+                && e->entity->IsSubclassOfPlayer()) {
+                Player *bot = static_cast<Player *>(e->entity);
+                if (!bot->IsSpectator()
+                    && bot->deadflag == DEAD_NO
+                    && (int)bot->GetTeam() != (int)me->GetTeam()) {
+                    owner = bot;
+                }
+            }
+        }
+        if (!owner) owner = me;
+        Vector fwd, right, up;
+        Vector(0, me->client->ps.viewangles[1], 0)
+            .AngleVectors(&fwd, &right, &up);
+        fwd.z = 0;
+        fwd.normalize();
+        Vector at = me->origin + fwd * dist;
+        trace_t dn = G_Trace(at + Vector(0, 0, 32), vec_zero,
+                             vec_zero, at - Vector(0, 0, 256), me,
+                             MASK_PLAYERSOLID, false,
+                             "PA class test explosive");
+        if (dn.fraction < 1.0f) at = dn.endpos;
+        int wpn = mine ? PA_PackItem(2, (int)owner->GetTeam())
+                       : PA_WPN_SATCHEL;
+        float fuse = mine ? 0
+                          : (pa_defs[wpn].proj.dmlife > 0
+                                 ? pa_defs[wpn].proj.dmlife
+                                 : pa_defs[wpn].proj.life);
+        PAExplosive *ex = PA_SpawnExplosive(
+            owner, wpn, pa_defs[wpn].proj,
+            at + Vector(0, 0, 4), vec_zero, fuse, mine);
+        gi.Printf("PA_ClassTest: staged %s %s dist=%.0f "
+                  "owner=%s at=(%.0f %.0f %.0f) fuse=%.1f ok=%i\n",
+                  mine ? "mine" : "satchel",
+                  own ? "own" : "enemy", dist,
+                  owner->client ? owner->client->pers.netname
+                                : "?",
+                  at.x, at.y, at.z, fuse, ex ? 1 : 0);
+        PA_ClassTestStatus();
+    } else if (!Q_stricmp(arg, "objective")) {
+        extern bool PA_Invasion_TeleportToDestroy(int entnum);
+        PA_Invasion_TeleportToDestroy(me->entnum);
+        PA_ClassTestStatus();
+    } else if (!Q_stricmp(arg, "stage")) {
+        Vector fwd, right, up;
+        Vector(0, me->client->ps.viewangles[1], 0)
+            .AngleVectors(&fwd, &right, &up);
+        fwd.z = 0;
+        fwd.normalize();
+        right.z = 0;
+        right.normalize();
+        gi.cvar_set("g_bot_manualmove", "1");
+        if (me->IsSpectator()) {
+            // Sandbox join flow can leave the local player
+            // spectating; staging needs a live body.  Run
+            // stage again after respawn to re-line the bots.
+            me->EndSpectator();
+            if (me->deadflag) me->deadflag = DEAD_DEAD;
+            me->PostEvent(EV_Player_Respawn, 0);
+            gi.Printf("PA_ClassTest: caller was spectator, "
+                      "respawning\n");
+        }
+        int n = 0, wounded = 0, downed = 0;
+        for (int i = 0; i < game.maxclients; i++) {
+            gentity_t *e = &g_entities[i];
+            if (!e->inuse || !e->client || !G_IsBot(e) || !e->entity
+                || !e->entity->IsSubclassOfPlayer()) continue;
+            Player *bot = static_cast<Player *>(e->entity);
+            if (bot->IsSpectator() || bot->deadflag != DEAD_NO) {
+                continue;
+            }
+            bool mate = (int)bot->GetTeam() == (int)me->GetTeam();
+            float side = mate ? (wounded ? 35.0f : -35.0f)
+                              : (float)(n - 2) * 60.0f;
+            float ahead = mate ? 55.0f : 160.0f;
+            bot->setOrigin(me->origin + fwd * ahead
+                           + right * side + Vector(0, 0, 8));
+            bot->velocity = vec_zero;
+            // Drain reserves so an ammobox pickup can grant.
+            for (int w = 0; w < 20; w++) {
+                PA_WeapState(i).reserve[w] = 0;
+            }
+            bot->SetViewAngles(Vector(0, me->client->ps.viewangles[1]
+                                             + 180.0f, 0));
+            if ((int)bot->GetTeam() == (int)me->GetTeam()
+                && !PA_WeapState(i).incapacitated) {
+                if (!wounded) {
+                    bot->health = 40;
+                    wounded = 1;
+                    gi.Printf("PA_ClassTest: staged wounded teammate "
+                              "%s health=40\n",
+                              e->client->pers.netname);
+                } else if (!downed) {
+                    PA_ClassTestDamage(bot, NULL, MOD_BULLET);
+                    downed = 1;
+                    gi.Printf("PA_ClassTest: staged incapacitated "
+                              "teammate %s\n",
+                              e->client->pers.netname);
+                }
+            }
+            n++;
+        }
+        gi.Printf("PA_ClassTest: staged %i bots wounded=%i "
+                  "downed=%i\n", n, wounded, downed);
+        PA_ClassTestStatus();
+    } else {
+        gi.Printf("usage: pa_class_test status|wound [hp]|down|"
+                  "drop|givepack <class>|stage|press <btn> [s]|"
+                  "explosive mine|satchel enemy|own <dist>|clear|"
+                  "forward <u>|stance crouch|prone|stand|bandage\n");
+        return qfalse;
+    }
+    return qtrue;
 }
 
 /* Current authored spread (world units at bulletrange), mirroring
@@ -2633,9 +5136,9 @@ Event EV_Player_JoinDMTeam
 (
     "join_team",
     EV_CONSOLE,
-    "s",
-    "team",
-    "Join the specified team (allies or axis)",
+    "sS",
+    "team force_switch",
+    "Join the specified team (allies or axis), optional arg to force the switch",
     EV_NORMAL
 );
 Event EV_Player_AutoJoinDMTeam
@@ -5206,6 +7709,12 @@ void Player::Killed(Event *ev)
                       client ? client->pers.netname : "?",
                       interval, dw.respawnAt);
         }
+        /* retail backpack death drop (mp_backpack.scr);
+           incapacitated was already cleared by tap-out /
+           finishing move, a direct kill drops too */
+        dw.incapacitated = false;
+        PA_DropBackpack(this, true);
+        PA_SyncClassVars(this);
     }
 
     deadflag = DEAD_DYING;
@@ -6187,6 +8696,22 @@ void Player::ClientMove(usercmd_t *ucmd)
             } else {
                 client->ps.speed = (float)client->ps.speed * pWeap->GetZoomMovement();
             }
+        } else if (g_gametype->integer != GT_SINGLE_PLAYER
+                   && PA_IsPacificMap()) {
+            /* PA guns have no Weapon entity: authored dm
+               movementspeed (Colt 1.35, Nambu 1.45, carbine
+               1.3, BAR 0.94) / zoommovement scoped.  Was
+               1.0 for every weapon.  Mounted MG locks
+               origin in PA_TickMachineGun regardless. */
+            PAWeaponState &pw2 = PA_WeapState(entnum);
+            const PAWeaponDef &d2 = pa_defs[pw2.cur];
+            float ms = (pw2.aiming && d2.zoomFov > 0
+                        && d2.zoomMoveSpeed > 0)
+                           ? d2.zoomMoveSpeed
+                           : d2.moveSpeed;
+            if (ms > 0 && pw2.mgIndex < 0) {
+                client->ps.speed = (float)client->ps.speed * ms;
+            }
         }
     }
 
@@ -6597,6 +9122,15 @@ void Player::ClientThink(void)
 
     last_ucmd = *current_ucmd;
 
+    if (g_gametype->integer != GT_SINGLE_PLAYER
+        && PA_IsPacificMap()
+        && PA_WeapState(entnum).incapacitated) {
+        current_ucmd->forwardmove = 0;
+        current_ucmd->rightmove = 0;
+        current_ucmd->upmove = 0;
+        velocity = vec_zero;
+    }
+
     new_buttons = current_ucmd->buttons & ~buttons;
     if (new_buttons & G_GetWeaponCommandMask()) {
         // Fixed in OPM
@@ -6763,6 +9297,16 @@ void Player::ClientThink(void)
 void Player::Think(void)
 {
     static cvar_t *g_aimLagTime = NULL;
+    if (PA_IsPacificMap() && PA_WeapState(entnum).testButtons
+        && !PA_WeapState(entnum).testPressed) {
+        gi.Printf("PA_ClassTest: think gate spec=%i dead=%i "
+                  "deadflag=%i activeWeap=%i time=%.1f hold=%.1f\n",
+                  IsSpectator() ? 1 : 0, IsDead() ? 1 : 0,
+                  (int)deadflag,
+                  GetActiveWeapon(WEAPON_MAIN) ? 1 : 0,
+                  level.time, PA_WeapState(entnum).testHoldUntil);
+        PA_WeapState(entnum).testPressed = true;
+    }
 
     int     m_iClientWeaponCommand;
     Event  *m_pWeaponCommand = NULL;
@@ -7017,8 +9561,33 @@ void Player::Think(void)
         && !IsDead() && deadflag == DEAD_NO && !GetActiveWeapon(WEAPON_MAIN)
         && PA_IsPacificMap()) {
         PAWeaponState &pw = PA_WeapState(entnum);
+        if (pw.testButtons && level.time < pw.testHoldUntil) {
+            // pa_class_test press: staged button hold (cfg
+            // +attack does not reach a spectate-follow client
+            // in the sandbox; server path is identical).
+            server_new_buttons |= pw.testButtons;
+            buttons |= pw.testButtons;
+        } else if (pw.testButtons) {
+            pw.testButtons = 0;
+        }
         PA_InitWeaponAmmo(pw, pw.cur);
         PA_TickExplosives();
+        PA_TickBackpacks();
+        PA_TickBleeding(this, pw);
+        if (pw.incapacitated) {
+            /* down: no fire/move/select (ClientThink zeroes
+               movement); Use taps out.  Bots wait for a
+               corpsman, then tap out after 20s so a team
+               with no corpsman does not stall forever
+               (bot behaviour, retail has no bots). */
+            if ((server_new_buttons & BUTTON_USE)
+                || (G_IsBot(edict)
+                    && level.time - pw.incapSince > 20.0f)) {
+                server_new_buttons &= ~BUTTON_USE;
+                PA_TapOut(this);
+            }
+            return;
+        }
         /* map MG mount/fire; while mounted the personal
            gun (fire/bash/reload/select) is suppressed */
         if (PA_TickMachineGun(this, pw, buttons,
@@ -7057,6 +9626,11 @@ void Player::Think(void)
             case WEAPON_COMMAND_USE_MG:      type = "mg"; break;
             case WEAPON_COMMAND_USE_HEAVY:   type = "heavy"; break;
             case WEAPON_COMMAND_USE_GRENADE: type = "grenade"; break;
+            /* retail useweaponslot 1/3/4 (cgame): primary gun /
+               class backpack item / binoculars (29) */
+            case WEAPON_COMMAND_USE_ITEM2:     type = "primary"; break;
+            case WEAPON_COMMAND_USE_ITEM3:     type = "class"; break;
+            case WEAPON_COMMAND_USE_ITEM4:     type = "binoculars"; break;
             case WEAPON_COMMAND_USE_NEXT_WEAPON: break;
             case WEAPON_COMMAND_USE_PREV_WEAPON: dir = -1; break;
             default: cmd = 0; break;
@@ -7070,7 +9644,41 @@ void Player::Think(void)
         /* +playeraim (retail LALT): iron sights / scope.  Aiming
            is cancelled by reload; fov/pose are client-side from
            the authored aimedfov/zoom published in UpdateStats. */
-        pw.aiming = (buttons & BUTTON_AIM) != 0 && !pw.reloadDone
+        /* Binoculars (firetype clickitem): primary click
+           raises, click again / secondary lowers (retail
+           fps_anims_binoculars fire=raise, fire_secondary=
+           putaway); +playeraim also raises while held.  The
+           raised view is the authored aimedfov 30 through
+           the normal ADS path (paAimFov/STAT_INZOOM), and
+           cgame draws the binocular overlay for it. */
+        /* clickitem is also the corpsman bag; only the
+           binoculars item itself toggles the raised view --
+           scoping this to the generic firetype would eat the
+           heal press (nextFire) before PA_TickCorpsman. */
+        bool clickItem = !Q_stricmp(def.firetype, "clickitem");
+        bool binoc = pw.cur == PA_WEAPON_BINOCULARS;
+        if (binoc && level.time >= pw.nextFire) {
+            if (server_new_buttons & BUTTON_ATTACKLEFT) {
+                pw.binocRaised = !pw.binocRaised;
+                pw.nextFire = level.time + def.delay;
+                PA_BumpLocalSeq(this, "pa_vm_kick_seq");
+                gi.Printf("PA_Weapon: %s binoculars %s\n",
+                          client ? client->pers.netname : "?",
+                          pw.binocRaised ? "raised" : "lowered");
+            } else if ((server_new_buttons & BUTTON_ATTACKRIGHT)
+                       && pw.binocRaised) {
+                pw.binocRaised = false;
+                pw.nextFire = level.time + def.delay;
+                gi.Printf("PA_Weapon: %s binoculars lowered (secondary)\n",
+                          client ? client->pers.netname : "?");
+            }
+        }
+        if (!binoc) {
+            pw.binocRaised = false;
+        }
+        pw.aiming = (((buttons & BUTTON_AIM) != 0)
+                     || (binoc && pw.binocRaised))
+                    && !pw.reloadDone
                     && (def.aimedFov > 0 || def.zoomFov > 0);
         PA_TickReload(pw, this);
         /* Bot tactical reload, mirroring AA BotController::
@@ -7085,6 +9693,45 @@ void Player::Think(void)
             && (!def.cantpartial || pw.clip[pw.cur] <= 0)
             && level.time >= pw.lastShotTime + 2.0f) {
             PA_StartReload(pw, this, "bot tactical");
+        }
+        /* class backpack items: engineer mine spotting, bot
+           class use, corpsman heal channel, ammotech throw */
+        {
+            Vector fwd, right, up;
+            v_angle.AngleVectors(&fwd, &right, &up);
+            PA_TickMineSpot(this, pw, fwd, m_iMovePosFlags);
+            PA_TickDefuse(this, pw, buttons, server_new_buttons,
+                          fwd, m_iMovePosFlags);
+            PA_BotClassUse(this, pw, fwd);
+            if (pw.cur == PA_WPN_CORPSMAN_BAG) {
+                PA_TickCorpsman(this, pw, buttons,
+                                server_new_buttons, fwd);
+            } else if ((pw.cur == PA_WPN_AMMO_ALLIED
+                        || pw.cur == PA_WPN_AMMO_AXIS)
+                       && (server_new_buttons
+                           & (BUTTON_ATTACKLEFT | BUTTON_ATTACKRIGHT))
+                       && level.time >= pw.nextFire
+                       && !pw.reloadDone) {
+                if ((server_new_buttons & BUTTON_ATTACKRIGHT)
+                    && PA_TryMgSupply(this, pw)) {
+                    /* supplied (or denied full) */
+                } else if (pw.clip[pw.cur] > 0) {
+                    PA_ThrowAmmoBox(this, pw, fwd);
+                } else if (pw.reserve[pw.cur] > 0) {
+                    PA_StartReload(pw, this, "equip");
+                } else {
+                    if (def.noAmmoSound[0]) {
+                        Sound(def.noAmmoSound, CHAN_WEAPON, 1.0f,
+                              300.0f);
+                    }
+                    if (!G_IsBot(edict)) {
+                        gi.centerprintf(edict, "No ammo boxes left");
+                    }
+                    pw.nextFire = level.time + 0.3f;
+                    gi.Printf("PA_Class: %s ammo box dry\n",
+                              client ? client->pers.netname : "?");
+                }
+            }
         }
         /* grenade/satchel charge-throw + landmine place/defuse */
         bool explosive = !Q_stricmp(def.firetype, "projectile")
@@ -7158,33 +9805,9 @@ void Player::Think(void)
                         gi.Printf("PA_Weapon: %s dry (no ammo) %s\n",
                                   def.name, def.noAmmoSound);
                     }
-                } else if (newR && level.time >= pw.nextFire) {
-                    /* secondary firetype defuse (bulletrange 120) */
-                    float range = def.maxRange > 0 ? def.maxRange : 120.0f;
-                    PAExplosive *best = NULL;
-                    float bestDist = range + 40.0f;
-                    for (int i = 0; i < 64; i++) {
-                        PAExplosive *e2 = &pa_explosives[i];
-                        if (!e2->ent || !e2->mine) continue;
-                        float dist = (e2->ent->origin - origin).length();
-                        if (dist < bestDist) {
-                            bestDist = dist;
-                            best     = e2;
-                        }
-                    }
-                    if (best) {
-                        gi.Printf("PA_Explosive: %s defused landmine "
-                                  "(owner=%i dist=%.0f)\n",
-                                  client ? client->pers.netname : "?",
-                                  best->ownerNum, bestDist);
-                        best->ent->Sound("landmine_defuse", CHAN_WEAPON,
-                                         1.0f, 300.0f);
-                        best->ent->PostEvent(EV_Remove, 0);
-                        best->ent = NULL;
-                        pw.reserve[pw.cur]++;
-                        pw.nextFire = level.time + def.delay;
-                    }
                 }
+                /* mine defuse/bury is Use-held, any weapon
+                   equipped (PA_TickDefuse above) */
             } else {
                 if (!pw.chargeStart && (newL || newR)
                     && level.time >= pw.nextFire && !pw.reloadDone) {
@@ -7278,7 +9901,7 @@ void Player::Think(void)
            dm range/damage/knockback, MOD_BASH; FP arms play
            the fps *_melee anim (pa_vm_bash_seq), TP upper
            plays the class melee via PA_SKIN_BASH. */
-        if (!explosive && def.hasBash && !pw.reloadDone
+        if (!explosive && !clickItem && def.hasBash && !pw.reloadDone
             && (server_new_buttons & BUTTON_ATTACKRIGHT)
             && level.time >= pw.nextBash
             && level.time >= pw.nextFire) {
@@ -7289,13 +9912,18 @@ void Player::Think(void)
             pw.nextFire  = level.time + delay * 0.7f;
             pw.bashUntil = level.time + delay;
             PA_StopFireLoop(pw, this, "bash");
-            float dealt = BulletAttack(
-                EyePosition(), EyePosition() + fwd * 24.0f,
-                fwd, right, up,
-                def.bashRange > 0 ? def.bashRange : 72.0f,
-                def.bashDamage, 1, def.bashKnockback, 0, MOD_BASH,
-                Vector(0, 0, 0), 1, this, 0, NULL, 0, 0, NULL, 0
-            );
+            /* MeleeAttack, not BulletAttack: BulletAttack's
+               range is only the spread reference, its trace
+               runs 16216u, so bash/axe/sword hit across the
+               map (and spawned bullet impacts).  AA FT_MELEE
+               uses this bounded sweep. */
+            float dealt = MeleeAttack(
+                EyePosition(),
+                EyePosition() + fwd * (def.bashRange > 0
+                                           ? def.bashRange : 72.0f),
+                def.bashDamage, this, MOD_BASH,
+                8, -8, 8, def.bashKnockback, true, NULL)
+                              ? def.bashDamage : 0.0f;
             Sound("melee_rifleswing_npc01", CHAN_WEAPON, 1.0f, 300.0f);
             if (dealt > 0) {
                 Sound("melee_dirt01", CHAN_WEAPON, 1.0f, 300.0f);
@@ -7305,7 +9933,8 @@ void Player::Think(void)
                       client ? client->pers.netname : "?",
                       def.name, dealt, def.bashRange);
         }
-        bool wantFire = !explosive
+        bool wantFire = !explosive && !clickItem
+                        && Q_stricmp(def.firetype, "ammobox")
                         && level.time >= pw.bashUntil
                         && (def.semiauto
                                 ? (server_new_buttons & BUTTON_ATTACKLEFT) != 0
@@ -7336,12 +9965,28 @@ void Player::Think(void)
                        the eye, so tracers leave the gun */
                     Vector barrel = EyePosition() + fwd * 32.0f - up * 3.0f
                                     + (pw.aiming ? vec_zero : right * 4.0f);
-                    float dealt = BulletAttack(
-                        EyePosition(), barrel, fwd, right, up,
-                        def.range, def.damage, 1, def.knockback, 0, MOD_BULLET,
-                        Vector(curSpread, curSpread, 0), def.bulletcount, this,
-                        def.tracerfreq, &pw.tracerCount, 0, 0, NULL, 0
-                    );
+                    /* axe/sword: bounded MeleeAttack at the
+                       authored dm range (96), not the 16216u
+                       BulletAttack trace; guns keep
+                       BulletAttack with authored bulletlarge
+                       + meansofdeath (shotgun/bullet/bash) */
+                    float dealt = melee
+                        ? (MeleeAttack(
+                               EyePosition(),
+                               EyePosition() + fwd * def.range,
+                               def.damage, this, MOD_BASH,
+                               8, -8, 8, def.knockback, true, NULL)
+                               ? def.damage : 0.0f)
+                        : BulletAttack(
+                              EyePosition(), barrel, fwd, right, up,
+                              def.range, def.damage, def.bulletLarge,
+                              def.knockback, 0,
+                              def.meansOfDeath[0]
+                                  ? PA_MeansOfDeath(def.meansOfDeath)
+                                  : MOD_BULLET,
+                              Vector(curSpread, curSpread, 0),
+                              def.bulletcount, this, def.tracerfreq,
+                              &pw.tracerCount, 0, 0, NULL, 0);
                     gi.Printf("PA_Weapon: %s fire %s dealt=%.0f clip=%i\n",
                               client ? client->pers.netname : "?",
                               def.name, dealt, pw.clip[pw.cur]);
@@ -7374,9 +10019,8 @@ void Player::Think(void)
                     Sound(def.lastSound, CHAN_WEAPON, 1.0f, 300.0f);
                 } else if (def.sound[0] && PA_IsLoopSound(def)) {
                     if (pw.fireLoopWeapon != pw.cur) {
-                        PA_StopFireLoop(pw, this, "switch");
-                        Sound(def.sound, CHAN_WEAPON, 1.0f, 300.0f);
-                        pw.fireLoopWeapon = pw.cur;
+                        PA_StartFireLoop(pw, this, pw.cur, def,
+                                         300.0f);
                         gi.Printf("PA_Weapon: fire loop start %s %s\n",
                                   def.name, def.sound);
                     }
@@ -7439,6 +10083,10 @@ void Player::Think(void)
         // started while alive must not outlive the burst, and
         // a reload must not grant into the respawn.
         PAWeaponState &dw = PA_WeapState(entnum);
+        /* fuses/mines keep ticking even if every player is
+           dead/spectating (was: only alive think ticked) */
+        PA_TickExplosives();
+        PA_TickBackpacks();
         PA_StopFireLoop(dw, this, "death");
         PA_CancelReload(dw, "death");
         dw.chargeStart = 0;
@@ -10147,6 +12795,24 @@ void Player::UpdateStats(void)
         client->ps.stats[STAT_MAXAMMO]     = 200;
         client->ps.stats[STAT_CLIPAMMO]    = pw.clip[pw.cur];
         client->ps.stats[STAT_MAXCLIPAMMO] = pa_defs[pw.cur].clipsize;
+        if (pw.cur == PA_WPN_CORPSMAN_BAG) {
+            /* retail hud_ammo_corpsmanbag: sulfa + morphine
+               classstat counts on the clip/reserve HUD */
+            client->ps.stats[STAT_CLIPAMMO] = pw.sulfa;
+            client->ps.stats[STAT_MAXCLIPAMMO] =
+                (int)PA_ClassCvar("dm_corpsmanMaxSulfa", 8);
+            client->ps.stats[STAT_AMMO] = pw.morphine;
+            client->ps.stats[STAT_MAXAMMO] =
+                (int)PA_ClassCvar("dm_corpsmanMaxMorphine", 6);
+        } else if (pw.cur == PA_WPN_AMMO_ALLIED
+                   || pw.cur == PA_WPN_AMMO_AXIS) {
+            /* hud_ammo_ammo satchel playerstat ammo = boxes */
+            client->ps.stats[STAT_AMMO] =
+                pw.clip[pw.cur] + pw.reserve[pw.cur];
+            int boxes = (int)PA_ClassCvar("dm_ammoboxes_count_init",
+                                          0);
+            client->ps.stats[STAT_MAXAMMO] = boxes > 0 ? boxes : 10;
+        }
         client->ps.stats[STAT_EQUIPPED_WEAPON] = pw.cur + 1;
         /* dynamic crosshair (ui_crosshair 2): current spread as
            milliradians so cgame can place the arms at the true
@@ -10317,13 +12983,16 @@ void Player::UpdateStats(void)
         ((!client->ps.stats[STAT_INZOOM] || client->ps.stats[STAT_INZOOM] > 30)
          && (activeweap && !activeweap->IsSubclassOfInventoryItem() && activeweap->GetUseCrosshair()))
         || m_pTurret || (m_pVehicle && m_pVehicle->IsSubclassOfVehicleTank())
-        /* PA FFA: Garand has no Weapon entity (see PAWeaponState),
-           but retail PA ships textures/hud/crosshair.dds and the
-           player is armed -- show the crosshair while alive. */
+        /* PA: no Weapon entity; authored crosshair flag
+           per .hag (guns/grenade/satchel 1, axe/sword/
+           landmine none, most MG/mortar turrets 0).  Was on for everything alive. */
         || (!activeweap && !m_pTurret && !IsSpectator() && !IsDead()
             && deadflag == DEAD_NO
             && g_gametype->integer != GT_SINGLE_PLAYER
-            && PA_IsPacificMap());
+            && PA_IsPacificMap()
+            && (PA_WeapState(entnum).mgIndex >= 0
+                    ? pa_mgs[PA_WeapState(entnum).mgIndex].def.crosshair
+                    : pa_defs[PA_WeapState(entnum).cur].crosshair));
 
     client->ps.stats[STAT_COMPASSNORTH] = ANGLE2SHORT(world->m_fNorth);
 
@@ -11641,6 +14310,28 @@ void Player::EquipWeapons()
                         GetTeam() == TEAM_AXIS ? 8 : PA_DEFAULT_WEAPON,
                         "spawn-default");
         }
+        /* Retail class health (dm_classMaxHealth_*: infantry
+           125, corpsman/engineer/ammotech 100) in team modes
+           with classes enabled; FFA keeps dm_ffaMaxHealth. */
+        if ((g_gametype->integer == GT_TEAM
+             || g_gametype->integer == GT_LIBERATION)
+            && PA_ClassCvar("dm_combatClassesEnabled", 1) != 0) {
+            int cls = st.selClass >= 0 ? st.selClass : 0;
+            float mh = PA_ClassCvar(
+                va("dm_classMaxHealth_%s", pa_classNames[cls]),
+                cls == 0 ? 125 : 100);
+            if (mh > 0 && mh != max_health) {
+                bool wasFull = health >= max_health;
+                max_health = mh;
+                health = wasFull ? mh
+                         : (health > mh ? mh : health);
+                gi.Printf("PA_Class: %s class=%s maxhealth=%.0f "
+                          "health=%.0f\n",
+                          client->pers.netname, pa_classNames[cls],
+                          max_health, health);
+            }
+        }
+        PA_SyncClassVars(this);
         // PA loadout done (or default Garand state stands): the
         // AA .tik giveItem table below has no PA weapons and
         // must not run on a Pacific map.
@@ -12250,8 +14941,25 @@ void Player::Join_DM_Team(Event *ev)
     const char *join_message;
     Entity     *ent;
 
+    /* PA select flow: a blocked switch must not be a silent
+       dead end. The retail team menu stuffs "join_team X;
+       popmenu 0", so a block (switch delay, team balance,
+       team change disabled) closed the menu with at most a
+       console print -- team select appeared broken, while
+       auto_join_team bypassed the checks and worked. Re-push
+       the team menu so the player sees why and can retry. */
+    auto paBlockedSwitch = [this](const char *why) {
+        if (PA_SelectFlow() && !G_IsBot(edict)) {
+            gi.Printf("PA_Select: %s team switch blocked (%s), team select re-pushed\n",
+                      client->pers.netname, why);
+            gi.SendServerCommand(edict - g_entities,
+                                 "stufftext \"pushmenu_teamselect\"");
+        }
+    };
+
     if (ev->isSubclassOf(ConsoleEvent) && disable_team_change) {
         // Added in OPM
+        paBlockedSwitch("team change disabled");
         return;
     }
 
@@ -12294,6 +15002,7 @@ void Player::Join_DM_Team(Event *ev)
     }
 
     if (ev->isSubclassOf(ConsoleEvent) && !CheckCanSwitchTeam(team)) {
+        paBlockedSwitch("switch delay or team balance");
         return;
     }
 
@@ -12379,6 +15088,22 @@ void Player::Auto_Join_DM_Team(Event *ev)
     Event event(EV_Player_JoinDMTeam, 1);
 
     teamtype_t autoTeam = dmManager.GetAutoJoinTeam();
+    if (ev->isSubclassOf(ConsoleEvent) && PA_SelectFlow() && !G_IsBot(edict)
+        && (GetTeam() == TEAM_ALLIES || GetTeam() == TEAM_AXIS)
+        && autoTeam != GetTeam()
+        && (disable_team_change || !CheckCanSwitchTeam(autoTeam))) {
+        /* A human Auto Select click is a team switch like any
+           other: it used to bypass the switch delay/balance
+           checks manual join_team is subject to (the internal
+           join event is not a ConsoleEvent), so auto worked
+           while team select appeared broken. Bots and the
+           initial auto-join from spectator are unaffected. */
+        gi.Printf("PA_Select: %s auto team switch blocked, team select re-pushed\n",
+                  client->pers.netname);
+        gi.SendServerCommand(edict - g_entities,
+                             "stufftext \"pushmenu_teamselect\"");
+        return;
+    }
     G_PA_AssignBotName(edict, autoTeam);
     if (G_IsBot(edict) && PA_IsPacificMap()) {
         /* Bots never see the select menus: infantry with the
@@ -12642,9 +15367,58 @@ void Player::CallVote(Event *ev)
             return;
         }
 
-        if (Q_stricmp(arg1.c_str(), "restart") && Q_stricmp(arg1.c_str(), "nextmap") && Q_stricmp(arg1.c_str(), "map")
-            && Q_stricmp(arg1.c_str(), "g_gametype") && Q_stricmp(arg1.c_str(), "kick")
-            && Q_stricmp(arg1.c_str(), "clientkick") && Q_stricmp(arg1.c_str(), "fraglimit")) {
+        /* PA callvote tree (retail ui/dm_voice_commands_
+           voting*.urc, pak5): text-form votes, no callvote.cfg
+           exists in PA data.  The .urc stuffcommands are
+           callvote <name> <value> for the cvars below plus
+           map/clientkick/restart/startnextmap/g_gametype.
+           Retail names that differ from the absorbed AA cvars
+           translate to the engine cvar the rules actually read
+           (dm_teamdamage->g_teamdamage, healthdrop->
+           g_healthdrop, g_teamautobalance->g_teambalance);
+           the rest are registered under their retail names.
+           Values are range-checked integers from the .urc
+           menus, so a passed vote can only set what retail
+           offers.  PA-gated: AA keeps its own vote set (plus
+           timelimit, which its help text already promised). */
+        static const struct {
+            const char *vote;
+            const char *engine;
+            int         minVal, maxVal;
+        } paVoteCvars[] = {
+            {"dm_teamdamage", "g_teamdamage", 0, 1},
+            {"healthdrop", "g_healthdrop", 0, 1},
+            {"g_spectate_allow_full_chat", "g_spectate_allow_full_chat", 0, 1},
+            {"g_respawn_time", "g_respawn_time", 0, 120},
+            {"dm_attackeradvancedelay", "dm_attackeradvancedelay", 0, 60},
+            {"g_teamautobalance", "g_teambalance", 0, 3},
+            {"g_dowarmup", "g_doWarmup", 0, 1},
+            {"g_warmup", "g_warmup", 0, 120},
+            {NULL, NULL, 0, 0}
+        };
+        const char *paVoteEngine = NULL;
+        if (G_PADataMounted()) {
+            for (int i = 0; paVoteCvars[i].vote; i++) {
+                if (!Q_stricmp(arg1.c_str(), paVoteCvars[i].vote)) {
+                    char *end = NULL;
+                    long  val = strtol(arg2.c_str(), &end, 10);
+                    if (!end || *end || val < paVoteCvars[i].minVal
+                        || val > paVoteCvars[i].maxVal) {
+                        HUDPrint(va("%s\n", gi.LV_ConvertString("Invalid vote string.")));
+                        return;
+                    }
+                    paVoteEngine = paVoteCvars[i].engine;
+                    arg2         = va("%ld", val);
+                    break;
+                }
+            }
+        }
+
+        if (!paVoteEngine && Q_stricmp(arg1.c_str(), "restart") && Q_stricmp(arg1.c_str(), "nextmap")
+            && Q_stricmp(arg1.c_str(), "map") && Q_stricmp(arg1.c_str(), "g_gametype")
+            && Q_stricmp(arg1.c_str(), "kick") && Q_stricmp(arg1.c_str(), "clientkick")
+            && Q_stricmp(arg1.c_str(), "fraglimit") && Q_stricmp(arg1.c_str(), "timelimit")
+            && !(G_PADataMounted() && !Q_stricmp(arg1.c_str(), "startnextmap"))) {
             HUDPrint(va("%s\n", gi.LV_ConvertString("Invalid vote string.")));
             HUDPrint(va(
                 "%s restart, nextmap, map <mapname>, g_gametype <n>, fraglimit <n>, timelimit <n>, kick <player>, and "
@@ -12684,6 +15458,45 @@ void Player::CallVote(Event *ev)
                 HUDPrint(va("%s %s\n", arg2.c_str(), gi.LV_ConvertString("is not a valid player name to kick.")));
                 return;
             }
+        } else if (paVoteEngine) {
+            /* set both spellings so retail cfg/console reads
+               and the engine rule agree after the vote */
+            level.m_voteString = va("set %s %s; set %s %s", arg1.c_str(), arg2.c_str(),
+                                    paVoteEngine, arg2.c_str());
+        } else if (!Q_stricmp(arg1.c_str(), "startnextmap")) {
+            /* retail: advance the rotation now.  Compute the
+               next sv_maplist entry the way G_ExitLevel does;
+               no rotation = restart the current map. */
+            char       buf[1024];
+            const char *next = NULL;
+            char       first[128] = "";
+            Q_strncpyz(buf, sv_maplist->string, sizeof(buf));
+            for (char *t = strtok(buf, " ,\n\r"); t; t = strtok(NULL, " ,\n\r")) {
+                if (!first[0]) {
+                    Q_strncpyz(first, t, sizeof(first));
+                }
+                if (!Q_stricmp(t, level.mapname.c_str())) {
+                    next = strtok(NULL, " ,\n\r");
+                    break;
+                }
+            }
+            if (!next) {
+                next = first[0] ? first : level.mapname.c_str();
+            }
+            if (!Q_stricmp(next, level.mapname.c_str())) {
+                level.m_voteString = "restart";
+            } else {
+                level.m_voteString = va("gamemap \"%s\"", next);
+            }
+            gi.Printf("PA_Vote: startnextmap -> %s\n", level.m_voteString.c_str());
+        } else if (!Q_stricmp(arg1.c_str(), "clientkick")) {
+            int        num = atoi(arg2.c_str());
+            gentity_t *ent = (num >= 0 && num < game.maxclients) ? &g_entities[num] : NULL;
+            if (!ent || !ent->inuse || !ent->client || !ent->entity || ent->entity == this) {
+                HUDPrint(va("%s\n", gi.LV_ConvertString("Invalid client number for a vote.")));
+                return;
+            }
+            level.m_voteString = va("clientkick %i", num);
         } else if (!Q_stricmp(arg1.c_str(), "map") && *sv_nextmap->string) {
             level.m_voteString = va("%s %s; set next map \"%s\"", arg1.c_str(), arg2.c_str(), arg2.c_str());
         } else {
@@ -12734,6 +15547,19 @@ void Player::CallVote(Event *ev)
                 return;
             }
         } else if (!Q_stricmp(arg1.c_str(), "map")) {
+            if (G_PADataMounted()) {
+                /* retail map vote picks from cachemaplist
+                   (maps/dm/*.bsp); reject anything else so a
+                   passed vote cannot gamemap arbitrary paths */
+                char mapPath[MAX_QPATH];
+                Com_sprintf(mapPath, sizeof(mapPath), "maps/%s.bsp", arg2.c_str());
+                if (strchr(arg2.c_str(), '"') || strstr(arg2.c_str(), "..")
+                    || gi.FS_ReadFile(mapPath, NULL, qtrue) == -1) {
+                    HUDPrint(va("%s %s\n", arg2.c_str(),
+                                gi.LV_ConvertString("is not a valid map for a vote.")));
+                    return;
+                }
+            }
             if (*sv_nextmap->string) {
                 level.m_voteString = va("%s %s; set nextmap \"%s\"", arg1.c_str(), arg2.c_str(), sv_nextmap->string);
             } else {
@@ -12741,6 +15567,13 @@ void Player::CallVote(Event *ev)
             }
 
             level.m_voteName = va("Map %s", arg2.c_str());
+        } else if (paVoteEngine || !Q_stricmp(arg1.c_str(), "startnextmap")
+                   || !Q_stricmp(arg1.c_str(), "clientkick")) {
+            /* m_voteString already built above (translated
+               cvar pair / rotation advance / validated kick);
+               the display name is the retail vote text */
+            level.m_voteName = arg2.length() ? va("%s %s", arg1.c_str(), arg2.c_str())
+                                             : arg1.c_str();
         } else {
             level.m_voteString = va("%s %s", arg1.c_str(), arg2.c_str());
             level.m_voteName   = level.m_voteString;
@@ -13040,7 +15873,7 @@ void Player::EventPrimaryDMWeapon(Event *ev)
                 gi.centerprintf(edict, "");
             }
         } else {
-            gi.SendServerCommand(edict - g_entities, "stufftext \"wait 250;pushmenu_teamselect\"");
+            gi.SendServerCommand(edict - g_entities, "stufftext \"pushmenu_teamselect\"");
         }
     } else {
         gi.SendServerCommand(
@@ -13090,6 +15923,30 @@ void Player::EventPASecondarySelect(Event *ev)
         );
         return;
     }
+    /* Team modes: only the side's retail variable-equip list.
+       Without this, allies could spawn with axis guns (and vice
+       versa) via console/menu stufftext.  FFA keeps both lists. */
+    if (g_gametype->integer == GT_TEAM || g_gametype->integer == GT_LIBERATION) {
+        static const int alliedGuns[] = {3, 4, 5, 6, 10, 11, 12, 14, 15, 17};
+        static const int axisGuns[]   = {7, 8, 9, 13, 16};
+        const int *list = GetTeam() == TEAM_AXIS ? axisGuns : alliedGuns;
+        int count = GetTeam() == TEAM_AXIS
+                        ? (int)(sizeof(axisGuns) / sizeof(axisGuns[0]))
+                        : (int)(sizeof(alliedGuns) / sizeof(alliedGuns[0]));
+        bool ok = false;
+        for (int i = 0; i < count; i++) {
+            if (list[i] == idx) ok = true;
+        }
+        if (!ok) {
+            gi.SendServerCommand(
+                edict - g_entities,
+                "print \"That weapon is not available to your team\n\"");
+            gi.Printf("PA_Select: %s weapon=%s [%i] denied team=%i\n",
+                      client->pers.netname, pa_defs[idx].name, idx,
+                      (int)GetTeam());
+            return;
+        }
+    }
     PAWeaponState &st = PA_WeapState(entnum);
     st.selWeapon      = idx;
     gi.Printf("PA_Select: %s weapon=%s [%i] team=%i\n",
@@ -13113,7 +15970,19 @@ void Player::EventPAClassSelectionDone(Event *ev)
     /* dm_primary is the generic "has a primary / may spawn"
        marker; the actual PA gun is selWeapon. */
     Q_strncpyz(client->pers.dm_primary, "rifle", sizeof(client->pers.dm_primary));
-    PA_ApplySelection(entnum, "classselectiondone", (int)GetTeam());
+    /* Alive mid-match (Esc loadout): the new kit is pending until
+       respawn (EquipWeapons re-applies it).  Applying it here
+       instantly swapped the gun and refilled all ammo mid-life. */
+    /* Bots roll their loadout at spawn/death (PA_RollLoadout),
+       never from a menu, so applying alive is their first-life
+       kit, not a mid-life refill. */
+    if (IsSpectator() || deadflag != DEAD_NO || G_IsBot(edict)) {
+        PA_ApplySelection(entnum, "classselectiondone", (int)GetTeam());
+    } else {
+        gi.SendServerCommand(
+            edict - g_entities,
+            "print \"New class/weapon will apply next time you respawn\n\"");
+    }
     gi.Printf("PA_Select: %s done class=%s weapon=%s team=%i spectator=%i\n",
               client->pers.netname, pa_classNames[st.selClass],
               pa_defs[st.selWeapon].name, (int)GetTeam(), (int)IsSpectator());
@@ -13138,7 +16007,7 @@ void Player::EventPAClassSelectionDone(Event *ev)
         } else {
             /* Start before picking a side: back to team select */
             gi.SendServerCommand(edict - g_entities,
-                                 "stufftext \"wait 250;pushmenu_teamselect\"");
+                                 "stufftext \"pushmenu_teamselect\"");
         }
     }
     /* Alive: selection already applied above and re-applies
@@ -14643,6 +17512,14 @@ qboolean Player::CheckCanSwitchTeam(teamtype_t team)
             seconds + 1,
             gi.LV_ConvertString("seconds")
         );
+        if (PA_SelectFlow()) {
+            /* The team menu already popped itself; a console
+               print alone reads as "team select does nothing". */
+            gi.centerprintf(
+                edict, "%s %i %s",
+                gi.LV_ConvertString("Cannot change teams again for another"),
+                seconds + 1, gi.LV_ConvertString("seconds"));
+        }
         return qfalse;
     }
 
@@ -15025,9 +17902,8 @@ void Player::UserSelectWeapon(bool bWait)
            pushmenu_weaponselect translation. */
         gi.SendServerCommand(
             edict - g_entities,
-            "stufftext \"%sset ui_player_team_axis %i; set ui_player_team_allies %i; "
+            "stufftext \"set ui_player_team_axis %i; set ui_player_team_allies %i; "
             "pushmenu %s\"",
-            bWait ? "wait 250;" : "",
             GetTeam() == TEAM_AXIS ? 1 : 0,
             GetTeam() == TEAM_AXIS ? 0 : 1,
             GetTeam() == TEAM_AXIS ? "SelectCombatClass_axis" : "SelectCombatClass");

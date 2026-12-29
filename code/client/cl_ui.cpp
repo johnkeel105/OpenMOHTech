@@ -71,6 +71,22 @@ static int                  ui_weapHudTime;
 static int                  ui_itemHudTime;
 Menu                       *ui_pLoadingMenu;
 static Menu                *ui_pConnectingMenu;
+/* PA team/class select requested before the client went active
+   (server stuffs pushmenu_teamselect at ClientBegin, while the
+   loading screen is still up): "teamselect", "weaponselect" or a
+   resolved select-menu name, pushed by UI_Update once active.
+   Without this the request was silently dropped -- cgame gated
+   on cgs.gametype (0 before serverinfo) and UI_ServerLoaded's
+   ForceMenuOff cleared anything pushed during load -- so the
+   player spectated with no team menu and only Auto Select (via
+   Esc) worked. */
+static char ui_pendingSelectMenu[64];
+/* Earliest cls.realtime to push it: load-finish cleanup
+   (ForceMenuOff in cgame/client init) cleared a menu pushed
+   the first active frame, so hold ~2s past queueing. */
+static int ui_pendingSelectAt;
+static void UI_PushMenuTeamSelect_f(void);
+static void UI_PushMenuWeaponSelect_f(void);
 
 static_media_t ui_static_materials;
 cvar_t        *cl_greenfps;
@@ -1746,24 +1762,30 @@ void UI_ClearBackground(void)
     re.SetColor(bg);
     re.DrawBox(0, 0, uid.vidWidth, uid.vidHeight);
 
-    // Pacific Assault: seamless retail loading backdrop (the
-    // loading_default background + MOHPA logo the shell and the
-    // per-map loading menus use) instead of the OpenMOHTech
-    // splash text, so disconnect -> shell and map loads do not
-    // flash a foreign screen. AA data keeps the splash below.
+    // Pacific Assault: seamless retail loading backdrop instead
+    // of the OpenMOHTech splash text, so disconnect -> shell and
+    // map loads do not flash a foreign screen. loading_default
+    // IS the black-screen MOHPA logo (big centred logo on black);
+    // it shows first, alone -- the shell main screen draws its
+    // own logo when it comes up. Do not draw MOHPA_LOGO_a over
+    // it: that was a duplicate main-screen logo over the
+    // black-screen logo (John, 2026-12-20). AA data keeps the
+    // splash below.
     bool paSplash = false;
-    if (Com_PADataMounted()) {
-        static UIReggedMaterial *paBg   = NULL;
-        static UIReggedMaterial *paLogo = NULL;
-        float                    vs    = uid.vidWidth / 640.0f < uid.vidHeight / 480.0f
-                                               ? uid.vidWidth / 640.0f
-                                               : uid.vidHeight / 480.0f;
-        float                    ox    = 0.5f * (uid.vidWidth - 640.0f * vs);
-        float                    oy    = 0.5f * (uid.vidHeight - 480.0f * vs);
+    // While a loading menu is up it draws its own backdrop
+    // (loading_default's is this same logo image, scaled to
+    // the menu panel); drawing ours underneath too put a
+    // second, offset logo behind it at widescreen.
+    if (Com_PADataMounted() && !(server_loading && ui_pLoadingMenu)) {
+        static UIReggedMaterial *paBg = NULL;
+        float                    vs   = uid.vidWidth / 640.0f < uid.vidHeight / 480.0f
+                                            ? uid.vidWidth / 640.0f
+                                            : uid.vidHeight / 480.0f;
+        float                    ox   = 0.5f * (uid.vidWidth - 640.0f * vs);
+        float                    oy   = 0.5f * (uid.vidHeight - 480.0f * vs);
 
         if (!paBg) {
-            paBg   = uWinMan.RegisterShader("textures/mohmenu/loading_default.tga");
-            paLogo = uWinMan.RegisterShader("textures/shell/MOHPA_LOGO_a");
+            paBg = uWinMan.RegisterShader("textures/mohmenu/loading_default.tga");
         }
         if (paBg && paBg->GetMaterial()) {
             vec4_t color = {1, 1, 1, 1};
@@ -1772,21 +1794,11 @@ void UI_ClearBackground(void)
                               paBg->GetMaterial());
             paSplash = true;
         }
-        if (paLogo && paLogo->GetMaterial()) {
-            vec4_t color = {1, 1, 1, 1};
-            re.SetColor(color);
-            // Logo authored 182x104 in dm_areyousure; centred
-            // above the loading bar.
-            re.DrawStretchPic(ox + 229.0f * vs, oy + 150.0f * vs,
-                              182.0f * vs, 104.0f * vs, 0, 0, 1, 1,
-                              paLogo->GetMaterial());
-            paSplash = true;
-        }
         re.SetColor(NULL);
     }
     if (paSplash || Com_PADataMounted()) {
-        // Regular PA load screen only: centred retail backdrop
-        // + logo, no load bar over it (John, 2026-12-18: kill
+        // Regular PA load screen only: centred black-screen
+        // logo, no load bar over it (John, 2026-12-18: kill
         // the bar we added, in code, no setting). The PA gate
         // also covers the frames before the backdrop shaders
         // materialise, so our gold splash bar/text below can
@@ -2070,6 +2082,27 @@ void UI_Update(void)
 {
     Menu    *currentMenu;
 
+    if (ui_pendingSelectMenu[0] && clc.state == CA_ACTIVE && !server_loading
+        && cls.realtime >= ui_pendingSelectAt) {
+        char pending[64];
+        Q_strncpyz(pending, ui_pendingSelectMenu, sizeof(pending));
+        ui_pendingSelectMenu[0] = 0;
+        if (!UI_PA_IsShellMap()) {
+            Com_Printf("UI: pushing pending select menu %s\n", pending);
+            if (!Q_stricmp(pending, "teamselect")) {
+                /* Direct call, not Cbuf: a queued wait in the
+                   command buffer would stall the menu. */
+                UI_PushMenuTeamSelect_f();
+            } else if (!Q_stricmp(pending, "weaponselect")) {
+                UI_PushMenuWeaponSelect_f();
+            } else {
+                UI_PushMenu(pending);
+            }
+        } else {
+            Com_Printf("UI: dropping pending select menu %s on shell map\n", pending);
+        }
+    }
+
     UI_PA_PollShellCvars();
     UI_PA_ApplyHudScale(hud_health);
     UI_PA_ApplyHudScale(hud_compass);
@@ -2212,6 +2245,28 @@ void UI_Update(void)
                     UI_DeactiveFloatingWindows();
                     UI_ForceMenu(ui_sCurrentLoadingMenu);
                     uWinMan.showCursor(false);
+                }
+                if (Com_PADataMounted()) {
+                    // ForceMenu/ShowMenu re-enables every widget,
+                    // resurrecting the START GAME button disabled
+                    // in UI_BeginLoad; retail PA never shows it.
+                    // Re-disable per frame (no-op once hidden).
+                    static int paLoadDbg;
+                    int dc = menuManager.DisableNamedWidgetsAllMenus("continuebutton");
+                    menuManager.DisableNamedWidgetsAllMenus("loadingbar");
+                    menuManager.DisableNamedWidgetsAllMenus("loadingbar_border");
+                    /* loadingflasher is the START GAME sign
+                       (multi_sign_startgame), commented out in
+                       retail loadingbar.txt but our parser
+                       loads it -- that was the drawn button. */
+                    menuManager.DisableNamedWidgetsAllMenus("loadingflasher");
+                    if (paLoadDbg < 5) {
+                        paLoadDbg++;
+                        Com_Printf("UI: PA loading frame disable continue=%d current=%s loadingmenu=%s\n",
+                                   dc,
+                                   currentMenu ? currentMenu->m_name.c_str() : "(none)",
+                                   ui_pLoadingMenu->m_name.c_str());
+                    }
                 }
 
                 if (!developer->integer && UI_ConsoleIsVisible()) {
@@ -2621,6 +2676,10 @@ void UI_Update(void)
             "Satchel Charge",            // 23 dm_satchel_charge_base
             "landmine Allied",           // 24 landmine_allied
             "landmine Axis",             // 25 landmine_axis
+            "corpsman bag",              // 26 corpsman_bag
+            "ammo satchel",              // 27 ammo_satchel
+            "ammo satchel",              // 28 ammo_satchel_axis
+            "binoculars",                // 29 binoculars (hud_ammo_binoculars)
         };
         int paWeapon = cl.snap.ps.stats[STAT_EQUIPPED_WEAPON] - 1;
 
@@ -3056,6 +3115,17 @@ void UI_PushMenu(const char *name)
         }
         if (menuManager.FindMenu("shell_mainmenu")) {
             menuManager.Unlock(NULL);
+            /* Requested before the client went active (initial
+               team select stuffed at ClientBegin): pushing now
+               lands under the loading screen and UI_ServerLoaded
+               clears it. Defer to UI_Update once active. */
+            if (server_loading || clc.state < CA_ACTIVE) {
+                Q_strncpyz(ui_pendingSelectMenu, name,
+                           sizeof(ui_pendingSelectMenu));
+                ui_pendingSelectAt = cls.realtime + 2000;
+                Com_Printf("UI: deferring select menu %s until active\n", name);
+                return;
+            }
         }
     }
 
@@ -3082,8 +3152,19 @@ void UI_PushMenu(const char *name)
         bDiff = strcmp(menu->m_name, name) != 0;
     }
 
+    {
+        // Seed PA select-menu cvars BEFORE PushMenu: ShowMenu
+        // only shows widgets whose enabledcvar already passes
+        // (cg_teamautobalance etc.), so seeding afterwards
+        // left the team/class panel invisible.
+        extern void CL_PA_MP_ApplySelectMenu(const char *name);
+        CL_PA_MP_ApplySelectMenu(name);
+    }
     if (!bDiff || !ui_pLoadingMenu || menu != ui_pLoadingMenu) {
-        menuManager.PushMenu(name);
+        bool pushed = menuManager.PushMenu(name);
+        Menu *cur = menuManager.CurrentMenu();
+        Com_Printf("UI: PushMenu %s pushed=%d current=%s\n", name,
+                   pushed ? 1 : 0, cur ? cur->m_name.c_str() : "(none)");
     }
 
     UI_FocusMenuIfExists();
@@ -3262,6 +3343,76 @@ void UI_PushMenuMP_f(void)
             UI_PushMenu(cmd);
         }
     }
+}
+
+/*
+====================
+UI_PushMenuTeamSelect_f / UI_PushMenuWeaponSelect_f
+
+Retail PA handles pushmenu_teamselect client-side (decomp
+0x49e670: gametype 1 SelectFFAModel, 2 Dm_SelectTeam, else
+Inv_SelectTeam); ours lived in cgame, which gates on
+cgs.gametype -- still 0 when the server stuffs the command at
+ClientBegin, before serverinfo is parsed, so the initial team
+menu was silently dropped and only Esc -> Auto Select worked.
+Handle it here: PA menus resolve from cg_gametype/g_gametype
+and defer via ui_pendingSelectMenu until the client is active
+(UI_PushMenu); AA data keeps the cgame menu names/behaviour.
+====================
+*/
+static void UI_PushMenuTeamSelect_f(void)
+{
+    Com_Printf("UI: pushmenu_teamselect cg_gametype=%d g_gametype=%d state=%d loading=%d shellmenu=%d\n",
+               cg_gametype ? cg_gametype->integer : -1,
+               Cvar_VariableIntegerValue("g_gametype"),
+               (int)clc.state, server_loading ? 1 : 0,
+               menuManager.FindMenu("shell_mainmenu") ? 1 : 0);
+    Cbuf_AddText("ui_getplayermodel\n");
+    if (menuManager.FindMenu("shell_mainmenu")) {
+        int gametype = cg_gametype ? cg_gametype->integer : 0;
+        if (!gametype) {
+            gametype = Cvar_VariableIntegerValue("g_gametype");
+        }
+        if (!gametype && (server_loading || clc.state < CA_ACTIVE)) {
+            /* Gametype not known yet: resolve when active. */
+            Q_strncpyz(ui_pendingSelectMenu, "teamselect",
+                       sizeof(ui_pendingSelectMenu));
+            ui_pendingSelectAt = cls.realtime + 2000;
+            Com_Printf("UI: deferring teamselect until active\n");
+            return;
+        }
+        UI_PushMenu(gametype == GT_FFA    ? "SelectFFAModel"
+                    : gametype == GT_TEAM ? "Dm_SelectTeam"
+                                          : "Inv_SelectTeam");
+        return;
+    }
+    if (!cg_gametype || !cg_gametype->integer) {
+        return;
+    }
+    switch (cg_gametype->integer) {
+    case GT_FFA:
+        UI_PushMenu("SelectFFAModel");
+        break;
+    case GT_OBJECTIVE:
+        UI_PushMenu("ObjSelectTeam");
+        break;
+    default:
+        UI_PushMenu("SelectTeam");
+        break;
+    }
+}
+
+static void UI_PushMenuWeaponSelect_f(void)
+{
+    if (menuManager.FindMenu("shell_mainmenu")) {
+        /* UI_PushMenu translates to SelectCombatClass[_axis]. */
+        UI_PushMenu("SelectPrimaryWeapon");
+        return;
+    }
+    if (!cg_gametype || !cg_gametype->integer) {
+        return;
+    }
+    UI_PushMenu("SelectPrimaryWeapon");
 }
 
 /*
@@ -4113,6 +4264,61 @@ void UI_Difficulty_f(void)
     Com_Printf("%s: skill set to %d\n", cmd, skill);
 }
 
+// ui_update_difficulty (shell_mainmenu_sp{,_cont} New Game button):
+// retail refreshes the difficulty panel from the stored choice --
+// selected button + marine art -- instead of leaving whatever the
+// panel last showed. The difficulty buttons themselves set
+// ui_difficulty/skill and the art cvar; mirror that here.
+void UI_PA_UpdateDifficulty_f(void)
+{
+    static const struct {
+        const char *cmd;
+        const char *widget;
+        const char *model;
+    } levels[] = {
+        {"difficultyEasy", "Easy", "textures/shell/FE_Box_03_Marine_easy"},
+        {"difficultyMedium", "Medium", "textures/shell/FE_Box_03_Marine_medium"},
+        {"difficultyHard", "Hard", "textures/shell/FE_Box_03_Marine_hard"},
+        {"difficultyRealistic", "Realistic", "textures/shell/FE_Box_03_Marine_realistic"},
+    };
+    const char *stored = Cvar_VariableString("ui_difficulty");
+    int         i, pick = 1;
+
+    if (!menuManager.FindMenu("shell_mainmenu_sp_difficulty")) {
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        if (!Q_stricmp(stored, levels[i].cmd)) {
+            pick = i;
+            break;
+        }
+    }
+    if (i == 4) {
+        int skill = Cvar_VariableIntegerValue("skill");
+        pick      = skill < 0 ? 0 : (skill > 3 ? 3 : skill);
+    }
+    Cvar_Set("ui_shell_newgame_model", levels[pick].model);
+    Cbuf_AddText(va("setselected shell_mainmenu_sp_difficulty %s\n", levels[pick].widget));
+    Com_Printf("ui_update_difficulty: %s\n", levels[pick].widget);
+}
+
+// loadshell (mainmohpa Exit, game_confirm_shell Yes): retail
+// leaves the game for the shell map. That is exactly the
+// disconnect path dm_areyousure's Yes already uses -- CL_Frame's
+// disconnected branch re-enters the shell by g_mission -- so
+// route there instead of leaving the button dead. PA-gated on
+// the shell menu existing; AA data has no such menu/button.
+void UI_PA_LoadShell_f(void)
+{
+    if (!menuManager.FindMenu("shell_mainmenu")) {
+        Com_Printf("loadshell: no Pacific Assault shell menu loaded\n");
+        return;
+    }
+    Cvar_Set("shellmenu_sub", "");
+    Cvar_Set("shellmenu_config", "");
+    Cbuf_AddText("disconnect\n");
+}
+
 void UI_NewCampaign_f(void)
 {
     // Record campaign start in the profile; map launch itself is
@@ -4658,6 +4864,40 @@ void UI_StartDMMap_f(void)
         );
     }
 
+    // Create wizard/advanced selections that used to bind ui_*
+    // cvars nothing consumed: server password (page 1 -- the
+    // server stayed open), voting, team autobalance, pure,
+    // team-kill warn/kick. PA screens only (ui_server_password
+    // exists only there); AA create flow is untouched.
+    if (strstr(pszMapName, "_inv") || strstr(pszMapName, "_INV")) {
+        const char *pw = Cvar_VariableString("ui_server_password");
+        char        pwClean[64];
+        Q_strncpyz(pwClean, pw ? pw : "", sizeof(pwClean));
+        for (int i = 0; pwClean[i]; i++) {
+            if (pwClean[i] == ';' || pwClean[i] == '"' || pwClean[i] == '\\' || pwClean[i] == ' ') {
+                pwClean[i] = '_';
+            }
+        }
+        Cvar_Set("password", pwClean);
+        Cvar_SetValue("ui_passworded", pwClean[0] ? 1 : 0);
+        Cvar_SetValue("g_allowvote", Cvar_VariableIntegerValue("ui_voting") ? 1 : 0);
+        Cvar_SetValue("g_teambalance", Cvar_VariableIntegerValue("ui_teamautobalance") ? 1 : 0);
+        Cvar_SetValue("sv_pure", Cvar_VariableIntegerValue("ui_pure") ? 1 : 0);
+        if (Cvar_VariableIntegerValue("ui_teamkillwarning") > 0) {
+            Cvar_SetValue("g_teamkillwarn", Cvar_VariableIntegerValue("ui_teamkillwarning"));
+        }
+        if (Cvar_VariableIntegerValue("ui_teamkillkick") > 0) {
+            Cvar_SetValue("g_teamkillkick", Cvar_VariableIntegerValue("ui_teamkillkick"));
+        }
+        Com_Printf(
+            "ui_startdmmap: password %s, voting %d, teambalance %d, pure %d\n",
+            pwClean[0] ? "set" : "none",
+            Cvar_VariableIntegerValue("g_allowvote"),
+            Cvar_VariableIntegerValue("g_teambalance"),
+            Cvar_VariableIntegerValue("sv_pure")
+        );
+    }
+
     Cbuf_AddText(
         va("set dedicated %i;"
            "set sv_maxclients %i;"
@@ -4757,6 +4997,16 @@ void UI_GetPlayerModel_f(void)
 {
     const char *pszUIPlayerModel;
     char        donotshowssindeorfr[64];
+
+    // Pacific Assault: player models are .hag in
+    // models/characters/player; the AA models/player/*.tik
+    // paths below do not exist in PA data and would blank the
+    // Player Setup preview. The PA picker owns these cvars.
+    if (UI_PA_ShellDataPresent()) {
+        Cvar_Set("ui_name", CvarGetForUI("name", "UnnamedSoldier"));
+        Cbuf_AddText("initDisplayModel\n");
+        return;
+    }
 
     //
     // Allies
@@ -5333,6 +5583,7 @@ Clear the loading state so disconnect always lands in the shell.
 */
 void UI_ClearLoadingState(void)
 {
+    ui_pendingSelectMenu[0] = 0;
     ui_pLoadingMenu        = NULL;
     ui_sCurrentLoadingMenu = "";
     server_loading         = qfalse;
@@ -5397,6 +5648,31 @@ void UI_ServerLoaded(void)
         return;
     }
 
+    /* PA MP: the server stuffs pushmenu_teamselect at
+       ClientBegin, but that arrives before cgame/client are
+       ready and is dropped (verified: handler never runs,
+       player spectates with no team menu; only Esc/Auto
+       Select worked -- John, 2026-12-20). Queue the select
+       menu client-side at load finish instead; UI_Update
+       pushes it once active. Shell/SP loads skip. */
+    if (Com_PADataMounted() && !ui_pendingSelectMenu[0]
+        && menuManager.FindMenu("shell_mainmenu")) {
+        int gametype = cg_gametype ? cg_gametype->integer : 0;
+        const char *base = COM_SkipPath(server_mapname);
+
+        if (!gametype) {
+            gametype = Cvar_VariableIntegerValue("g_gametype");
+        }
+        if (gametype != GT_SINGLE_PLAYER
+            && Q_stricmpn(base, "shell_", 6) != 0) {
+            Q_strncpyz(ui_pendingSelectMenu, "teamselect",
+                       sizeof(ui_pendingSelectMenu));
+            ui_pendingSelectAt = cls.realtime + 2000;
+            Com_Printf("UI: PA MP load finished, team select queued (gametype %d map %s)\n",
+                       gametype, server_mapname);
+        }
+    }
+
     UI_EndLoad();
     pMaxClients = Cvar_Get("sv_maxclients", "1", 0);
 
@@ -5417,7 +5693,16 @@ void UI_ServerLoaded(void)
         || pMaxClients->integer > 1
         // Multiplayer (incl. PA DM/FFA on invasion maps) never waits
         // on the single-player CONTINUE/START GAME button.
-        || (g_gametype && g_gametype->integer != GT_SINGLE_PLAYER)) {
+        || (g_gametype && g_gametype->integer != GT_SINGLE_PLAYER)
+        // Pacific Assault never enables continuebutton at all
+        // (retail exe: both continuebutton xrefs are disable
+        // events; loads always auto-finish). The AA wait branch
+        // below leaked onto PA per-map MP loading menus
+        // (dm/mp_*_inv) whenever a local load finished with
+        // sv_maxclients==1 and g_gametype still 0, leaving a
+        // START GAME button on a map that loads automatically
+        // (John, 2026-12-20). AA/SH/BT keep the button.
+        || Com_PADataMounted()) {
         UI_FinishLoadingScreen_f();
         return;
     }
@@ -6500,7 +6785,9 @@ void UI_AddHud_f(void)
     Menu *hud;
 
     if (UI_PA_IsShellMap()
-        && (!Q_stricmp(Cmd_Argv(1), "hud_objective") || !Q_stricmp(Cmd_Argv(1), "hud_timelimit"))) {
+        && (!Q_stricmp(Cmd_Argv(1), "hud_objective")
+            || !Q_stricmp(Cmd_Argv(1), "hud_objective_status")
+            || !Q_stricmp(Cmd_Argv(1), "hud_timelimit"))) {
         return;
     }
     hud = menuManager.FindMenu(Cmd_Argv(1));
@@ -6628,6 +6915,8 @@ void CL_ShutdownUI(void)
 
     // remove all UI commands
     Cmd_RemoveCommand("pushmenu");
+    Cmd_RemoveCommand("pushmenu_teamselect");
+    Cmd_RemoveCommand("pushmenu_weaponselect");
     Cmd_RemoveCommand("forcemenu");
     Cmd_RemoveCommand("popmenu");
     Cmd_RemoveCommand("showmenu");
@@ -6641,6 +6930,8 @@ void CL_ShutdownUI(void)
     Cmd_RemoveCommand("difficultyMedium");
     Cmd_RemoveCommand("difficultyHard");
     Cmd_RemoveCommand("difficultyRealistic");
+    Cmd_RemoveCommand("ui_update_difficulty");
+    Cmd_RemoveCommand("loadshell");
     Cmd_RemoveCommand("newcampaign");
     Cmd_RemoveCommand("pa_saveprofile");
     Cmd_RemoveCommand("widgetcommand");
@@ -6902,6 +7193,8 @@ void CL_InitializeUI(void)
 
     // Add all commands
     Cmd_AddCommand("pushmenu", UI_PushMenu_f);
+    Cmd_AddCommand("pushmenu_teamselect", UI_PushMenuTeamSelect_f);
+    Cmd_AddCommand("pushmenu_weaponselect", UI_PushMenuWeaponSelect_f);
     Cmd_AddCommand("pushmenu_sp", UI_PushMenuSP_f);
     Cmd_AddCommand("pushmenu_dm", UI_PushMenuMP_f);
     Cmd_AddCommand("forcemenu", UI_ForceMenu_f);
@@ -6917,6 +7210,8 @@ void CL_InitializeUI(void)
     Cmd_AddCommand("difficultyMedium", UI_Difficulty_f);
     Cmd_AddCommand("difficultyHard", UI_Difficulty_f);
     Cmd_AddCommand("difficultyRealistic", UI_Difficulty_f);
+    Cmd_AddCommand("ui_update_difficulty", UI_PA_UpdateDifficulty_f);
+    Cmd_AddCommand("loadshell", UI_PA_LoadShell_f);
     Cmd_AddCommand("newcampaign", UI_NewCampaign_f);
     Cmd_AddCommand("pa_saveprofile", UI_PA_SaveProfile_f);
     Cmd_AddCommand("hidemenu", UI_HideMenu_f);
@@ -7505,6 +7800,27 @@ void UI_BeginLoad(const char *pszMapName)
         }
 
         ui_pLoadingMenu->PassEventToWidget("continuebutton", new Event(EV_Widget_Disable));
+
+        if (Com_PADataMounted()) {
+            // START GAME sat on every PA MP load screen for the
+            // whole load (John, 2026-12-20): retail PA never
+            // enables continuebutton. Neither pass could hide
+            // it -- Menu::PassEventToWidget only reaches
+            // top-level items, and the container recursion
+            // (GetContainerWidget = itemlist[1] only, and
+            // UIWidget::PassEventToWidget stops at disabled
+            // ancestors) missed the postinclude loadingbar.txt
+            // widgets entirely (verified hit=0, button drawn).
+            // Disable by name over the whole menu tree instead.
+            // AA/SH/BT paths are untouched.
+            int cont = ui_pLoadingMenu->DisableNamedWidgets("continuebutton");
+            int bar  = ui_pLoadingMenu->DisableNamedWidgets("loadingbar");
+            int bord = ui_pLoadingMenu->DisableNamedWidgets("loadingbar_border");
+            ui_pLoadingMenu->DisableNamedWidgets("loadingflasher");
+
+            Com_Printf("UI: PA loading menu %s disabled continuebutton=%d loadingbar=%d border=%d\n",
+                       ui_sCurrentLoadingMenu.c_str(), cont, bar, bord);
+        }
 
         loadName = "maps/";
         loadName += pszMapName;

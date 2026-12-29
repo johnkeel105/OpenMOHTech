@@ -39,6 +39,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "pa_invasion.h"
 
 qboolean G_PAStanceCommand(gentity_t *ent);
+qboolean PA_ClassTestCommand(gentity_t *ent);
+qboolean PA_BandageCommand(gentity_t *ent);
 
 typedef struct {
     const char *command;
@@ -76,9 +78,13 @@ consolecmd_t G_ConsoleCmds[] = {
     {"compilescript",   G_CompileScript,      qfalse},
     {"addbot",          G_AddBotCommand,      qfalse},
     {"pa_bottest",      G_PABotTestCommand,   qtrue},
+    {"pa_class_test",   PA_ClassTestCommand,  qtrue},
+    {"bandage",         PA_BandageCommand,    qtrue},
     {"pa_obj_status",   PA_ObjStatusCommand,  qtrue},
     {"pa_stance",       G_PAStanceCommand,    qtrue},
     {"pa_obj_complete", PA_ObjCompleteCommand, qfalse},
+    {"pa_obj_sub",      PA_ObjSubCommand,      qfalse},
+    {"pa_obj_drive",    PA_ObjDriveCommand,    qtrue },
     {"pa_obj_reset",    PA_ObjResetCommand,   qfalse},
     {"addbotnamed",     G_AddBotNamedCommand, qfalse},
     {"removebot",       G_RemoveBotCommand,   qfalse},

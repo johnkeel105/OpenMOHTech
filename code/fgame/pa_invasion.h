@@ -23,27 +23,46 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 // pa_invasion.h: Pacific Assault Invasion (g_gametype 6) objectives.
 //
-// Retail invasion is script-driven: maps/dm/<map>.scr sets
-// level.spawnSetCount / level.alliedAttackers /
+// Retail invasion is script-driven: maps/dm/<map>.scr (plus
+// maps/dm/<map>/objective_<N>.scr on Bataan/Corregidor/Gavutu/
+// Matanikau) sets level.spawnSetCount / level.alliedAttackers /
 // level.attackerObjective[] / level.defenderObjective[] and execs
-// global/mp_invader.scr, whose progress_objectives() publishes the
-// g_invobjno / g_obj<N>_attackers / g_obj<N>_defenders cvars and
-// calls teamwin when the last objective falls. The map scripts do
-// not execute in this engine yet, so this module parses that same
-// retail script text out of the paks and owns the objective state
-// natively, publishing the same cvars (plus the HUD/scoreboard
-// text the retail .urc menus bind) so HUD, scoreboard and any
-// future script execution see retail-shaped state.
+// global/mp_invader.scr; each objective is built from the generic
+// global modules mp_occupation / mp_multi_occupation /
+// mp_destroyable (+ mp_defuse_bomb) / mp_flip_switch /
+// mp_retrieve_item, with mp_objective_status publishing the
+// status lines and radar icons.  Those scripts do not execute in
+// this engine (Morpheus dialect), so this module parses the same
+// retail script text out of the paks and owns the state natively:
 //
-// Completion is a capture zone at the retail com_inv_obj_<N>
-// position when the map script gives a literal one (Airfield gives
-// all four): an attacker standing in the zone for pa_obj_holdtime
-// seconds completes the objective, a defender in the zone contests
-// (pauses) it. Objectives without a literal position (Bataan 2/3
-// are entity origins) complete via pa_obj_complete / script
-// set_objective_status until the retail objective scripts run.
-// Attackers completing the last objective win; the round clock
-// (level.dmroundlimit / timelimit) expiring wins for clockside.
+//  - sub-objectives per objective, parsed from the generic-module
+//    init calls (occupation timer, multi-occupation, destroyable
+//    plant/defuse/fuse + hurt-trigger health, flip-switch
+//    countdown, retrieve hold, Bataan codebook carry, Bridge
+//    plunger pair, barricade extras).  A destroyable counts
+//    toward its objective iff the script sets showObjectiveStatus
+//    (true on every counted destroyable in the 9 maps); the rest
+//    are barricade extras.  All counted subs must finish
+//    (retail parallel-objectives semantics).
+//  - spawn-set advancement (mp_invader progress_spawn_set):
+//    allies_spawn_<N>/axis_spawn_<N>[_small|_big|_init] targetnames,
+//    non-invader spawns disabled, defenders advance at once,
+//    attackers after dm_attackerAdvanceDelay (spawning at the old
+//    set meanwhile), _small/_big by dm_largePlayerCount, defender
+//    retreat offer (g_retreat_*), spawn pool
+//    (players * g_spawnmultiple, default 6, min 5, sized 5s after
+//    round start; cg_invalliedspawnpool/cg_invaxisspawnpool HUD).
+//  - objective status lines + radar icons (mp_objective_status):
+//    published as combined pa_objstatus / pa_radar serverinfo
+//    cvars, mirrored into ui_hud_objective; compass objective
+//    position tracks the first incomplete sub-objective.
+//
+// Objectives with no parsed counted sub fall back to the old
+// capture zone at the retail com_inv_obj_<N> position so a parse
+// miss never soft-locks a map.  Attackers completing the last
+// objective win; the round clock (level.dmroundlimit / timelimit)
+// expiring wins for clockside; a team whose spawn pool is empty
+// and whose players are all dead loses.
 
 #pragma once
 
@@ -65,19 +84,40 @@ bool PA_Invasion_Active(void);
 // Returns false past the last positioned objective.
 bool PA_Invasion_ObjectivePos(int i, float *x, float *y);
 
-// Complete the current objective (capture zone, console, script).
+// Complete the current objective (mechanics, console, script).
 // Returns false when invasion is not active or already finished.
 bool PA_Invasion_CompleteCurrent(const char *why);
 
-// Retail script command set_objective_status (global/
-// mp_objective_status.scr): record one status line and republish.
+// Bot objective goal: an incomplete counted sub of the current
+// objective, distributed across subs by entnum so a team does
+// not stack on the first sub (multi-occupation needs bodies on
+// every point); defenders get a guard-ring offset around their
+// sub, attackers a small jitter on it.  An armed bomb overrides:
+// defenders defuse, attackers guard.  useMode: 0 = just be
+// there, 1 = hold use in the zone, 2 = press use in the zone.
+// False when no goal.
+bool PA_Invasion_BotGoal(
+    int team, int entnum, float *x, float *y, float *z, int *useMode
+);
+
+// Retail script commands (global/mp_objective_status.scr):
+// set/clear objective status lines and radar icons.  One
+// definition each -- the Morpheus dialect slice's duplicates
+// were folded into these (integration).
 void PA_Invasion_SetObjectiveStatus(
     int index, int showHealth, int health, int showText, const char *text,
     int showTimer, int updateTimer, float timer, int blinking
 );
+void PA_Invasion_ClearObjectiveStatus(void);
+void PA_Invasion_SetRadarIcon(
+    int index, int inUse, int pulsing, float x, float y, const char *texture
+);
+void PA_Invasion_ClearRadarIcons(void);
 
 // Console commands (gamecmds.cpp).
 struct gentity_s;
 qboolean PA_ObjStatusCommand(gentity_s *ent);
 qboolean PA_ObjCompleteCommand(gentity_s *ent);
 qboolean PA_ObjResetCommand(gentity_s *ent);
+qboolean PA_ObjSubCommand(gentity_s *ent);
+qboolean PA_ObjDriveCommand(gentity_s *ent);

@@ -42,6 +42,7 @@ set(CLIENT_SOURCES
     ${SOURCE_DIR}/client/cl_uiminicon.cpp
     ${SOURCE_DIR}/client/cl_uimpmappicker.cpp
     ${SOURCE_DIR}/client/cl_uiplayermodelpicker.cpp
+    ${SOURCE_DIR}/client/cl_uiobjectivestatus.cpp
     ${SOURCE_DIR}/client/cl_uiradar.cpp
     ${SOURCE_DIR}/client/cl_uisoundpicker.cpp
     ${SOURCE_DIR}/client/cl_uistd.cpp

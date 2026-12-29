@@ -599,6 +599,7 @@ public:
     // accept + log, no body is created; see HAVOK_INTERSECTION.md)
     void         EventHavokStub(Event *ev);
     void         EventGoRagdoll(Event *ev);
+    void         EventPADialect(Event *ev); // PA Morpheus dialect
     virtual void Delete(void);
     void         Remove(Event *ev);
     void         EventSoundDone(Event *ev);

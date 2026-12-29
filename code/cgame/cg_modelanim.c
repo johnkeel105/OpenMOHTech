@@ -1198,7 +1198,7 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     if (!s1->modelindex) {
         if (!CG_PA_PlayerBodyMarker(cent, bThirdPerson)
             && (s1->eFlags & EF_PA_FIRING)
-            && s1->skinNum >= 21 && s1->skinNum <= 26) {
+            && s1->skinNum >= 21 && s1->skinNum <= 29) {
             /* PA thrown/placed explosive: no .tik model, publish
                'PG' marker; renderer draws the weapon's retail
                .gr2 mesh at this origin (was invisible) */

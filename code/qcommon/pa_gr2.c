@@ -2805,6 +2805,7 @@ typedef struct paColTri_s {
 	float normal[3];
 	int stamp;
 	int surf;
+	qboolean soft;	/* soft-foliage canopy hull (see below) */
 } paColTri_t;
 
 typedef struct paColEntry_s {
@@ -2877,7 +2878,7 @@ static int PA_Col_CellHash( int cx, int cy ) {
 }
 
 static void PA_Col_AddTri( const float a[3], const float b[3],
-		const float c[3], int surf ) {
+		const float c[3], int surf, qboolean soft ) {
 	paColTri_t *tri;
 	float e1[3], e2[3], n[3], len;
 	int i, cx0, cx1, cy0, cy1, cx, cy;
@@ -2913,6 +2914,7 @@ static void PA_Col_AddTri( const float a[3], const float b[3],
 	tri->normal[2] = n[2]/len;
 	tri->stamp = 0;
 	tri->surf = surf;
+	tri->soft = soft;
 	pa_colNumTris++;
 	cx0 = (int)floor( tri->mins[0] / PA_COL_CELL );
 	cx1 = (int)floor( tri->maxs[0] / PA_COL_CELL );
@@ -2952,10 +2954,39 @@ static void PA_Col_AddTri( const float a[3], const float b[3],
 	}
 }
 
+/* Soft-foliage model identity for collision diagnostics and
+   trace treatment: bushes/brush/ferns/plants/grass whose
+   authored hull is a canopy volume, not architecture.
+   Filler walls / bush walls / trees stay solid: they are
+   authored boundary/cover geometry. */
+static qboolean PA_Col_IsSoftFoliage( const char *model ) {
+	static const char *soft[] = {
+		"bush", "fern", "plant", "grass", "weed", "vine",
+		"bamboo", "reed", "cattail", "leafy", "shrub", NULL
+	};
+	int i;
+	if ( !model ) return qfalse;
+	if ( Q_stristr( model, "/manmade/" ) ) {
+		return qfalse;	/* chair_bamboo is furniture */
+	}
+	if ( Q_stristr( model, "filler" ) ||
+	     Q_stristr( model, "wall" ) ||
+	     Q_stristr( model, "cover" ) ) {
+		return qfalse;
+	}
+	for ( i = 0; soft[i]; i++ ) {
+		if ( Q_stristr( model, soft[i] ) ) return qtrue;
+	}
+	return qfalse;
+}
+
 void PA_Col_BakeForWldInstances( void ) {
 	int i, n = PA_Wld_NumInstances();
 	const paWldInstance_t *inst = PA_Wld_GetInstances();
 	int colMeshes = 0, colInstances = 0;
+	int softTris = 0, softInstances = 0;
+	const paGr2Model_t *seen[512];
+	int numSeen = 0;
 #ifdef PA_RENDERER_SHIM
 	return;
 #endif
@@ -2967,6 +2998,7 @@ void PA_Col_BakeForWldInstances( void ) {
 		const paGr2Model_t *model;
 		float m[16];
 		int mi, instTris = 0;
+		qboolean soft = qfalse;
 		if ( !inst[i].model[0] ||
 			 !strcmp( inst[i].className, "WaterObjectDesc" ) ||
 			 Q_stristr( inst[i].model, "_surf" ) ||
@@ -2981,6 +3013,61 @@ void PA_Col_BakeForWldInstances( void ) {
 			continue;
 		}
 		PA_Col_InstanceMatrix( &inst[i], m );
+		{
+			soft = PA_Col_IsSoftFoliage( inst[i].model );
+			int si;
+			qboolean seenModel = qfalse;
+			for ( si = 0; si < numSeen; si++ ) {
+				if ( seen[si] == model ) {
+					seenModel = qtrue;
+					break;
+				}
+			}
+			if ( !seenModel && numSeen < 512 ) {
+				seen[numSeen++] = model;
+				if ( soft ) {
+					for ( mi = 0;
+					      mi < model->numMeshes;
+					      mi++ ) {
+						const paGr2Mesh_t *cm =
+							&model->meshes[mi];
+						float mn[3], mx[3];
+						int vi, k;
+						if ( !PA_Col_IsColMesh( cm ) ||
+						     !cm->positions ) {
+							continue;
+						}
+						for ( k = 0; k < 3; k++ ) {
+							mn[k] = 1e30f;
+							mx[k] = -1e30f;
+						}
+						for ( vi = 0;
+						      vi < cm->numVerts;
+						      vi++ ) {
+							for ( k = 0; k < 3;
+							      k++ ) {
+								float v =
+								cm->positions[vi*3+k];
+								if ( v < mn[k] )
+									mn[k] = v;
+								if ( v > mx[k] )
+									mx[k] = v;
+							}
+						}
+						Com_Printf( "PA_ColSoft: %s "
+							"mesh=%s hull=%i "
+							"tris=%i size="
+							"%.0fx%.0fx%.0f\n",
+							inst[i].model,
+							cm->name, cm->hull,
+							cm->numIndices / 3,
+							mx[0]-mn[0],
+							mx[1]-mn[1],
+							mx[2]-mn[2] );
+					}
+				}
+			}
+		}
 		for ( mi = 0; mi < model->numMeshes; mi++ ) {
 			const paGr2Mesh_t *mesh = &model->meshes[mi];
 			int t;
@@ -3028,17 +3115,25 @@ void PA_Col_BakeForWldInstances( void ) {
 				PA_Col_AddTri( a, b, c,
 					PA_SurfFromName( mesh->name,
 						PA_SurfFromName( inst[i].model,
-							SURF_WOOD ) ) );
+							SURF_WOOD ) ),
+					soft );
 				instTris++;
 			}
 			}
 		}
-		if ( instTris ) colInstances++;
+		if ( instTris ) {
+			colInstances++;
+			if ( soft ) {
+				softInstances++;
+				softTris += instTris;
+			}
+		}
 	}
 	Com_Printf( "PA_Col: %i collision tris from %i COL/hull meshes "
-		"on %i instances (%i hash entries)\n",
+		"on %i instances (%i hash entries); soft-foliage "
+		"%i tris on %i instances (movement-pass, point-hit)\n",
 		pa_colNumTris, colMeshes, colInstances,
-		pa_colNumEntries );
+		pa_colNumEntries, softTris, softInstances );
 }
 
 qboolean PA_Col_HasCollision( void ) {
@@ -3208,6 +3303,17 @@ qboolean PA_Col_Trace( const float start[3], const float end[3],
 						pa_colStamp ) continue;
 				pa_colTris[triIdx].stamp = pa_colStamp;
 				e = &pa_colTris[triIdx];
+				/* Soft-foliage canopy hulls: movement
+				   (box) traces pass through brush --
+				   the double-sided card/hull soup
+				   trapped the player inside bushes
+				   (v.12 "caught on bushes/brush");
+				   point traces (bullets/LOS/impacts)
+				   still hit them.  Filler/bush walls
+				   and cover stay solid (not soft). */
+				if ( e->soft && numOffsets > 1 ) {
+					continue;
+				}
 				if ( e->maxs[0] < segMins[0] ||
 					 e->mins[0] > segMaxs[0] ||
 					 e->maxs[1] < segMins[1] ||

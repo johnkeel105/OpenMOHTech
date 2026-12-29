@@ -465,6 +465,7 @@ static void PA_MP_ApplyServerList(const char *name)
 }
 
 void CL_PA_MP_ApplySettings(void);
+static void PA_MP_ShowDisplayModel(int allies);
 
 /*
 ====================
@@ -794,6 +795,10 @@ void CL_PA_MP_ApplySettings(void)
     }
     Com_Printf("pa_mp: MP Settings, call sign '%s' editable\n",
                PA_MP_SyncCallSign());
+    // Player Setup model preview: the dm_main Setup button
+    // stuffs initDisplayModel, the Settings tab swap does not.
+    PA_MP_ShowDisplayModel(Cvar_VariableValue("ui_showmodel_allies") != 0
+                           || !*Cvar_VariableString("ui_showmodel_allies"));
 }
 
 // Welcome tab (from Find/Create/Community/Medals screens).
@@ -1154,11 +1159,141 @@ static void PA_MP_ApplySettings_f(void)
     Com_Printf("applySettings: call sign '%s' saved locally\n", name);
 }
 
-// Player Setup model preview: not implemented (no .hag skin swap
-// yet); the setup screens themselves work without it.
+// Player Setup model picker (ui/mp_background_setup.inc):
+// rendermodel Label linkcvar ui_disp_playermodel, name Label
+// linkcvar ui_dm_playermodel, Allies/Axis radios linkcvar
+// ui_showmodel_allies with checked_command switchDisplayTeam,
+// arrows stuffcommand "switchDisplayModel 0/1" (retail exe:
+// "Proper usage: switchDisplayModel <0/1> 0 = previous,
+// 1 = next"). Roster is the retail MP .hag set in
+// models/characters/player (allied_*_mp / axis_*_MP, fps
+// variants excluded); defaults allied_marine1_MP /
+// axis_marineofficer_MP are the retail exe's own fallbacks.
+// The preview Label draws ui_disp_playermodel through the
+// normal rendermodel path (.hag loads via the tiki cache).
+static int pa_display_index[2] = {-1, -1}; // [allies, axis]
+
+static int PA_MP_DisplayRoster(int allies, char names[][64], int maxNames)
+{
+    char **filenames;
+    int    numfiles;
+    int    i;
+    int    count = 0;
+
+    filenames = FS_ListFiles("models/characters/player", ".hag", qfalse, &numfiles);
+    for (i = 0; i < numfiles && count < maxNames; i++) {
+        const char *base = strrchr(filenames[i], '/');
+        char        name[64];
+        size_t      len;
+
+        base = base ? base + 1 : filenames[i];
+        Q_strncpyz(name, base, sizeof(name));
+        len = strlen(name);
+        if (len > 4 && !Q_stricmp(name + len - 4, ".hag")) {
+            name[len - 4] = 0;
+            len -= 4;
+        }
+        if (len > 4 && !Q_stricmp(name + len - 4, "_fps")) {
+            continue;
+        }
+        if (allies ? Q_stricmpn(name, "allied_", 7) : Q_stricmpn(name, "axis_", 5)) {
+            continue;
+        }
+        Q_strncpyz(names[count++], name, 64);
+    }
+    FS_FreeFileList(filenames);
+
+    // FS order is pak order; sort for a stable cycle.
+    for (i = 0; i < count; i++) {
+        int j;
+        for (j = i + 1; j < count; j++) {
+            if (Q_stricmp(names[i], names[j]) > 0) {
+                char tmp[64];
+                Q_strncpyz(tmp, names[i], sizeof(tmp));
+                Q_strncpyz(names[i], names[j], 64);
+                Q_strncpyz(names[j], tmp, 64);
+            }
+        }
+    }
+    return count;
+}
+
+static void PA_MP_ShowDisplayModel(int allies)
+{
+    static char names[32][64];
+    int         count = PA_MP_DisplayRoster(allies, names, 32);
+    int         slot  = allies ? 0 : 1;
+    const char *fallback = allies ? "allied_marine1_mp" : "axis_marineofficer_MP";
+    int         i;
+
+    if (!count) {
+        Com_Printf("initDisplayModel: no %s player models in data\n", allies ? "allied" : "axis");
+        Cvar_SetValue("ui_model_is_allowed", 0);
+        return;
+    }
+
+    if (pa_display_index[slot] < 0 || pa_display_index[slot] >= count) {
+        const char *cur = Cvar_VariableString(allies ? "dm_playermodel" : "dm_playergermanmodel");
+
+        pa_display_index[slot] = 0;
+        for (i = 0; i < count; i++) {
+            if (!Q_stricmp(names[i], cur) || !Q_stricmp(names[i], fallback)) {
+                pa_display_index[slot] = i;
+                if (!Q_stricmp(names[i], cur)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    Cvar_SetValue("ui_showmodel_allies", allies ? 1 : 0);
+    Cvar_Set("ui_disp_playermodel", va("models/characters/player/%s.hag", names[pa_display_index[slot]]));
+    Cvar_Set("ui_dm_playermodel", names[pa_display_index[slot]]);
+    Cvar_Set("ui_dm_playermodel_temp", names[pa_display_index[slot]]);
+    Cvar_Set(allies ? "dm_playermodel" : "dm_playergermanmodel", names[pa_display_index[slot]]);
+    Cvar_SetValue("ui_model_is_allowed", 1);
+    Com_Printf(
+        "displayModel: %s %d/%d %s\n",
+        allies ? "allies" : "axis",
+        pa_display_index[slot] + 1,
+        count,
+        names[pa_display_index[slot]]
+    );
+}
+
 static void PA_MP_InitDisplayModel_f(void)
 {
-    Com_Printf("initDisplayModel: player model preview not implemented yet\n");
+    PA_MP_ShowDisplayModel(Cvar_VariableValue("ui_showmodel_allies") != 0 || !*Cvar_VariableString("ui_showmodel_allies"));
+}
+
+static void PA_MP_SwitchDisplayTeam_f(void)
+{
+    PA_MP_ShowDisplayModel(Cvar_VariableValue("ui_showmodel_allies") != 0);
+}
+
+// Player Setup model arrows (mp_background_setup.inc).
+static void PA_MP_SwitchDisplayModel_f(void)
+{
+    static char names[32][64];
+    int         allies = Cvar_VariableValue("ui_showmodel_allies") != 0;
+    int         slot   = allies ? 0 : 1;
+    int         count;
+    int         dir;
+
+    if (Cmd_Argc() < 2) {
+        Com_Printf("Proper usage:  switchDisplayModel <0/1> 0 = previous, 1 = next\n");
+        return;
+    }
+    dir   = atoi(Cmd_Argv(1)) ? 1 : -1;
+    count = PA_MP_DisplayRoster(allies, names, 32);
+    if (!count) {
+        return;
+    }
+    if (pa_display_index[slot] < 0) {
+        PA_MP_ShowDisplayModel(allies);
+    }
+    pa_display_index[slot] = (pa_display_index[slot] + dir + count) % count;
+    PA_MP_ShowDisplayModel(allies);
 }
 
 // Wizard/advanced Reset buttons.
@@ -1960,6 +2095,216 @@ static void PA_MP_ShowMedals_f(void)
     CL_PA_MP_ApplyMedals();
 }
 
+
+/*
+====================
+PA callvote menu helpers (retail dm_voice_commands_voting*)
+
+The voting .urc tree stuffs fixed "callvote <cvar> <value>"
+commands for most options (server side: Player::CallVote),
+but the map and kick submenus are paged lists the engine
+fills: cachemaplist scans maps/dm, dm_voting_map_page_inc/
+dec + dm_voting_map_choose_item <1-8> walk it, and the
+dm_voting_kick_* trio does the same over connected clients.
+Retail strings: titles "~%d - %s", choices stuff
+"callvote map dm/%s" / "callvote clientkick %d", page in
+dm_voting_map_page / dm_voting_kick_page, item cvars
+dm_voting_map_item%d / dm_voting_kick_item%d.
+====================
+*/
+#define PA_VOTE_PAGE_ITEMS 8
+#define PA_VOTE_MAX_MAPS   128
+
+static char pa_voteMaps[PA_VOTE_MAX_MAPS][64];
+static int  pa_voteNumMaps = 0;
+static int  pa_voteKickClients[64];
+static int  pa_voteNumKick = 0;
+static int  pa_voteMapShown = 0;
+static int  pa_voteKickShown = 0;
+
+static void PA_VoteCacheMapList(void)
+{
+    char **filenames;
+    int    numfiles;
+    int    i, j;
+
+    pa_voteNumMaps = 0;
+    filenames      = FS_ListFiles("maps/dm/", ".bsp", qfalse, &numfiles);
+    for (i = 0; i < numfiles && pa_voteNumMaps < PA_VOTE_MAX_MAPS; i++) {
+        char   mapName[64];
+        size_t len;
+
+        Q_strncpyz(mapName, filenames[i], sizeof(mapName));
+        len = strlen(mapName);
+        if (len > 4 && !Q_stricmp(mapName + len - 4, ".bsp")) {
+            mapName[len - 4] = 0;
+        }
+        if (!COM_IsMapValid(mapName)) {
+            continue;
+        }
+        for (j = 0; j < pa_voteNumMaps; j++) {
+            if (!Q_stricmp(pa_voteMaps[j], mapName)) {
+                break;
+            }
+        }
+        if (j < pa_voteNumMaps) {
+            continue; /* same map in several paks */
+        }
+        Q_strncpyz(pa_voteMaps[pa_voteNumMaps], mapName, sizeof(pa_voteMaps[0]));
+        pa_voteNumMaps++;
+    }
+    FS_FreeFileList(filenames);
+    Com_Printf("cachemaplist: %d maps in maps/dm\n", pa_voteNumMaps);
+}
+
+static void PA_VoteRefreshItems(const char *pageCvar, int page, int count,
+                                const char *itemCvarFmt)
+{
+    int i;
+
+    /* retail page cvar holds the NEXT page to show: the
+       voting menu presets it to 0 and the submenu entry
+       stuffs page_inc, which must display page 0 first */
+    Cvar_SetValue(pageCvar, page + 1);
+    for (i = 1; i <= PA_VOTE_PAGE_ITEMS; i++) {
+        int       idx   = page * PA_VOTE_PAGE_ITEMS + (i - 1);
+        UIWidget *wid   = uWinMan.FindWidget(va("item%d", i));
+        char      title[128];
+
+        if (idx < count) {
+            if (!Q_stricmp(pageCvar, "dm_voting_map_page")) {
+                Com_sprintf(title, sizeof(title), "~%d - %s", i, pa_voteMaps[idx]);
+                Cvar_Set(va(itemCvarFmt, i), pa_voteMaps[idx]);
+            } else {
+                const char *name = Info_ValueForKey(
+                    CL_ConfigString(CS_PLAYERS + pa_voteKickClients[idx]), "name");
+                Com_sprintf(title, sizeof(title), "~%d - %s", i, name);
+                Cvar_SetValue(va(itemCvarFmt, i), pa_voteKickClients[idx]);
+            }
+        } else {
+            title[0] = 0;
+            Cvar_Set(va(itemCvarFmt, i), "");
+        }
+        if (wid) {
+            wid->setTitle(title);
+        }
+    }
+}
+
+static void PA_VoteMapPage(int delta)
+{
+    int page;
+    int maxPage;
+
+    if (!pa_voteNumMaps) {
+        PA_VoteCacheMapList();
+    }
+    maxPage = pa_voteNumMaps > 0 ? (pa_voteNumMaps - 1) / PA_VOTE_PAGE_ITEMS : 0;
+    /* inc shows the preset/next page, dec shows the one
+       before the last shown */
+    page = delta > 0 ? Cvar_VariableIntegerValue("dm_voting_map_page")
+                     : pa_voteMapShown - 1;
+    if (page > maxPage) {
+        page = 0; /* NextPage wraps, retail menu has no end stop */
+    }
+    if (page < 0) {
+        page = maxPage;
+    }
+    pa_voteMapShown = page;
+    PA_VoteRefreshItems("dm_voting_map_page", page, pa_voteNumMaps, "dm_voting_map_item%d");
+    Com_Printf("dm_voting_map_page %d/%d (%d maps)\n", page, maxPage, pa_voteNumMaps);
+}
+
+static void PA_VoteKickPage(int delta)
+{
+    int page;
+    int maxPage;
+    int i;
+
+    pa_voteNumKick = 0;
+    for (i = 0; i < MAX_CLIENTS && pa_voteNumKick < 64; i++) {
+        const char *info = CL_ConfigString(CS_PLAYERS + i);
+        const char *name = info ? Info_ValueForKey(info, "name") : "";
+
+        if (!name || !*name || i == cl.snap.ps.clientNum) {
+            continue;
+        }
+        pa_voteKickClients[pa_voteNumKick++] = i;
+    }
+    maxPage = pa_voteNumKick > 0 ? (pa_voteNumKick - 1) / PA_VOTE_PAGE_ITEMS : 0;
+    page    = delta > 0 ? Cvar_VariableIntegerValue("dm_voting_kick_page")
+                        : delta < 0 ? pa_voteKickShown - 1
+                                    : pa_voteKickShown;
+    if (page > maxPage) {
+        page = delta == 0 ? maxPage : 0;
+    }
+    if (page < 0) {
+        page = maxPage;
+    }
+    pa_voteKickShown = page;
+    PA_VoteRefreshItems("dm_voting_kick_page", page, pa_voteNumKick, "dm_voting_kick_item%d");
+    Com_Printf("dm_voting_kick_page %d/%d (%d clients)\n", page, maxPage, pa_voteNumKick);
+}
+
+static void PA_MP_CacheMapList_f(void)
+{
+    PA_VoteCacheMapList();
+}
+
+static void PA_MP_VotingMapPageInc_f(void)
+{
+    PA_VoteMapPage(1);
+}
+
+static void PA_MP_VotingMapPageDec_f(void)
+{
+    PA_VoteMapPage(-1);
+}
+
+static void PA_MP_VotingMapChooseItem_f(void)
+{
+    int item = atoi(Cmd_Argv(1));
+    int idx  = pa_voteMapShown * PA_VOTE_PAGE_ITEMS + (item - 1);
+
+    if (!pa_voteNumMaps) {
+        PA_VoteCacheMapList();
+    }
+    if (item < 1 || item > PA_VOTE_PAGE_ITEMS || idx < 0 || idx >= pa_voteNumMaps) {
+        Com_Printf("Item %d is not an option\n", item);
+        return;
+    }
+    Com_Printf("dm_voting_map_choose_item %d: callvote map dm/%s\n", item, pa_voteMaps[idx]);
+    Cbuf_AddText(va("callvote map dm/%s\n", pa_voteMaps[idx]));
+}
+
+static void PA_MP_VotingKickPageInc_f(void)
+{
+    PA_VoteKickPage(1);
+}
+
+static void PA_MP_VotingKickPageDec_f(void)
+{
+    PA_VoteKickPage(-1);
+}
+
+static void PA_MP_VotingKickChooseItem_f(void)
+{
+    int item = atoi(Cmd_Argv(1));
+    int idx;
+
+    /* refresh first so the page the menu shows is the page
+       the choice indexes (clients may have come/gone) */
+    PA_VoteKickPage(0);
+    idx = pa_voteKickShown * PA_VOTE_PAGE_ITEMS + (item - 1);
+    if (item < 1 || item > PA_VOTE_PAGE_ITEMS || idx < 0 || idx >= pa_voteNumKick) {
+        Com_Printf("Item %d is not an option\n", item);
+        return;
+    }
+    Com_Printf("dm_voting_kick_choose_item %d: callvote clientkick %d\n",
+               item, pa_voteKickClients[idx]);
+    Cbuf_AddText(va("callvote clientkick %d\n", pa_voteKickClients[idx]));
+}
+
 void CL_PA_MP_InitCommands(void)
 {
     // Name-only login page by default; 0 = retail EA login page.
@@ -1989,6 +2334,8 @@ void CL_PA_MP_InitCommands(void)
     Cmd_AddCommand("exitMenu", PA_MP_ExitMenu_f);
     Cmd_AddCommand("applySettings", PA_MP_ApplySettings_f);
     Cmd_AddCommand("initDisplayModel", PA_MP_InitDisplayModel_f);
+    Cmd_AddCommand("switchDisplayModel", PA_MP_SwitchDisplayModel_f);
+    Cmd_AddCommand("switchDisplayTeam", PA_MP_SwitchDisplayTeam_f);
     Cmd_AddCommand("placedmmapinrotation", PA_MP_PlaceDMMapInRotation_f);
     Cmd_AddCommand("addtorotation", PA_MP_AddToRotation_f);
     Cmd_AddCommand("removefromrotation", PA_MP_RemoveFromRotation_f);
@@ -2015,6 +2362,14 @@ void CL_PA_MP_InitCommands(void)
     // the server, like join_team).
     Cmd_AddCommand("uidescselect", PA_MP_UiDescSelect_f);
     Cmd_AddCommand("showmedals", PA_MP_ShowMedals_f);
+    // PA callvote paged map/kick lists (dm_voice_commands_voting*)
+    Cmd_AddCommand("cachemaplist", PA_MP_CacheMapList_f);
+    Cmd_AddCommand("dm_voting_map_page_inc", PA_MP_VotingMapPageInc_f);
+    Cmd_AddCommand("dm_voting_map_page_dec", PA_MP_VotingMapPageDec_f);
+    Cmd_AddCommand("dm_voting_map_choose_item", PA_MP_VotingMapChooseItem_f);
+    Cmd_AddCommand("dm_voting_kick_page_inc", PA_MP_VotingKickPageInc_f);
+    Cmd_AddCommand("dm_voting_kick_page_dec", PA_MP_VotingKickPageDec_f);
+    Cmd_AddCommand("dm_voting_kick_choose_item", PA_MP_VotingKickChooseItem_f);
     Cmd_AddCommand("describemedal", PA_MP_DescribeMedal_f);
 
     // Find Game server browser: LAN + direct IP/bookmarks, master

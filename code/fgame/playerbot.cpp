@@ -33,6 +33,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "weaputils.h"
 #include "windows.h"
 #include "g_bot.h"
+#include "pa_invasion.h"
 
 // We assume that we have limited access to the server-side
 // and that most logic come from the playerstate_s structure
@@ -77,6 +78,7 @@ BotController::BotController()
     m_iNextTauntTime = 0;
 
     m_fPASkill         = 0;
+    m_bPADeadRolled    = false;
     m_iPAWeaponIdx     = -1;
     m_iPATeam          = -1;
     m_iPAReactMs       = 0;
@@ -87,6 +89,10 @@ BotController::BotController()
     m_iPAKills         = 0;
     m_iPADeaths        = 0;
     m_iPALastStatsLog  = 0;
+    m_iPAMgMountTime   = 0;
+    m_iPAMgSeekTime    = 0;
+    m_iPAMgCooldown    = 0;
+    m_iPAObjLog        = 0;
     m_vAimOffset       = vec_zero;
     m_iLastAimTime     = 0;
     m_iAttackStopAimTime = 0;
@@ -241,11 +247,18 @@ void BotController::PA_RollLoadout(bool force)
         }
         roll -= pool[i].weight;
     }
-    // Class is recorded/logged only (backpacks unmodelled), but
-    // keep the roster mixed like a real server: mostly infantry.
+    // Class drives the backpack kit + PA_BotClassUse
+    // (player.cpp); keep the roster mixed: mostly infantry.
     static const char *classes[] = {"infantry", "infantry", "infantry",
                                     "corpsman", "engineer", "ammotech"};
-    const char *cls = classes[rand() % 6];
+    // Invasion: only engineers plant (classes on) and they defuse
+    // fastest, so bias bot classes engineer-heavy or objectives
+    // stall with no planter on the attacking team.
+    static const char *invClasses[] = {"engineer", "engineer", "engineer",
+                                       "infantry", "infantry", "corpsman",
+                                       "ammotech"};
+    const char *cls = PA_Invasion_Active() ? invClasses[rand() % 7]
+                                           : classes[rand() % 6];
     m_iPAWeaponIdx  = pick->idx;
     m_iPATeam       = team;
     SendCommand(va("combatclassselect %s", cls));
@@ -266,7 +279,7 @@ void BotController::UpdateBotStates(void)
         if (level.inttime >= lastLog + 10000) {
             lastLog = level.inttime;
             gi.Printf(
-                "PA_Bot: think %s team %i dead %i spectator %i moving %i origin (%.0f %.0f %.0f) goal (%.0f %.0f %.0f) fwd %i atk %i cur %i enemy %i weap %i states %i\n",
+                "PA_Bot: think %s team %i dead %i spectator %i moving %i origin (%.0f %.0f %.0f) goal (%.0f %.0f %.0f) fwd %i atk %i cur %i enemy %i weap %i states %i vel (%.0f %.0f %.0f) flags %i pmtype %i pmflags %i movetype %i ground %i\n",
                 controlledEnt->client ? controlledEnt->client->pers.netname : "?",
                 (int)controlledEnt->GetTeam(), (int)controlledEnt->IsDead(),
                 (int)controlledEnt->IsSpectator(), (int)movement.IsMoving(),
@@ -274,7 +287,13 @@ void BotController::UpdateBotStates(void)
                 movement.GetCurrentGoal().x, movement.GetCurrentGoal().y, movement.GetCurrentGoal().z,
                 (int)m_botCmd.forwardmove, m_iAttackTime, m_iCuriousTime,
                 (int)(m_pEnemy != NULL), (int)(controlledEnt->GetActiveWeapon(WEAPON_MAIN) != NULL),
-                (int)m_StateFlags
+                (int)m_StateFlags,
+                controlledEnt->velocity.x, controlledEnt->velocity.y,
+                controlledEnt->velocity.z, (int)controlledEnt->flags,
+                controlledEnt->client ? (int)controlledEnt->client->ps.pm_type : -1,
+                controlledEnt->client ? (int)controlledEnt->client->ps.pm_flags : -1,
+                controlledEnt->getMoveType(),
+                controlledEnt->groundentity ? 1 : 0
             );
         }
     }
@@ -287,7 +306,29 @@ void BotController::UpdateBotStates(void)
                   PA_BotWeaponFor(m_iPAWeaponIdx)->select, m_fPASkill);
     }
 
+    if (PA_BotMap() && !controlledEnt->IsDead()
+        && !controlledEnt->IsSpectator()) {
+        extern bool PA_PlayerIncapacitated(int entnum);
+        if (PA_PlayerIncapacitated(controlledEnt->entnum)) {
+            m_bPADeadRolled = true;
+            // Down: wait for a corpsman (server taps bots
+            // out after 20s); no move/fire/use spam.
+            m_botCmd.buttons = 0;
+            m_botCmd.forwardmove = m_botCmd.rightmove
+                = m_botCmd.upmove = 0;
+            return;
+        }
+    }
+
     if (controlledEnt->IsDead() || controlledEnt->IsSpectator()) {
+        if (PA_BotMap() && controlledEnt->IsDead()
+            && m_bPADeadRolled) {
+            // Tap-out deaths never fired delegate_killed;
+            // re-roll the next life here (once per death).
+            // Normal deaths re-roll in Killed().
+            m_bPADeadRolled = false;
+            PA_RollLoadout(true);
+        }
         // The bot should respawn
         m_botCmd.buttons ^= BUTTON_ATTACKLEFT;
         /* PA FFA: the attack-button respawn path never fired for
@@ -402,8 +443,83 @@ void BotController::UpdateBotStates(void)
     CheckValidWeapon();
 }
 
+extern bool PA_BotMgInfo(int entnum, const Vector& from, Vector *origin,
+                         float *dist, float *yaw, bool *mounted);
+extern bool PA_BotSupportGoal(int entnum, Vector *goal, int *kind,
+                              float *stopDist, int *targetEnt);
+
 void BotController::CheckUse(void)
 {
+    /* PA map MGs: mount is proximity + BUTTON_USE edge in
+       PA_TickMachineGun, which CheckUse used to clear for every
+       non-door/ladder trace -- bots could never man an MG.
+       Opportunistic: seek a nearby unoccupied MG when an enemy
+       is in its arc, mount in range, stay while the fight is
+       live, dismount after ~6s with no seen enemy. */
+    if (PA_BotMap()) {
+        Vector mgOrigin;
+        float  mgDist = 1e9f, mgYaw = 0;
+        bool   mounted = false;
+        bool   haveMg  = PA_BotMgInfo(controlledEnt->entnum,
+                                      controlledEnt->origin,
+                                      &mgOrigin, &mgDist, &mgYaw, &mounted);
+        if (mounted) {
+            if (!m_iPAMgMountTime) {
+                m_iPAMgMountTime = level.inttime;
+                gi.Printf("PA_BotMG: %s mounted map MG\n",
+                          controlledEnt->client
+                              ? controlledEnt->client->pers.netname : "?");
+            }
+            movement.ClearMove();
+            m_botCmd.forwardmove = m_botCmd.rightmove = m_botCmd.upmove = 0;
+            m_botCmd.buttons &= ~BUTTON_USE;
+            if (level.inttime - m_iPAMgMountTime > 4000
+                && level.inttime - m_iLastSeenTime > 6000
+                && !m_iCuriousTime) {
+                m_botCmd.buttons |= BUTTON_USE; // dismount edge
+                m_iPAMgMountTime = 0;
+                m_iPAMgCooldown  = level.inttime + 20000;
+                gi.Printf("PA_BotMG: %s dismounting (fight over)\n",
+                          controlledEnt->client
+                              ? controlledEnt->client->pers.netname : "?");
+            }
+            return;
+        }
+        m_iPAMgMountTime = 0;
+        {
+            Vector supGoal;
+            int supKind = 0, supTarget = -1;
+            float supStop = 0;
+            if (PA_BotSupportGoal(controlledEnt->entnum, &supGoal,
+                                  &supKind, &supStop, &supTarget)) {
+                /* corpsman/ammotech en route to a patient or a
+                   manned MG: no MG mount, no door-use edge */
+                m_botCmd.buttons &= ~BUTTON_USE;
+                return;
+            }
+        }
+        if (haveMg && m_pEnemy && level.inttime >= m_iPAMgCooldown) {
+            Vector toEnemy = m_pEnemy->origin - mgOrigin;
+            float  enemyYaw = atan2f(toEnemy.y, toEnemy.x) * 180.0f / (float)M_PI;
+            float  rel = enemyYaw - mgYaw;
+            while (rel > 180) rel -= 360;
+            while (rel < -180) rel += 360;
+            if (fabsf(rel) < 55.0f) {
+                if (mgDist < 90.0f) {
+                    m_botCmd.buttons |= BUTTON_USE; // mount edge
+                    return;
+                }
+                if (mgDist < 650.0f && level.inttime >= m_iPAMgSeekTime
+                    && (rand() % 3) == 0) {
+                    float yr = mgYaw * (float)M_PI / 180.0f;
+                    movement.MoveTo(mgOrigin
+                                    - Vector(cosf(yr), sinf(yr), 0) * 30.0f);
+                    m_iPAMgSeekTime = level.inttime + 1500;
+                }
+            }
+        }
+    }
+
     Vector  dir;
     Vector  start;
     Vector  end;
@@ -827,6 +943,85 @@ void BotController::State_Idle(void)
 
     AimAtAimNode();
 
+    // Organic class support (player.cpp PA_BotSupportGoal):
+    // corpsman seeks incapacitated/wounded teammates, ammotech
+    // seeks a manned friendly MG low on reserve.  The action
+    // itself is PA_BotClassUse at the goal (heal/revive channel,
+    // MG supply); here we only steer and hold position in range.
+    if (PA_BotMap()) {
+        Vector supGoal;
+        int supKind = 0, supTarget = -1;
+        float supStop = 64.0f;
+        if (PA_BotSupportGoal(controlledEnt->entnum, &supGoal,
+                              &supKind, &supStop, &supTarget)) {
+            const float dist = (supGoal - controlledEnt->origin).lengthXY();
+            m_botCmd.buttons &= ~(BUTTON_ATTACKLEFT | BUTTON_ATTACKRIGHT
+                                  | BUTTON_USE);
+            if (dist <= supStop) {
+                movement.ClearMove();
+                m_botCmd.forwardmove = m_botCmd.rightmove
+                    = m_botCmd.upmove = 0;
+                rotation.AimAt(supGoal + Vector(0, 0, 32));
+            } else if (level.inttime >= m_iPAMgSeekTime
+                       && (!movement.IsMoving()
+                           || (movement.GetCurrentGoal() - supGoal)
+                                      .lengthXYSquared()
+                                  > Square(128))) {
+                movement.MoveTo(supGoal);
+                m_iPAMgSeekTime = level.inttime + 1500;
+                gi.Printf(
+                    "PA_BotSupport: %s seeking %s target=%i dist=%.0f\n",
+                    controlledEnt->client
+                        ? controlledEnt->client->pers.netname : "?",
+                    supKind == 1 ? "revive"
+                        : supKind == 2 ? "heal" : "MG supply",
+                    supTarget, dist);
+            }
+            return;
+        }
+    }
+
+    // Invasion objective goal (pa_invasion): work/defend the
+    // first incomplete sub-objective; hold use in its zone when
+    // the mechanic needs it (plant/defuse/retrieve/flip).
+    {
+        float gx, gy, gz;
+        int   useMode = 0;
+        if (PA_Invasion_BotGoal((int)controlledEnt->GetTeam(),
+                                controlledEnt->entnum,
+                                &gx, &gy, &gz, &useMode)) {
+            // Goal already carries the per-bot distribution /
+            // guard-ring offset (pa_invasion.cpp).
+            Vector goal(gx, gy, gz);
+            const float distSq = (goal - controlledEnt->origin).lengthXYSquared();
+            if (distSq <= Square(256)
+                && level.inttime >= m_iPAObjLog + 30000) {
+                m_iPAObjLog = level.inttime;
+                gi.Printf(
+                    "PA_BotObj: %s team %i at objective goal (%.0f %.0f) dist %.0f useMode %i\n",
+                    controlledEnt->client ? controlledEnt->client->pers.netname : "?",
+                    (int)controlledEnt->GetTeam(), gx, gy,
+                    sqrt(distSq), useMode
+                );
+            }
+            const float stopDist = useMode == 0 ? 96 : 48;
+            if (distSq > Square(stopDist)) {
+                m_botCmd.buttons &= ~BUTTON_USE;
+                if (!movement.IsMoving()
+                    || (movement.GetCurrentGoal() - goal).lengthXYSquared() > Square(256)) {
+                    movement.MoveTo(goal);
+                }
+            } else if (useMode == 1) {
+                m_botCmd.buttons |= BUTTON_USE;
+            } else if (useMode == 2) {
+                m_botCmd.buttons ^= BUTTON_USE; // press edges
+            } else {
+                m_botCmd.buttons &= ~BUTTON_USE;
+            }
+            return;
+        }
+    }
+
     if (!movement.MoveToBestAttractivePoint() && !movement.IsMoving()) {
         if (m_vLastDeathPos != vec_zero) {
             movement.MoveTo(m_vLastDeathPos);
@@ -897,6 +1092,19 @@ void BotController::InitState_Curious(botfunc_t *func)
 
 bool BotController::CheckCondition_Curious(void)
 {
+    if (PA_BotMap()) {
+        Vector supGoal;
+        int supKind = 0, supTarget = -1;
+        float supStop = 0;
+        if (PA_BotSupportGoal(controlledEnt->entnum, &supGoal,
+                              &supKind, &supStop, &supTarget)) {
+            /* a downed/wounded teammate or a manned MG beats
+               investigating a noise; State_Idle steers there.
+               Attack still preempts: combat first. */
+            m_iCuriousTime = 0;
+            return false;
+        }
+    }
     if (m_iAttackTime) {
         m_iCuriousTime = 0;
         return false;

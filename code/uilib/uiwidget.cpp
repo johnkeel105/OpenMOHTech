@@ -881,8 +881,13 @@ void UIWidget::PropogateCoordinateSystem(void)
         m_clippedorigin.y   = -m_origin.y;
     }
 
+    // Negative frame offsets are authored overflow (retail PA
+    // hud_objective_status.urc objective-text label sits at
+    // rect y=-34 above its menu); clipping those to the parent
+    // erases the widget entirely, so they draw unclipped.
     if (m_parent && !(m_flags & WF_DIRECTED) && m_virtualDim[0] <= 0
-        && m_parent->m_childVirtualDim[0] <= 0 && !IsPACoverBackground()) {
+        && m_parent->m_childVirtualDim[0] <= 0 && !IsPACoverBackground()
+        && m_frame.pos.x >= 0 && m_frame.pos.y >= 0) {
         if (m_parent->m_clippedframe.pos.x > m_clippedframe.pos.x) {
             m_clippedframe.size.width -= (m_parent->m_clippedframe.pos.x - m_clippedframe.pos.x);
 

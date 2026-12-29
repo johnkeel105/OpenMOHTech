@@ -386,6 +386,61 @@ void Menu::PassEventToWidget(str name, Event *ev)
     }
 }
 
+int Menu::DisableNamedInTree(UIWidget *wid, const char *name)
+{
+    int count = 0;
+    int i, n;
+
+    if (!stricmp(wid->getName(), name)) {
+        wid->setShow(false);
+        if (wid->m_enabled) {
+            wid->Disable();
+        }
+        return 1;
+    }
+    n = wid->m_children.NumObjects();
+    for (i = 1; i <= n; i++) {
+        count += DisableNamedInTree(wid->m_children.ObjectAt(i), name);
+    }
+    return count;
+}
+
+int Menu::DisableNamedWidgets(const char *name)
+{
+    int count = 0;
+    int i, n;
+
+    n = m_itemlist.NumObjects();
+    for (i = 1; i <= n; i++) {
+        count += DisableNamedInTree(m_itemlist.ObjectAt(i), name);
+    }
+    return count;
+}
+
+void Menu::DumpInTree(UIWidget *wid, int depth)
+{
+    int i, n;
+    uii.Sys_Printf("UIWIDGET d=%d name='%s' enabled=%d show=%d shader='%s'\n",
+                   depth, wid->getName(), wid->m_enabled ? 1 : 0,
+                   wid->getShow() ? 1 : 0,
+                   wid->getMaterialName().c_str());
+    n = wid->m_children.NumObjects();
+    for (i = 1; i <= n; i++) {
+        DumpInTree(wid->m_children.ObjectAt(i), depth + 1);
+    }
+}
+
+void Menu::DumpWidgets(void)
+{
+    int i, n;
+    uii.Sys_Printf("UIWIDGET menu '%s' items=%d\n", m_name.c_str(),
+                   m_itemlist.NumObjects());
+    n = m_itemlist.NumObjects();
+    for (i = 1; i <= n; i++) {
+        DumpInTree(m_itemlist.ObjectAt(i), 0);
+    }
+}
+
 void Menu::PassEventToAllWidgets(Event& ev)
 {
     int i;
@@ -825,6 +880,18 @@ void MenuManager::PassEventToAllWidgets(Event& ev)
         Menu *pMenu = m_menulist.ObjectAt(i);
         pMenu->PassEventToAllWidgets(ev);
     }
+}
+
+int MenuManager::DisableNamedWidgetsAllMenus(const char *name)
+{
+    int count = 0;
+    int i, n;
+
+    n = m_menulist.NumObjects();
+    for (i = 1; i <= n; i++) {
+        count += m_menulist.ObjectAt(i)->DisableNamedWidgets(name);
+    }
+    return count;
 }
 
 void MenuManager::ResetCVars(void)

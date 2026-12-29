@@ -1066,7 +1066,7 @@ void G_ClientBegin(gentity_t *ent, usercmd_t *cmd)
                     // No dm_primary preset: that is what keeps
                     // the player spectating until Start.
                     gi.SendServerCommand(ent - g_entities,
-                        "stufftext \"wait 100;pushmenu_teamselect\"");
+                        "stufftext \"pushmenu_teamselect\"");
                     gi.Printf("PA DM: team/class select for %s on %s (gametype %i)\n",
                         ent->client->pers.netname, level.mapname.c_str(),
                         g_gametype->integer);

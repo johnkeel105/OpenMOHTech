@@ -166,4 +166,91 @@ void UIRadar::Draw(void)
             g_radarShaders[radar->teamShader]
         );
     }
+
+    // Pacific Assault sub-objective icons (retail
+    // mp_objective_status.scr set_icon -> set_radar_icon): the
+    // server publishes "index x y pulsing" lines, ';'-joined, in
+    // the pa_radar serverinfo cvar; texture is
+    // textures/hud/radar_subobjective<index>.tga by construction.
+    // Same projection/clamp as teammates; pulsing icons (bomb
+    // armed / threatened) throb in size and alpha.
+    {
+        static UIReggedMaterial objShaders[10];
+        static bool             objShadersInit = false;
+        char                    buf[1024];
+        char                   *line;
+        char                   *saveptr = NULL;
+
+        if (!objShadersInit) {
+            objShadersInit = true;
+            for (i = 1; i <= 9; i++) {
+                objShaders[i].SetMaterial(
+                    va("textures/hud/radar_subobjective%d.tga", i)
+                );
+            }
+        }
+
+        Cvar_VariableStringBuffer("pa_radar", buf, sizeof(buf));
+        for (line = strtok_r(buf, ";", &saveptr); line;
+             line = strtok_r(NULL, ";", &saveptr)) {
+            int     index = 0, pulsing = 0;
+            float   ox = 0, oy = 0;
+            vec2_t  delta, newOrg, screenOrg;
+            float   length, size, alpha;
+            vec4_t  col;
+
+            if (sscanf(line, "%d %f %f %d", &index, &ox, &oy, &pulsing) != 4
+                || index < 1 || index > 9) {
+                continue;
+            }
+
+            delta[0]  = ox - origin[0];
+            delta[1]  = oy - origin[1];
+            newOrg[0] = -(delta[0] * axis[0] + delta[1] * axis[1]) * inv;
+            newOrg[1] = (delta[0] * axis[1] + delta[1] * -axis[0]) * inv;
+            length    = VectorLength2D(newOrg);
+            if (length > 1) {
+                newOrg[0] *= 1.f / length;
+                newOrg[1] *= 1.f / length;
+            }
+
+            // Objective numbers read larger than teammate blips.
+            size  = iconSize * 1.6f;
+            alpha = 1.0f;
+            if (pulsing) {
+                float pulse = 0.5f + 0.5f * sinf(uid.time * 0.012f);
+                size *= 1.0f + 0.45f * pulse;
+                alpha = 0.55f + 0.45f * pulse;
+            }
+            halfScale = size * 0.5f;
+
+            screenOrg[0] =
+                -((halfScale * (1.414f * newOrg[1] + m_vVirtualScale[0]))
+                  - ((1.f + newOrg[1]) * 0.5f * m_frame.size.width));
+            screenOrg[1] =
+                -((halfScale * (1.414f * newOrg[0] + m_vVirtualScale[1]))
+                  - ((1.f + newOrg[0]) * 0.5f * m_frame.size.height));
+
+            col[0] = col[1] = col[2] = 1.0f;
+            col[3] = alpha * m_local_alpha;
+            uii.Rend_SetColor(col);
+            uii.Rend_DrawPicStretched2(
+                screenOrg[0],
+                screenOrg[1],
+                m_vVirtualScale[0] * size,
+                m_vVirtualScale[1] * size,
+                0,
+                0,
+                1,
+                1,
+                1,
+                0,
+                objShaders[index].GetMaterial()
+            );
+        }
+        {
+            vec4_t col = {1, 1, 1, 1};
+            uii.Rend_SetColor(col);
+        }
+    }
 }

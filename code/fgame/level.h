@@ -292,6 +292,7 @@ public:
     void       FreeEdict(gentity_t *ent);
     void       InitEdict(gentity_t *ent);
     void       LoadAllScripts(const char *name, const char *extension);
+    void       EventPADialect(Event *ev); // PA Morpheus dialect
     void       Precache();
     void       SetMap(const char *themapname);
     void       FindTeams();

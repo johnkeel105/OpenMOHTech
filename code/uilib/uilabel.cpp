@@ -84,6 +84,8 @@ static const char *localizableVars[] = {
     "cg_obj_alliedtext4",
     "cg_obj_alliedtext5",
     "g_gametypestring",
+    "ui_scoreboard_objective",
+    "ui_hud_objective",
     "dm_serverstatus",
     "com_errormessage",
     NULL

@@ -27,8 +27,17 @@ void CG_InitRadar()
 {
     int i;
 
-    cg.radarShaders[0] = cgi.R_RegisterShader("textures/hud/radar_allies.tga");
-    cg.radarShaders[1] = cgi.R_RegisterShader("textures/hud/radar_axis.tga");
+    // Pacific Assault ships mpradar_* teammate icons; the AA
+    // radar_* names do not exist in PA paks (invisible teammates
+    // on the compass radar), and vice versa.  Pick by mounted
+    // data so neither game leaks into the other.
+    if (CG_PADataMounted()) {
+        cg.radarShaders[0] = cgi.R_RegisterShader("textures/hud/mpradar_allies.tga");
+        cg.radarShaders[1] = cgi.R_RegisterShader("textures/hud/mpradar_axis.tga");
+    } else {
+        cg.radarShaders[0] = cgi.R_RegisterShader("textures/hud/radar_allies.tga");
+        cg.radarShaders[1] = cgi.R_RegisterShader("textures/hud/radar_axis.tga");
+    }
 
     for (i = 0; i < MAX_CLIENTS; i++) {
         cg.radars[i].time          = 0;
