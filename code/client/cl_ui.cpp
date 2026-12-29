@@ -4998,6 +4998,16 @@ void UI_GetPlayerModel_f(void)
     const char *pszUIPlayerModel;
     char        donotshowssindeorfr[64];
 
+    // Pacific Assault: player models are .hag in
+    // models/characters/player; the AA models/player/*.tik
+    // paths below do not exist in PA data and would blank the
+    // Player Setup preview. The PA picker owns these cvars.
+    if (UI_PA_ShellDataPresent()) {
+        Cvar_Set("ui_name", CvarGetForUI("name", "UnnamedSoldier"));
+        Cbuf_AddText("initDisplayModel\n");
+        return;
+    }
+
     //
     // Allies
     //
@@ -6775,7 +6785,9 @@ void UI_AddHud_f(void)
     Menu *hud;
 
     if (UI_PA_IsShellMap()
-        && (!Q_stricmp(Cmd_Argv(1), "hud_objective") || !Q_stricmp(Cmd_Argv(1), "hud_timelimit"))) {
+        && (!Q_stricmp(Cmd_Argv(1), "hud_objective")
+            || !Q_stricmp(Cmd_Argv(1), "hud_objective_status")
+            || !Q_stricmp(Cmd_Argv(1), "hud_timelimit"))) {
         return;
     }
     hud = menuManager.FindMenu(Cmd_Argv(1));

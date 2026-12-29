@@ -465,6 +465,7 @@ static void PA_MP_ApplyServerList(const char *name)
 }
 
 void CL_PA_MP_ApplySettings(void);
+static void PA_MP_ShowDisplayModel(int allies);
 
 /*
 ====================
@@ -794,6 +795,10 @@ void CL_PA_MP_ApplySettings(void)
     }
     Com_Printf("pa_mp: MP Settings, call sign '%s' editable\n",
                PA_MP_SyncCallSign());
+    // Player Setup model preview: the dm_main Setup button
+    // stuffs initDisplayModel, the Settings tab swap does not.
+    PA_MP_ShowDisplayModel(Cvar_VariableValue("ui_showmodel_allies") != 0
+                           || !*Cvar_VariableString("ui_showmodel_allies"));
 }
 
 // Welcome tab (from Find/Create/Community/Medals screens).
@@ -1154,20 +1159,141 @@ static void PA_MP_ApplySettings_f(void)
     Com_Printf("applySettings: call sign '%s' saved locally\n", name);
 }
 
-// Player Setup model preview: not implemented (no .hag skin swap
-// yet); the setup screens themselves work without it.
-static void PA_MP_InitDisplayModel_f(void)
+// Player Setup model picker (ui/mp_background_setup.inc):
+// rendermodel Label linkcvar ui_disp_playermodel, name Label
+// linkcvar ui_dm_playermodel, Allies/Axis radios linkcvar
+// ui_showmodel_allies with checked_command switchDisplayTeam,
+// arrows stuffcommand "switchDisplayModel 0/1" (retail exe:
+// "Proper usage: switchDisplayModel <0/1> 0 = previous,
+// 1 = next"). Roster is the retail MP .hag set in
+// models/characters/player (allied_*_mp / axis_*_MP, fps
+// variants excluded); defaults allied_marine1_MP /
+// axis_marineofficer_MP are the retail exe's own fallbacks.
+// The preview Label draws ui_disp_playermodel through the
+// normal rendermodel path (.hag loads via the tiki cache).
+static int pa_display_index[2] = {-1, -1}; // [allies, axis]
+
+static int PA_MP_DisplayRoster(int allies, char names[][64], int maxNames)
 {
-    Com_Printf("initDisplayModel: player model preview not implemented yet\n");
+    char **filenames;
+    int    numfiles;
+    int    i;
+    int    count = 0;
+
+    filenames = FS_ListFiles("models/characters/player", ".hag", qfalse, &numfiles);
+    for (i = 0; i < numfiles && count < maxNames; i++) {
+        const char *base = strrchr(filenames[i], '/');
+        char        name[64];
+        size_t      len;
+
+        base = base ? base + 1 : filenames[i];
+        Q_strncpyz(name, base, sizeof(name));
+        len = strlen(name);
+        if (len > 4 && !Q_stricmp(name + len - 4, ".hag")) {
+            name[len - 4] = 0;
+            len -= 4;
+        }
+        if (len > 4 && !Q_stricmp(name + len - 4, "_fps")) {
+            continue;
+        }
+        if (allies ? Q_stricmpn(name, "allied_", 7) : Q_stricmpn(name, "axis_", 5)) {
+            continue;
+        }
+        Q_strncpyz(names[count++], name, 64);
+    }
+    FS_FreeFileList(filenames);
+
+    // FS order is pak order; sort for a stable cycle.
+    for (i = 0; i < count; i++) {
+        int j;
+        for (j = i + 1; j < count; j++) {
+            if (Q_stricmp(names[i], names[j]) > 0) {
+                char tmp[64];
+                Q_strncpyz(tmp, names[i], sizeof(tmp));
+                Q_strncpyz(names[i], names[j], 64);
+                Q_strncpyz(names[j], tmp, 64);
+            }
+        }
+    }
+    return count;
 }
 
-// Player Setup model arrows (mp_background_setup.inc): same
-// preview stub as initDisplayModel -- register so the buttons
-// are not dead Unknown-command spam; cycling waits on the
-// .hag preview itself.
+static void PA_MP_ShowDisplayModel(int allies)
+{
+    static char names[32][64];
+    int         count = PA_MP_DisplayRoster(allies, names, 32);
+    int         slot  = allies ? 0 : 1;
+    const char *fallback = allies ? "allied_marine1_mp" : "axis_marineofficer_MP";
+    int         i;
+
+    if (!count) {
+        Com_Printf("initDisplayModel: no %s player models in data\n", allies ? "allied" : "axis");
+        Cvar_SetValue("ui_model_is_allowed", 0);
+        return;
+    }
+
+    if (pa_display_index[slot] < 0 || pa_display_index[slot] >= count) {
+        const char *cur = Cvar_VariableString(allies ? "dm_playermodel" : "dm_playergermanmodel");
+
+        pa_display_index[slot] = 0;
+        for (i = 0; i < count; i++) {
+            if (!Q_stricmp(names[i], cur) || !Q_stricmp(names[i], fallback)) {
+                pa_display_index[slot] = i;
+                if (!Q_stricmp(names[i], cur)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    Cvar_SetValue("ui_showmodel_allies", allies ? 1 : 0);
+    Cvar_Set("ui_disp_playermodel", va("models/characters/player/%s.hag", names[pa_display_index[slot]]));
+    Cvar_Set("ui_dm_playermodel", names[pa_display_index[slot]]);
+    Cvar_Set("ui_dm_playermodel_temp", names[pa_display_index[slot]]);
+    Cvar_Set(allies ? "dm_playermodel" : "dm_playergermanmodel", names[pa_display_index[slot]]);
+    Cvar_SetValue("ui_model_is_allowed", 1);
+    Com_Printf(
+        "displayModel: %s %d/%d %s\n",
+        allies ? "allies" : "axis",
+        pa_display_index[slot] + 1,
+        count,
+        names[pa_display_index[slot]]
+    );
+}
+
+static void PA_MP_InitDisplayModel_f(void)
+{
+    PA_MP_ShowDisplayModel(Cvar_VariableValue("ui_showmodel_allies") != 0 || !*Cvar_VariableString("ui_showmodel_allies"));
+}
+
+static void PA_MP_SwitchDisplayTeam_f(void)
+{
+    PA_MP_ShowDisplayModel(Cvar_VariableValue("ui_showmodel_allies") != 0);
+}
+
+// Player Setup model arrows (mp_background_setup.inc).
 static void PA_MP_SwitchDisplayModel_f(void)
 {
-    Com_Printf("switchDisplayModel: player model preview not implemented yet\n");
+    static char names[32][64];
+    int         allies = Cvar_VariableValue("ui_showmodel_allies") != 0;
+    int         slot   = allies ? 0 : 1;
+    int         count;
+    int         dir;
+
+    if (Cmd_Argc() < 2) {
+        Com_Printf("Proper usage:  switchDisplayModel <0/1> 0 = previous, 1 = next\n");
+        return;
+    }
+    dir   = atoi(Cmd_Argv(1)) ? 1 : -1;
+    count = PA_MP_DisplayRoster(allies, names, 32);
+    if (!count) {
+        return;
+    }
+    if (pa_display_index[slot] < 0) {
+        PA_MP_ShowDisplayModel(allies);
+    }
+    pa_display_index[slot] = (pa_display_index[slot] + dir + count) % count;
+    PA_MP_ShowDisplayModel(allies);
 }
 
 // Wizard/advanced Reset buttons.
@@ -2209,6 +2335,7 @@ void CL_PA_MP_InitCommands(void)
     Cmd_AddCommand("applySettings", PA_MP_ApplySettings_f);
     Cmd_AddCommand("initDisplayModel", PA_MP_InitDisplayModel_f);
     Cmd_AddCommand("switchDisplayModel", PA_MP_SwitchDisplayModel_f);
+    Cmd_AddCommand("switchDisplayTeam", PA_MP_SwitchDisplayTeam_f);
     Cmd_AddCommand("placedmmapinrotation", PA_MP_PlaceDMMapInRotation_f);
     Cmd_AddCommand("addtorotation", PA_MP_AddToRotation_f);
     Cmd_AddCommand("removefromrotation", PA_MP_RemoveFromRotation_f);

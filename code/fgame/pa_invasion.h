@@ -88,11 +88,17 @@ bool PA_Invasion_ObjectivePos(int i, float *x, float *y);
 // Returns false when invasion is not active or already finished.
 bool PA_Invasion_CompleteCurrent(const char *why);
 
-// Bot objective goal: first incomplete counted sub of the current
-// objective (defenders go there too; an armed bomb is the goal
-// for defuse).  useMode: 0 = just be there, 1 = hold use in the
-// zone, 2 = press use in the zone.  False when no goal.
-bool PA_Invasion_BotGoal(int team, float *x, float *y, float *z, int *useMode);
+// Bot objective goal: an incomplete counted sub of the current
+// objective, distributed across subs by entnum so a team does
+// not stack on the first sub (multi-occupation needs bodies on
+// every point); defenders get a guard-ring offset around their
+// sub, attackers a small jitter on it.  An armed bomb overrides:
+// defenders defuse, attackers guard.  useMode: 0 = just be
+// there, 1 = hold use in the zone, 2 = press use in the zone.
+// False when no goal.
+bool PA_Invasion_BotGoal(
+    int team, int entnum, float *x, float *y, float *z, int *useMode
+);
 
 // Retail script commands (global/mp_objective_status.scr):
 // set/clear objective status lines and radar icons.  One
@@ -114,3 +120,4 @@ qboolean PA_ObjStatusCommand(gentity_s *ent);
 qboolean PA_ObjCompleteCommand(gentity_s *ent);
 qboolean PA_ObjResetCommand(gentity_s *ent);
 qboolean PA_ObjSubCommand(gentity_s *ent);
+qboolean PA_ObjDriveCommand(gentity_s *ent);

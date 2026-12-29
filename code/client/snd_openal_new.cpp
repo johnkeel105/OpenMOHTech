@@ -1588,6 +1588,11 @@ static void S_OPENAL_Start2DSound(
             iRealEntNum,
             S_ChannelNumToName(iEntChannel)
         );
+        // Still release a script thread waiting on sounddone/
+        // saydone for this sound; it will never start.
+        if (iEntNum & S_FLAG_DO_CALLBACK) {
+            callbackServer(iRealEntNum, iEntChannel, pSfx->name);
+        }
         return;
     }
 
@@ -1726,6 +1731,9 @@ void S_OPENAL_StartSound(
 
     if (!S_OPENAL_ShouldPlay(pSfx)) {
         Com_DPrintf("OpenAL: ^~^~^ Not playing sound '%s'\n", pSfx->name);
+        if (iEntNum & S_FLAG_DO_CALLBACK) {
+            callbackServer(iEntNum & ~S_FLAG_DO_CALLBACK, iEntChannel, pSfx->name);
+        }
         return;
     }
 
@@ -1741,6 +1749,9 @@ void S_OPENAL_StartSound(
     pSfxInfo = &sfx_infos[pSfx->sfx_info_index];
     if (pSfx->iFlags & SFX_FLAG_STREAMED) {
         Com_DPrintf("OpenAL: 3D sounds not supported - couldn't play '%s'\n", pSfx->name);
+        if (bSupportWaitTillSoundDone) {
+            callbackServer(iEntNum, iEntChannel, pSfx->name);
+        }
         return;
     }
 
@@ -1753,6 +1764,9 @@ void S_OPENAL_StartSound(
             iEntNum,
             S_ChannelNumToName(iEntChannel)
         );
+        if (bSupportWaitTillSoundDone) {
+            callbackServer(iEntNum, iEntChannel, pSfx->name);
+        }
         return;
     }
 

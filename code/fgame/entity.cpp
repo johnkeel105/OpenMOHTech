@@ -4147,9 +4147,31 @@ void Entity::Sound(
                 "ERROR: Entity::Sound: %s needs an alias in ubersound.scr or uberdialog.scr - Please fix.\n",
                 sound_name.c_str()
             );
+
+            // A playsound/say with "wait" blocks the script thread
+            // on waittill sounddone/saydone, which only the client
+            // sound callback releases. Retail PA data has shell
+            // dialogue aliases that are map-gated out on the shell
+            // maps themselves (e.g. radio_on -> radio_on01 maps
+            // "1 2 4 5 7"), so a missing alias must still complete
+            // the wait instead of hanging the thread (hero-moment
+            // and radio threads freeze the shell menu otherwise).
+            if (doCallback) {
+                Event *event = new Event(EV_SoundDone);
+                event->AddInteger(channel);
+                event->AddString(sound_name);
+                PostEvent(event, level.frametime);
+            }
         }
     } else {
         warning("Sound", "Null sample pointer");
+
+        if (doCallback) {
+            Event *event = new Event(EV_SoundDone);
+            event->AddInteger(channel);
+            event->AddString(sound_name);
+            PostEvent(event, level.frametime);
+        }
     }
 }
 

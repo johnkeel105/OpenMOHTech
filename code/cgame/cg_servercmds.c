@@ -187,6 +187,11 @@ void CG_ParseServerinfo(void)
     cgi.Cvar_Set("g_num_objectives", Info_ValueForKey(info, "g_num_objectives"));
     cgi.Cvar_Set("g_allied_side", Info_ValueForKey(info, "g_allied_side"));
     cgi.Cvar_Set("ui_hud_objective", Info_ValueForKey(info, "ui_hud_objective"));
+    // Sub-objective status lines + radar icons (pa_invasion.cpp
+    // PA_PublishStatus): consumed by the ObjectiveStatus widget
+    // (hud_objective_status.urc) and UIRadar objective icons.
+    cgi.Cvar_Set("pa_objstatus", Info_ValueForKey(info, "pa_objstatus"));
+    cgi.Cvar_Set("pa_radar", Info_ValueForKey(info, "pa_radar"));
     // Server publishes the objective text once (serverinfo is
     // 1350 bytes); mirror it to the scoreboard linkcvar here.
     {
@@ -266,12 +271,16 @@ void CG_ParseServerinfo(void)
         Com_sprintf(cgs.mapname, sizeof(cgs.mapname), "maps/%s_sml.bsp", map);
     }
 
-    // PA Invasion objective HUD (retail hud_objective.urc); only
+    // PA Invasion objective HUD: retail hud_objective_status.urc
+    // (flag row + objective text + ObjectiveStatus lines) is the
+    // invader-corner HUD mp_objective_status.scr drives; only
     // when the server publishes objectives, so AA Liberation
     // (also gametype 6) never asks for a missing menu.
     if (atoi(Info_ValueForKey(info, "g_num_objectives")) > 0) {
-        cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_objective\n");
+        cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_objective_status\n");
+        cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_objective\n");
     } else {
+        cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_objective_status\n");
         cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_objective\n");
     }
 

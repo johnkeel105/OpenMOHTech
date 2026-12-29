@@ -78,6 +78,7 @@ BotController::BotController()
     m_iNextTauntTime = 0;
 
     m_fPASkill         = 0;
+    m_bPADeadRolled    = false;
     m_iPAWeaponIdx     = -1;
     m_iPATeam          = -1;
     m_iPAReactMs       = 0;
@@ -91,6 +92,7 @@ BotController::BotController()
     m_iPAMgMountTime   = 0;
     m_iPAMgSeekTime    = 0;
     m_iPAMgCooldown    = 0;
+    m_iPAObjLog        = 0;
     m_vAimOffset       = vec_zero;
     m_iLastAimTime     = 0;
     m_iAttackStopAimTime = 0;
@@ -277,7 +279,7 @@ void BotController::UpdateBotStates(void)
         if (level.inttime >= lastLog + 10000) {
             lastLog = level.inttime;
             gi.Printf(
-                "PA_Bot: think %s team %i dead %i spectator %i moving %i origin (%.0f %.0f %.0f) goal (%.0f %.0f %.0f) fwd %i atk %i cur %i enemy %i weap %i states %i\n",
+                "PA_Bot: think %s team %i dead %i spectator %i moving %i origin (%.0f %.0f %.0f) goal (%.0f %.0f %.0f) fwd %i atk %i cur %i enemy %i weap %i states %i vel (%.0f %.0f %.0f) flags %i pmtype %i pmflags %i movetype %i ground %i\n",
                 controlledEnt->client ? controlledEnt->client->pers.netname : "?",
                 (int)controlledEnt->GetTeam(), (int)controlledEnt->IsDead(),
                 (int)controlledEnt->IsSpectator(), (int)movement.IsMoving(),
@@ -285,7 +287,13 @@ void BotController::UpdateBotStates(void)
                 movement.GetCurrentGoal().x, movement.GetCurrentGoal().y, movement.GetCurrentGoal().z,
                 (int)m_botCmd.forwardmove, m_iAttackTime, m_iCuriousTime,
                 (int)(m_pEnemy != NULL), (int)(controlledEnt->GetActiveWeapon(WEAPON_MAIN) != NULL),
-                (int)m_StateFlags
+                (int)m_StateFlags,
+                controlledEnt->velocity.x, controlledEnt->velocity.y,
+                controlledEnt->velocity.z, (int)controlledEnt->flags,
+                controlledEnt->client ? (int)controlledEnt->client->ps.pm_type : -1,
+                controlledEnt->client ? (int)controlledEnt->client->ps.pm_flags : -1,
+                controlledEnt->getMoveType(),
+                controlledEnt->groundentity ? 1 : 0
             );
         }
     }
@@ -298,7 +306,29 @@ void BotController::UpdateBotStates(void)
                   PA_BotWeaponFor(m_iPAWeaponIdx)->select, m_fPASkill);
     }
 
+    if (PA_BotMap() && !controlledEnt->IsDead()
+        && !controlledEnt->IsSpectator()) {
+        extern bool PA_PlayerIncapacitated(int entnum);
+        if (PA_PlayerIncapacitated(controlledEnt->entnum)) {
+            m_bPADeadRolled = true;
+            // Down: wait for a corpsman (server taps bots
+            // out after 20s); no move/fire/use spam.
+            m_botCmd.buttons = 0;
+            m_botCmd.forwardmove = m_botCmd.rightmove
+                = m_botCmd.upmove = 0;
+            return;
+        }
+    }
+
     if (controlledEnt->IsDead() || controlledEnt->IsSpectator()) {
+        if (PA_BotMap() && controlledEnt->IsDead()
+            && m_bPADeadRolled) {
+            // Tap-out deaths never fired delegate_killed;
+            // re-roll the next life here (once per death).
+            // Normal deaths re-roll in Killed().
+            m_bPADeadRolled = false;
+            PA_RollLoadout(true);
+        }
         // The bot should respawn
         m_botCmd.buttons ^= BUTTON_ATTACKLEFT;
         /* PA FFA: the attack-button respawn path never fired for
@@ -905,15 +935,25 @@ void BotController::State_Idle(void)
     {
         float gx, gy, gz;
         int   useMode = 0;
-        if (PA_Invasion_BotGoal((int)controlledEnt->GetTeam(), &gx, &gy, &gz, &useMode)) {
-            // Deterministic per-bot jitter so the team does not
-            // stack on one point; stable across thinks.
-            const int entnum = controlledEnt->entnum;
-            Vector    goal(gx + ((entnum * 37) % 161) - 80,
-                           gy + ((entnum * 53) % 161) - 80,
-                           gz);
+        if (PA_Invasion_BotGoal((int)controlledEnt->GetTeam(),
+                                controlledEnt->entnum,
+                                &gx, &gy, &gz, &useMode)) {
+            // Goal already carries the per-bot distribution /
+            // guard-ring offset (pa_invasion.cpp).
+            Vector goal(gx, gy, gz);
             const float distSq = (goal - controlledEnt->origin).lengthXYSquared();
-            if (distSq > Square(96)) {
+            if (distSq <= Square(256)
+                && level.inttime >= m_iPAObjLog + 30000) {
+                m_iPAObjLog = level.inttime;
+                gi.Printf(
+                    "PA_BotObj: %s team %i at objective goal (%.0f %.0f) dist %.0f useMode %i\n",
+                    controlledEnt->client ? controlledEnt->client->pers.netname : "?",
+                    (int)controlledEnt->GetTeam(), gx, gy,
+                    sqrt(distSq), useMode
+                );
+            }
+            const float stopDist = useMode == 0 ? 96 : 48;
+            if (distSq > Square(stopDist)) {
                 m_botCmd.buttons &= ~BUTTON_USE;
                 if (!movement.IsMoving()
                     || (movement.GetCurrentGoal() - goal).lengthXYSquared() > Square(256)) {

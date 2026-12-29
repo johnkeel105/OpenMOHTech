@@ -125,6 +125,8 @@ typedef struct {
 } pa_status_t;
 
 static bool           pa_active;
+static bool           pa_drive;    // pa_obj_drive harness
+static int            pa_driveSub; // sub index being driven
 static bool           pa_finished;
 static int            pa_numObjectives;
 static int            pa_current; // 1-based, numObjectives+1 = done
@@ -160,7 +162,9 @@ static int   pa_retreatTeam;
 // per-client tracking
 static bool  pa_prevAlive[PA_MAX_CLIENTS];
 static bool  pa_prevUse[PA_MAX_CLIENTS];
-static int   pa_packs[PA_MAX_CLIENTS]; // engineer explosive packs
+/* explosive packs live in player.cpp weapon state, shared
+   with backpack swap */
+extern int PA_PlayerExplosivePacks(int entnum);
 
 static void PA_ResolveObjectivePositions(void);
 static void PA_Publish(void);
@@ -168,6 +172,7 @@ static void PA_ApplySpawnSets(void);
 static void PA_ProgressSpawnSet(int setNo);
 static void PA_RefreshStatus(void);
 static void PA_CompleteSub(pa_sub_t *sub, const char *why);
+static void PA_DriveTick(void);
 static Entity *PA_FindEnt(const char *targetname);
 
 static int PA_TeamIdx(int team)
@@ -199,13 +204,19 @@ static const char *PA_Localize(const char *key)
 static float PA_CvarFloat(const char *name, float def)
 {
     cvar_t *cv = gi.Cvar_Get(name, va("%g", def), 0);
-    return cv ? cv->value : def;
+    /* Retail dm_* cvars ship empty and the MP menus bind
+       several, creating them empty before first read;
+       empty means unset, use the retail default (same
+       guard as PA_ClassCvar in player.cpp).  Without it
+       dm_combatclassesenabled read 0 and the engineer
+       plant/disarm speedups never applied. */
+    return cv && cv->string[0] ? cv->value : def;
 }
 
 static int PA_CvarInt(const char *name, int def)
 {
     cvar_t *cv = gi.Cvar_Get(name, va("%d", def), 0);
-    return cv ? cv->integer : def;
+    return cv && cv->string[0] ? cv->integer : def;
 }
 
 // Objective cvars are SERVERINFO so clients (HUD/scoreboard .urc
@@ -235,8 +246,10 @@ static Player *PA_ClientPlayer(int i)
 
 static bool PA_PlayerAlive(Player *player)
 {
+    extern bool PA_PlayerIncapacitated(int entnum);
     return player && !player->IsSpectator() && player->deadflag == DEAD_NO
-           && player->health > 0;
+           && player->health > 0
+           && !PA_PlayerIncapacitated(player->entnum);
 }
 
 static int PA_CountPlayers(void)
@@ -2268,7 +2281,14 @@ static void PA_ExplodeSub(pa_sub_t *sub, const char *why)
 static bool PA_IsEngineer(int client)
 {
     extern int PA_PlayerCombatClass(int entnum);
-    return PA_PlayerCombatClass(client) == 2; // engineer
+    return PA_PlayerCombatClass(client) == 2; // engineer class
+}
+// mp_defuse_bomb.scr can_plant_bomb: anyone carrying an
+// engineer backpack can plant; the speedup is class-only.
+static bool PA_HasEngineerPack(int client)
+{
+    extern int PA_PlayerBackpackType(int entnum);
+    return PA_PlayerBackpackType(client) == 2;
 }
 
 static bool PA_ClassesEnabled(void)
@@ -2290,7 +2310,7 @@ static int PA_FindUseActor(pa_sub_t *sub, int team, bool needEngineer)
         if (!(player->GetButtons() & BUTTON_USE)) {
             continue;
         }
-        if (needEngineer && PA_ClassesEnabled() && !PA_IsEngineer(i)) {
+        if (needEngineer && PA_ClassesEnabled() && !PA_HasEngineerPack(i)) {
             continue;
         }
         if (PA_PlayerInSubZone(player, sub)) {
@@ -2454,6 +2474,8 @@ static void PA_TickDestroy(pa_sub_t *sub, float dt)
             if (PA_ClassesEnabled() && PA_IsEngineer(sub->actor)) {
                 need /= PA_CvarFloat("dm_engineerDisarmExplSpeedup", 4);
             }
+            need = (float)(int)need; // script: stopwatch integral
+            if (need < 1) need = 1;
             if (!PA_PlayerAlive(player)
                 || !(player->GetButtons() & BUTTON_USE)
                 || !PA_PlayerInSubZone(player, sub)) {
@@ -2476,6 +2498,18 @@ static void PA_TickDestroy(pa_sub_t *sub, float dt)
                 sub->actor         = actor;
                 sub->actorDefusing = true;
                 sub->actorProgress = 0;
+                float need = sub->disarmTime;
+                if (PA_ClassesEnabled() && PA_IsEngineer(actor)) {
+                    need /= PA_CvarFloat(
+                        "dm_engineerDisarmExplSpeedup", 4);
+                }
+                gi.Printf("PA_Invasion: defusing bomb on %s by "
+                          "client %d need %.0fs (disarm %.0f "
+                          "engineer=%i)\n",
+                          sub->name, actor,
+                          need < 1 ? 1 : (float)(int)need,
+                          sub->disarmTime,
+                          PA_IsEngineer(actor) ? 1 : 0);
             }
         }
         return;
@@ -2489,6 +2523,8 @@ static void PA_TickDestroy(pa_sub_t *sub, float dt)
         if (PA_ClassesEnabled() && PA_IsEngineer(sub->actor)) {
             need /= PA_CvarFloat("dm_engineerPlantExplSpeedup", 4);
         }
+        need = (float)(int)need; // script: stopwatch integral
+        if (need < 1) need = 1;
         if (!PA_PlayerAlive(player) || !(player->GetButtons() & BUTTON_USE)
             || !PA_PlayerInSubZone(player, sub)) {
             sub->actor = -1;
@@ -2498,8 +2534,9 @@ static void PA_TickDestroy(pa_sub_t *sub, float dt)
                 sub->armed     = true;
                 sub->wasArmed  = true;
                 sub->fuseLeft  = sub->fuseTime;
-                if (PA_ClassesEnabled() && pa_packs[sub->actor] > 0) {
-                    pa_packs[sub->actor]--;
+                if (PA_ClassesEnabled()) {
+                    extern void PA_ConsumeExplosivePack(int entnum);
+                    PA_ConsumeExplosivePack(sub->actor);
                 }
                 sub->actor = -1;
                 gi.Printf(
@@ -2517,11 +2554,25 @@ static void PA_TickDestroy(pa_sub_t *sub, float dt)
         }
     } else {
         int actor = PA_FindUseActor(sub, sub->team, true);
-        if (actor >= 0
-            && (!PA_ClassesEnabled() || pa_packs[actor] > 0)) {
-            sub->actor         = actor;
-            sub->actorDefusing = false;
-            sub->actorProgress = 0;
+        if (actor >= 0) {
+            extern int PA_PlayerExplosivePacks(int entnum);
+            if (!PA_ClassesEnabled()
+                || PA_PlayerExplosivePacks(actor) > 0) {
+                sub->actor         = actor;
+                sub->actorDefusing = false;
+                sub->actorProgress = 0;
+                float need = sub->armTime;
+                if (PA_ClassesEnabled() && PA_IsEngineer(actor)) {
+                    need /= PA_CvarFloat(
+                        "dm_engineerPlantExplSpeedup", 4);
+                }
+                gi.Printf("PA_Invasion: planting on %s by client %d "
+                          "need %.0fs (arm %.0f engineer=%i packs=%i)\n",
+                          sub->name, actor,
+                          need < 1 ? 1 : (float)(int)need,
+                          sub->armTime, PA_IsEngineer(actor) ? 1 : 0,
+                          PA_PlayerExplosivePacks(actor));
+            }
         }
     }
 }
@@ -2824,6 +2875,8 @@ void PA_Invasion_Init(void)
 
     pa_active        = false;
     pa_finished      = false;
+    pa_drive         = false;
+    pa_driveSub      = -1;
     pa_current       = 1;
     pa_startTime     = 0;
     pa_lastTick      = 0;
@@ -2841,9 +2894,6 @@ void PA_Invasion_Init(void)
     memset(pa_prevAlive, 0, sizeof(pa_prevAlive));
     memset(pa_prevUse, 0, sizeof(pa_prevUse));
     memset(pa_status, 0, sizeof(pa_status));
-    for (i = 0; i < PA_MAX_CLIENTS; i++) {
-        pa_packs[i] = PA_CvarInt("dm_engineerMaxExplosives", 8);
-    }
 
     mapname = level.mapname.c_str();
     if (!mapname || !*mapname) {
@@ -2956,14 +3006,19 @@ bool PA_Invasion_ObjectivePos(int i, float *x, float *y)
     return true;
 }
 
-// Bot goal: first incomplete counted sub of the current objective
+// Bot goal: an incomplete counted sub of the current objective
 // (attackers work it, defenders hold it / defuse an armed bomb;
-// carrier heads for the escape trigger; plunger when ready).
-// useMode: 0 stand in zone, 1 hold use in zone.
-bool PA_Invasion_BotGoal(int team, float *x, float *y, float *z, int *useMode)
+// plunger bombs planted first).  Bots distribute across the
+// current objective's incomplete counted subs by entnum --
+// multi-occupation and parallel destroyables stall if the whole
+// team stacks on sub 1 -- and defenders take a guard ring
+// around their sub instead of standing on the plant point.
+// useMode: 0 stand in zone, 1 hold use, 2 press use (edges).
+bool PA_Invasion_BotGoal(int team, int entnum, float *x, float *y, float *z, int *useMode)
 {
-    int       i;
-    pa_sub_t *sub;
+    int       i, n = 0, pick;
+    pa_sub_t *sub = NULL;
+    bool      defender = team == PA_DefenderTeam();
 
     if (!PA_Invasion_Active()) {
         return false;
@@ -2977,11 +3032,38 @@ bool PA_Invasion_BotGoal(int team, float *x, float *y, float *z, int *useMode)
             *x = sub->pos[0];
             *y = sub->pos[1];
             *z = sub->pos[2];
-            *useMode = team == PA_DefenderTeam() ? 1 : 0;
+            *useMode = defender ? 1 : 0;
+            if (!defender) {
+                // Guard ring, not the bomb itself.
+                float ang = (entnum * 137 % 360) * 0.0174533f;
+                *x += cosf(ang) * 192.0f;
+                *y += sinf(ang) * 192.0f;
+            }
             return true;
         }
     }
-    sub = PA_FirstIncompleteSub();
+    // Count incomplete counted subs with a position, then pick
+    // this bot's share.  Deterministic in entnum: stable across
+    // thinks, reshuffles only when a sub completes.
+    for (i = 0; i < pa_numSubs; i++) {
+        if (pa_subs[i].counted && !pa_subs[i].done
+            && pa_subs[i].objective == pa_current && pa_subs[i].hasPos) {
+            n++;
+        }
+    }
+    if (!n) {
+        return false;
+    }
+    pick = ((entnum % n) + n) % n;
+    for (i = 0; i < pa_numSubs; i++) {
+        if (pa_subs[i].counted && !pa_subs[i].done
+            && pa_subs[i].objective == pa_current && pa_subs[i].hasPos) {
+            if (pick-- == 0) {
+                sub = &pa_subs[i];
+                break;
+            }
+        }
+    }
     if (!sub) {
         return false;
     }
@@ -2996,12 +3078,46 @@ bool PA_Invasion_BotGoal(int team, float *x, float *y, float *z, int *useMode)
             sub = b2;
         }
     }
+    // Flip pair (Wake obj4): the countdown only starts once BOTH
+    // switches are threatened, and the partner is uncounted, so
+    // without this attackers camp the thrown switch forever and
+    // the objective can never complete on the bot path.
+    if (sub->type == PA_SUB_FLIP && team == PA_AttackerTeam()
+        && sub->threatened && sub->countdown < 0 && sub->pair >= 0
+        && !pa_subs[sub->pair].threatened && !pa_subs[sub->pair].done) {
+        sub = &pa_subs[sub->pair];
+    }
     if (!sub->hasPos) {
         return false;
     }
     *x = sub->pos[0];
     *y = sub->pos[1];
     *z = sub->pos[2];
+    // Multi-occupation (Airfield obj3): every trigger sharing the
+    // targetname must be held at once; distribute bots across the
+    // trigger volumes instead of stacking on the first one.
+    if (sub->type == PA_SUB_MULTI_OCCUPY && sub->numTriggers > 0) {
+        Entity *ents[PA_MAX_TRIGGERS];
+        int     n = PA_FindEnts(sub->trigger[0], ents, PA_MAX_TRIGGERS);
+
+        if (n > 1) {
+            float pos[3];
+            if (PA_EntPos(ents[abs(entnum) % n], pos)) {
+                *x = pos[0];
+                *y = pos[1];
+                *z = pos[2];
+            }
+        }
+    }
+    // Dropped codebook: attackers go pick it up where it fell,
+    // not to the (useless without it) escape trigger.
+    if (sub->type == PA_SUB_ESCAPE && sub->carrier < 0 && sub->pair >= 0
+        && pa_subs[sub->pair].dropped
+        && team == PA_AttackerTeam()) {
+        *x = pa_subs[sub->pair].dropPos[0];
+        *y = pa_subs[sub->pair].dropPos[1];
+        *z = pa_subs[sub->pair].dropPos[2];
+    }
     switch (sub->type) {
     case PA_SUB_OCCUPY:
     case PA_SUB_MULTI_OCCUPY:
@@ -3021,6 +3137,20 @@ bool PA_Invasion_BotGoal(int team, float *x, float *y, float *z, int *useMode)
     default:
         *useMode = team == PA_AttackerTeam() ? 1 : 0;
         break;
+    }
+    if (defender && *useMode == 0) {
+        // Guard ring around the sub (deterministic per bot):
+        // defenders cover approaches instead of stacking on the
+        // capture/plant point where one grenade clears them.
+        float ang = (entnum * 137 % 360) * 0.0174533f;
+        float rad = 96.0f + (entnum * 61 % 96);
+        *x += cosf(ang) * rad;
+        *y += sinf(ang) * rad;
+    } else {
+        // Attackers/workers: small stable jitter so the team
+        // does not stack on one point.
+        *x += ((entnum * 37) % 161) - 80;
+        *y += ((entnum * 53) % 161) - 80;
     }
     return true;
 }
@@ -3068,10 +3198,14 @@ bool PA_Invasion_Tick(void)
         PA_ApplySpawnSets();
     }
 
-    // Player lifecycle: deaths (pool), respawns (pool + packs).
+    // Player lifecycle: deaths (pool), respawns (pool).
+    // Incapacitated counts as alive here: a down is not a
+    // pool death and a revive is not a respawn.
     for (i = 0; i < game.maxclients; i++) {
         Player *player = PA_ClientPlayer(i);
-        bool    alive  = PA_PlayerAlive(player);
+        bool    alive  = player && !player->IsSpectator()
+                         && player->deadflag == DEAD_NO
+                         && player->health > 0;
         int     team;
 
         if (!player) {
@@ -3092,7 +3226,6 @@ bool PA_Invasion_Tick(void)
             }
         }
         if (!pa_prevAlive[i] && alive) {
-            pa_packs[i] = PA_CvarInt("dm_engineerMaxExplosives", 8);
             if (pa_poolSized
                 && (team == TEAM_ALLIES || team == TEAM_AXIS)
                 && level.time - pa_startTime > 6) {
@@ -3164,7 +3297,9 @@ bool PA_Invasion_Tick(void)
                     if (cost && pa_poolSized) {
                         pa_pool[PA_TeamIdx(pa_retreatTeam)] -= cost;
                     }
-                    player->origin = spawn->origin;
+                    player->setOrigin(spawn->origin);
+                    player->velocity = vec_zero;
+                    player->link();
                     if (PA_CvarInt("g_retreat_respawn", 0)) {
                         player->health = player->max_health;
                     }
@@ -3180,6 +3315,10 @@ bool PA_Invasion_Tick(void)
     } else if (pa_retreatTeam != TEAM_NONE) {
         pa_retreatTeam = TEAM_NONE;
     }
+
+    // Verification drive harness (pa_obj_drive): pin actors into
+    // zones / drive use before the real mechanics consume it.
+    PA_DriveTick();
 
     // Mechanics.
     for (i = 0; i < pa_numSubs; i++) {
@@ -3249,6 +3388,348 @@ bool PA_Invasion_Tick(void)
     return pa_finished;
 }
 
+// --- objective drive harness (verification) ------------------------
+// pa_obj_drive on|off (server console only, like pa_obj_sub):
+// pins suitable attacker players into the real trigger zones of
+// the current objective and drives their use button, so the
+// retail mechanics above (zone membership, engineer gating and
+// packs, plant/fuse/defuse, occupy/flip/retrieve timers,
+// steal/escape carrier, plunger pair, spawn-set advancement,
+// win) run end to end without a human walking the map.
+// Defenders stay free: defuse/contest/flip-back by defender bots
+// is real interference the drive must overcome by retrying.
+// Test driver only: it never completes a sub itself.
+
+static float pa_driveSubSince;
+static float pa_driveLogAt;
+static bool  pa_driveCounter;      // exercise defuse/flip-back once
+static int   pa_driveCounterState; // 0 pending, 1 seen, 2 done
+
+typedef struct {
+    pa_sub_t *sub;        // sub whose zone the actor stands in
+    Entity   *triggerEnt; // specific trigger (multi-occupy), or NULL
+    float     pos[3];     // explicit stand point (escape drop), if set
+    bool      hasPos;
+    int       useMode;    // 0 stand, 1 hold use, 2 press edges
+    bool      engineer;   // actor must be engineer (classes on)
+    int       client;     // specific client (carrier), -1 any
+    int       team;       // actor team, 0 = attackers
+} pa_drive_task_t;
+
+// Stand point inside the zone: trigger volume centre at floor
+// level, else sub position; verified with the real zone check,
+// ring offsets when the centre is outside (bomb model centre vs
+// its proximity trigger).  Returns false only with no position.
+static bool PA_DriveStandPoint(pa_drive_task_t *task, Player *actor, float *out)
+{
+    float centre[3];
+    int   ring, dir;
+
+    if (task->hasPos) {
+        out[0] = task->pos[0];
+        out[1] = task->pos[1];
+        out[2] = task->pos[2] + 8;
+        return true;
+    }
+    if (task->triggerEnt && task->triggerEnt->absmax.x > task->triggerEnt->absmin.x
+        && task->triggerEnt->absmax.y > task->triggerEnt->absmin.y
+        && task->triggerEnt->absmax.z > task->triggerEnt->absmin.z) {
+        centre[0] = (task->triggerEnt->absmin.x + task->triggerEnt->absmax.x) * 0.5f;
+        centre[1] = (task->triggerEnt->absmin.y + task->triggerEnt->absmax.y) * 0.5f;
+        centre[2] = task->triggerEnt->absmin.z + 8;
+    } else if (task->sub->hasPos) {
+        centre[0] = task->sub->pos[0];
+        centre[1] = task->sub->pos[1];
+        centre[2] = task->sub->pos[2] + 8;
+    } else {
+        return false;
+    }
+
+    for (ring = 0; ring <= 8; ring++) {
+        for (dir = 0; dir < (ring ? 8 : 1); dir++) {
+            static const float dirs[8][2] = {
+                {1, 0}, {1, 1}, {0, 1}, {-1, 1},
+                {-1, 0}, {-1, -1}, {0, -1}, {1, -1}
+            };
+            float  cand[3];
+            Vector saved = actor->origin;
+            bool   inZone;
+
+            cand[0] = centre[0] + dirs[dir][0] * ring * 32;
+            cand[1] = centre[1] + dirs[dir][1] * ring * 32;
+            cand[2] = centre[2];
+            actor->setOrigin(Vector(cand[0], cand[1], cand[2]));
+            actor->link();
+            inZone = task->triggerEnt
+                         ? PA_PlayerInTrigger(actor, task->triggerEnt)
+                         : PA_PlayerInSubZone(actor, task->sub);
+            actor->setOrigin(saved);
+            actor->link();
+            if (inZone) {
+                out[0] = cand[0];
+                out[1] = cand[1];
+                out[2] = cand[2];
+                return true;
+            }
+        }
+    }
+    out[0] = centre[0];
+    out[1] = centre[1];
+    out[2] = centre[2];
+    if (level.time - pa_driveLogAt > 30) {
+        pa_driveLogAt = level.time;
+        gi.Printf(
+            "PA_Drive: WARNING no sampled stand point inside zone of "
+            "%s (centre %.0f %.0f %.0f)\n",
+            task->sub->name, centre[0], centre[1], centre[2]
+        );
+    }
+    return true;
+}
+
+static void PA_DriveTick(void)
+{
+    pa_drive_task_t tasks[PA_MAX_TRIGGERS + 2];
+    int             numTasks = 0;
+    bool            used[PA_MAX_CLIENTS];
+    pa_sub_t       *sub;
+    int             t, i;
+
+    if (!pa_drive || pa_finished) {
+        return;
+    }
+    sub = PA_FirstIncompleteSub();
+    if (!sub) {
+        return;
+    }
+    if ((int)(sub - pa_subs) != pa_driveSub) {
+        pa_driveSub      = (int)(sub - pa_subs);
+        pa_driveSubSince = level.time;
+        gi.Printf(
+            "PA_Drive: objective %d driving sub %s (type %d)\n",
+            pa_current, sub->name, sub->type
+        );
+    } else if (level.time - pa_driveSubSince > 240
+               && level.time - pa_driveLogAt > 60) {
+        pa_driveLogAt = level.time;
+        gi.Printf(
+            "PA_Drive: STALL sub %s incomplete after %.0fs (armed %d "
+            "threatened %d countdown %.0f actor %d carrier %d)\n",
+            sub->name, level.time - pa_driveSubSince, (int)sub->armed,
+            (int)sub->threatened, sub->countdown, sub->actor, sub->carrier
+        );
+    }
+
+    memset(tasks, 0, sizeof(tasks));
+    for (t = 0; t < (int)(sizeof(tasks) / sizeof(tasks[0])); t++) {
+        tasks[t].client = -1;
+        tasks[t].sub    = sub;
+    }
+
+    // Counter-play exercise (pa_obj_drive on counter): once per
+    // map, drive a defender to defuse the first planted bomb or
+    // flip back the first threatened switch, so those retail
+    // paths run too; attackers then redo the sub for real.
+    if (pa_driveCounter && pa_driveCounterState < 2) {
+        if (sub->type == PA_SUB_DESTROY && sub->armed) {
+            pa_driveCounterState     = 1;
+            tasks[numTasks].triggerEnt = PA_BombTrigger(sub);
+            tasks[numTasks].useMode    = 1;
+            tasks[numTasks].team       = PA_DefenderTeam();
+            numTasks++;
+        } else if (sub->type == PA_SUB_FLIP && sub->threatened) {
+            pa_driveCounterState = 1;
+            tasks[numTasks].useMode = 2;
+            tasks[numTasks].team    = PA_DefenderTeam();
+            numTasks++;
+        } else if (pa_driveCounterState == 1) {
+            pa_driveCounterState = 2;
+            gi.Printf("PA_Drive: counter-play done, attackers redo %s\n",
+                      sub->name);
+        }
+    }
+
+    if (numTasks == 0) switch (sub->type) {
+    case PA_SUB_OCCUPY:
+    case PA_SUB_STEAL:
+        tasks[numTasks++].useMode = 0;
+        break;
+    case PA_SUB_RETRIEVE:
+        tasks[numTasks++].useMode = 1;
+        break;
+    case PA_SUB_MULTI_OCCUPY: {
+        Entity *ents[PA_MAX_TRIGGERS];
+        int     n = PA_FindEnts(sub->trigger[0], ents, PA_MAX_TRIGGERS);
+        int     j;
+
+        for (j = 0; j < n && numTasks < PA_MAX_TRIGGERS; j++) {
+            tasks[numTasks].triggerEnt = ents[j];
+            tasks[numTasks].useMode    = 0;
+            numTasks++;
+        }
+        break;
+    }
+    case PA_SUB_FLIP: {
+        pa_sub_t *pair = sub->pair >= 0 ? &pa_subs[sub->pair] : NULL;
+
+        if (sub->countdown >= 0) {
+            break; // counting down; defenders may flip it back
+        }
+        if (!sub->threatened) {
+            tasks[numTasks++].useMode = 2;
+        }
+        if (pair && !pair->threatened && !pair->done) {
+            tasks[numTasks].sub     = pair;
+            tasks[numTasks].useMode = 2;
+            numTasks++;
+        }
+        break;
+    }
+    case PA_SUB_DESTROY:
+        if (!sub->armed) {
+            tasks[numTasks].triggerEnt = PA_BombTrigger(sub);
+            tasks[numTasks].useMode    = 1;
+            tasks[numTasks].engineer   = true;
+            numTasks++;
+        }
+        // armed: stand clear and let the fuse (or a defuse) run
+        break;
+    case PA_SUB_PLUNGER: {
+        pa_sub_t *b1 = sub->pair >= 0 ? &pa_subs[sub->pair] : NULL;
+        pa_sub_t *b2 = (b1 && b1->pair >= 0) ? &pa_subs[b1->pair] : NULL;
+
+        if (b1 && !b1->armed) {
+            tasks[numTasks].sub        = b1;
+            tasks[numTasks].triggerEnt = PA_BombTrigger(b1);
+            tasks[numTasks].useMode    = 1;
+            tasks[numTasks].engineer   = true;
+            numTasks++;
+        } else if (b2 && !b2->armed) {
+            tasks[numTasks].sub        = b2;
+            tasks[numTasks].triggerEnt = PA_BombTrigger(b2);
+            tasks[numTasks].useMode    = 1;
+            tasks[numTasks].engineer   = true;
+            numTasks++;
+        } else {
+            tasks[numTasks++].useMode = 1; // use the plunger
+        }
+        break;
+    }
+    case PA_SUB_ESCAPE: {
+        pa_sub_t *steal = sub->pair >= 0 ? &pa_subs[sub->pair] : NULL;
+
+        if (sub->carrier >= 0) {
+            tasks[numTasks].client  = sub->carrier;
+            tasks[numTasks].useMode = 0;
+            numTasks++;
+        } else if (steal && steal->dropped) {
+            tasks[numTasks].pos[0]  = steal->dropPos[0];
+            tasks[numTasks].pos[1]  = steal->dropPos[1];
+            tasks[numTasks].pos[2]  = steal->dropPos[2];
+            tasks[numTasks].hasPos  = true;
+            tasks[numTasks].useMode = 0;
+            numTasks++;
+        }
+        break;
+    }
+    }
+
+    memset(used, 0, sizeof(used));
+    for (t = 0; t < numTasks; t++) {
+        pa_drive_task_t *task  = &tasks[t];
+        int              actor = -1;
+        float            stand[3];
+        Player          *player;
+
+        if (task->client >= 0) {
+            actor = task->client;
+        } else {
+            // First alive attacker; engineers first when required
+            // (plant gating), lowest client number otherwise so a
+            // local human (client 0) is driven in client runs.
+            int pass;
+            for (pass = 0; pass < 2 && actor < 0; pass++) {
+                for (i = 0; i < game.maxclients; i++) {
+                    Player *cand = PA_ClientPlayer(i);
+
+                    if (used[i] || !PA_PlayerAlive(cand)
+                        || (int)cand->GetTeam()
+                               != (task->team ? task->team
+                                              : PA_AttackerTeam())) {
+                        continue;
+                    }
+                    if (task->engineer && PA_ClassesEnabled()
+                        && (PA_IsEngineer(i) != (pass == 0)
+                            || (pass == 0 && PA_PlayerExplosivePacks(i) <= 0))) {
+                        continue;
+                    }
+                    actor = i;
+                    break;
+                }
+            }
+        }
+        if (actor < 0 || actor >= PA_MAX_CLIENTS) {
+            if (level.time - pa_driveLogAt > 30) {
+                pa_driveLogAt = level.time;
+                gi.Printf(
+                    "PA_Drive: no alive %s for sub %s%s\n",
+                    task->team ? "defender" : "attacker",
+                    task->sub->name, task->engineer ? " (engineer)" : ""
+                );
+            }
+            continue;
+        }
+        player = PA_ClientPlayer(actor);
+        if (!PA_PlayerAlive(player)) {
+            continue; // carrier dead/respawning; drop logic runs
+        }
+        used[actor] = true;
+        if (!PA_DriveStandPoint(task, player, stand)) {
+            continue;
+        }
+        player->setOrigin(Vector(stand[0], stand[1], stand[2]));
+        player->velocity = vec_zero;
+        player->link();
+        if (task->useMode == 1) {
+            player->SetButtons(player->GetButtons() | BUTTON_USE);
+        } else if (task->useMode == 2) {
+            // press edges: half-second on, half-second off
+            if ((int)(level.time * 2) % 2) {
+                player->SetButtons(player->GetButtons() | BUTTON_USE);
+            } else {
+                player->SetButtons(player->GetButtons() & ~BUTTON_USE);
+            }
+        } else {
+            player->SetButtons(player->GetButtons() & ~BUTTON_USE);
+        }
+    }
+}
+
+qboolean PA_ObjDriveCommand(gentity_s *ent)
+{
+    const char *arg = gi.Argc() > 1 ? gi.Argv(1) : "on";
+
+    (void)ent;
+    // Cheat-gated like god/noclip so a listen-server client can
+    // drive its own objective verification; pa_obj_sub (instant
+    // completion) stays server-console only.
+    if (!sv_cheats->integer) {
+        gi.Printf("PA_Drive: requires sv_cheats\n");
+        return qtrue;
+    }
+    pa_drive             = Q_stricmp(arg, "off") != 0;
+    pa_driveCounter      = gi.Argc() > 2
+                           && !Q_stricmp(gi.Argv(2), "counter");
+    pa_driveCounterState = 0;
+    pa_driveSub          = -1;
+    pa_driveLogAt        = 0;
+    gi.Printf(
+        "PA_Drive: %s%s\n", pa_drive ? "on" : "off",
+        pa_driveCounter ? " (counter-play once)" : ""
+    );
+    return qtrue;
+}
+
 // --- console commands ----------------------------------------------
 
 qboolean PA_ObjStatusCommand(gentity_s *ent)
@@ -3276,17 +3757,50 @@ qboolean PA_ObjStatusCommand(gentity_s *ent)
         pa_sub_t *sub = &pa_subs[i];
         gi.Printf(
             "  sub %d obj%d type%d %s %s%s%s pos (%.0f %.0f %.0f)%s "
-            "timer %.0f fuse %.0f/%.0f/%.0f health %.0f/%.0f\n",
+            "timer %.0f fuse %.0f/%.0f/%.0f health %.0f/%.0f "
+            "bomb %s hurt %s trig %s\n",
             i, sub->objective, sub->type,
             sub->counted ? "counted" : "extra",
             sub->name, sub->done ? " DONE" : "", sub->armed ? " ARMED" : "",
             sub->pos[0], sub->pos[1], sub->pos[2],
             sub->hasPos ? "" : " UNRESOLVED",
             sub->timer, sub->fuseTime, sub->armTime, sub->disarmTime,
-            sub->healthLeft, sub->brinkHealth
+            sub->healthLeft, sub->brinkHealth,
+            sub->bombName[0] ? sub->bombName : "-",
+            sub->hurtName[0] ? sub->hurtName : "-",
+            sub->numTriggers > 0 ? sub->trigger[0] : "-"
         );
     }
     return qtrue;
+}
+
+// Verification staging: teleport a player to the first
+// incomplete destroy sub of the current objective so
+// plant/defuse can be driven from a client cfg.
+bool PA_Invasion_TeleportToDestroy(int entnum)
+{
+    Player *player = PA_ClientPlayer(entnum);
+    if (!pa_active || !player) return false;
+    for (int i = 0; i < pa_numSubs; i++) {
+        pa_sub_t *sub = &pa_subs[i];
+        if (sub->type != PA_SUB_DESTROY || sub->done
+            || sub->objective != pa_current || !sub->hasPos) {
+            continue;
+        }
+        player->setOrigin(Vector(sub->pos[0], sub->pos[1],
+                                 sub->pos[2] + 8));
+        player->velocity = vec_zero;
+        gi.Printf("PA_Invasion: teleported client %d to destroy "
+                  "sub %s team=%i arm=%.0f disarm=%.0f "
+                  "pos=(%.0f %.0f %.0f)\n",
+                  entnum, sub->name, sub->team, sub->armTime,
+                  sub->disarmTime, sub->pos[0], sub->pos[1],
+                  sub->pos[2]);
+        return true;
+    }
+    gi.Printf("PA_Invasion: no destroy sub on objective %d\n",
+              pa_current);
+    return false;
 }
 
 qboolean PA_ObjCompleteCommand(gentity_s *ent)

@@ -1576,6 +1576,18 @@ void Sentient::ArmorDamage(Event *ev)
 
     //SetOffsetColor(damage_red, damage_green, 0, damage_time);
 
+    /* PA incapacitated (player.cpp): lethal damage in a
+       PA team mode downs instead of killing, and a downed
+       player only dies to a finishing move / tap-out.
+       Intercept here so EV_Killed + delegate_killed (bot
+       re-roll) do not fire for a down. */
+    if (health < 0.1 && IsSubclassOfPlayer()) {
+        extern bool PA_TryIncapacitate(Entity * victim,
+                                       Entity * attacker,
+                                       int meansofdeath, int location);
+        PA_TryIncapacitate(this, attacker, meansofdeath, location);
+    }
+
     if (health < 0.1) {
         // Make sure health is now 0
 

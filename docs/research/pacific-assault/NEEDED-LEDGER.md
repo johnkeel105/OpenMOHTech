@@ -36,19 +36,68 @@ retail Invasion objective mechanics + spawn sets/pool, Morpheus
 dialect (~218 commands; shell+9 MP maps 0 unknown-command compile
 errors, was 59–103 per map).
 
-Partial: Invasion objective completion not bot/human exercised
-end-to-end in sandbox (advancement verified via pa_obj_sub); heal
-completion/ammobox pickup wired not observed; revive state, backpack
-drop/swap, engineer objective planting speedups, objective-status/
-radar widget rendering, shell dialogue/facial, bot steering to
-objectives, collision fidelity vs retail Havok, swim specifics.
+Class backpacks completion (heal-day slice): incapacitated/revive
+state (dm_incapacitatedMaxHealth 25, tap-out on Use, finishing-move
+only death, morphine revive dm_corpsmanReviveTime), backpack
+death-drop + same-type restock + Use-held swap (mp_backpack.scr
+caps/class gates, >20 prune), corpsman Fire=self-heal /
+Alt-Fire=heal+revive teammate (tutorial-corrected), ammobox pickup
+restock, engineer mine stepped-noose + Use defuse/bury, satchel
+walk-over defuse, ammotech MG supply, objective plant gated by
+engineer backpack with engineer-class plant/disarm speedups
+(int-truncated; empty-cvar guard so speedups actually apply).
+Client-observed staged (pa_class_test) at 1920x1080 + 1024x768:
+heal 40->125, revive 0->125, ammobox pickup +43, backpack
+drop/swap, mine place/arm, objective plant need 2s (arm 10/4).
+Flagged assumptions: revive health = dm_corpsmanHealAmount capped
+(not authored), backpack/ammobox touch radius 48, landmine carry
+cap 8, ammobox cap 10, MG reserve cap = maxCount x size, dropped
+pack visual is class-item marker not retail *_backpack.gr2.
+
+Invasion/radar (inv+radar slices): all 9 maps complete every
+objective end-to-end through real trigger logic via pa_obj_drive
+(sv_cheats harness pinning actors into zones; mechanics, timers,
+plant/fuse, steal/escape, spawn advancement, win, defuse and
+flip-back counter-play all retail paths), client Corregidor
+16:9 + Bridge 4:3. ObjectiveStatus widget + radar sub-objective
+icons client-verified both aspects (Bougainville); bots distribute
+across subs, defender guard rings, arrivals logged. Partial:
+unaided bots-only objective progress 1/9 maps (Bridge occupy) —
+bot navigation (direct-steer stalls) is the blocker, not objective
+mechanics; attacker bot completion unobserved; flag row in
+hud_objective_status not visibly rendering; injured/armed radar
+icon variants unwired; mp_defuse_bomb/mp_flip_switch retail scripts
+error-spam (Morpheus) without blocking completion; occupy-contest
+and codebook drop/return not explicitly exercised.
+
+Partial: mine defuse/bury/stepped-noose, satchel defuse, MG supply
+wired not observed; organic bot heal/revive unobserved (staged
+proof only); bleeding/bandage not modelled; collision fidelity vs
+retail Havok; swim specifics (pmove waterlevel from .wld water
+volumes wired; retail submerge/gasp/drown aliases absent or
+campaign-map-gated, MP water sounds retail-silent except
+impact_playerleavewater01); Player Setup preview draw blank.
+
+Shell dialogue/facial: radio + hero-moment dialogue aliases
+resolve and play (5 shells client 16:9+4:3, radio track started,
+0 alias errors); playsound/say "wait" no longer hangs the script
+thread when the alias is map-gated out or no channel is free
+(retail data gates e.g. radio_on01 to campaign maps). Jeep-trip
+driver dialogue is cut in retail itself (firstTime forced 0,
+facial anim TODO commented out) — not re-invented. Player Setup
+picker wired from retail data (initDisplayModel /
+switchDisplayModel 0/1 / switchDisplayTeam, 11 allied + 10 axis
+MP .hag roster, defaults allied_marine1_mp /
+axis_marineofficer_MP); preview model draw in the box is still
+blank (rendermodel .hag presentation), name/team/arrows work.
 
 Missing/blocked: flamethrower (unfinished retail data — no mapping,
 arms, HUD, sounds; wiring would invent stats), Bink playback,
 Havok ragdoll/destruction (stubbed by design), medal/rank earning
-(criteria not in data, John's ruling: off until researched), Player
-Setup model preview, internet master listing (external: no community
-master serves mohpa, secret unregistered).
+(criteria not in data, John's ruling: off until researched),
+Player Setup preview draw (picker wired, see above),
+internet master listing (external: no community master serves
+mohpa, secret unregistered).
 
 Graphics extras (B, after gameplay): shadow silhouettes/sun-vis
 dapple, postfx cc exact, shader-2.0/FFT water, true normal mapping,
