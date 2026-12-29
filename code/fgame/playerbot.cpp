@@ -445,6 +445,8 @@ void BotController::UpdateBotStates(void)
 
 extern bool PA_BotMgInfo(int entnum, const Vector& from, Vector *origin,
                          float *dist, float *yaw, bool *mounted);
+extern bool PA_BotSupportGoal(int entnum, Vector *goal, int *kind,
+                              float *stopDist, int *targetEnt);
 
 void BotController::CheckUse(void)
 {
@@ -484,6 +486,18 @@ void BotController::CheckUse(void)
             return;
         }
         m_iPAMgMountTime = 0;
+        {
+            Vector supGoal;
+            int supKind = 0, supTarget = -1;
+            float supStop = 0;
+            if (PA_BotSupportGoal(controlledEnt->entnum, &supGoal,
+                                  &supKind, &supStop, &supTarget)) {
+                /* corpsman/ammotech en route to a patient or a
+                   manned MG: no MG mount, no door-use edge */
+                m_botCmd.buttons &= ~BUTTON_USE;
+                return;
+            }
+        }
         if (haveMg && m_pEnemy && level.inttime >= m_iPAMgCooldown) {
             Vector toEnemy = m_pEnemy->origin - mgOrigin;
             float  enemyYaw = atan2f(toEnemy.y, toEnemy.x) * 180.0f / (float)M_PI;
@@ -929,6 +943,44 @@ void BotController::State_Idle(void)
 
     AimAtAimNode();
 
+    // Organic class support (player.cpp PA_BotSupportGoal):
+    // corpsman seeks incapacitated/wounded teammates, ammotech
+    // seeks a manned friendly MG low on reserve.  The action
+    // itself is PA_BotClassUse at the goal (heal/revive channel,
+    // MG supply); here we only steer and hold position in range.
+    if (PA_BotMap()) {
+        Vector supGoal;
+        int supKind = 0, supTarget = -1;
+        float supStop = 64.0f;
+        if (PA_BotSupportGoal(controlledEnt->entnum, &supGoal,
+                              &supKind, &supStop, &supTarget)) {
+            const float dist = (supGoal - controlledEnt->origin).lengthXY();
+            m_botCmd.buttons &= ~(BUTTON_ATTACKLEFT | BUTTON_ATTACKRIGHT
+                                  | BUTTON_USE);
+            if (dist <= supStop) {
+                movement.ClearMove();
+                m_botCmd.forwardmove = m_botCmd.rightmove
+                    = m_botCmd.upmove = 0;
+                rotation.AimAt(supGoal + Vector(0, 0, 32));
+            } else if (level.inttime >= m_iPAMgSeekTime
+                       && (!movement.IsMoving()
+                           || (movement.GetCurrentGoal() - supGoal)
+                                      .lengthXYSquared()
+                                  > Square(128))) {
+                movement.MoveTo(supGoal);
+                m_iPAMgSeekTime = level.inttime + 1500;
+                gi.Printf(
+                    "PA_BotSupport: %s seeking %s target=%i dist=%.0f\n",
+                    controlledEnt->client
+                        ? controlledEnt->client->pers.netname : "?",
+                    supKind == 1 ? "revive"
+                        : supKind == 2 ? "heal" : "MG supply",
+                    supTarget, dist);
+            }
+            return;
+        }
+    }
+
     // Invasion objective goal (pa_invasion): work/defend the
     // first incomplete sub-objective; hold use in its zone when
     // the mechanic needs it (plant/defuse/retrieve/flip).
@@ -1040,6 +1092,19 @@ void BotController::InitState_Curious(botfunc_t *func)
 
 bool BotController::CheckCondition_Curious(void)
 {
+    if (PA_BotMap()) {
+        Vector supGoal;
+        int supKind = 0, supTarget = -1;
+        float supStop = 0;
+        if (PA_BotSupportGoal(controlledEnt->entnum, &supGoal,
+                              &supKind, &supStop, &supTarget)) {
+            /* a downed/wounded teammate or a manned MG beats
+               investigating a noise; State_Idle steers there.
+               Attack still preempts: combat first. */
+            m_iCuriousTime = 0;
+            return false;
+        }
+    }
     if (m_iAttackTime) {
         m_iCuriousTime = 0;
         return false;
